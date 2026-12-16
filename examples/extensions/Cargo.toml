@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["lugide-example"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+lugide-extension-sdk = { path = "../../crates/lugide-extension-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,1004 @@
+use lugide_config::Config;
+use lugide_core::{
+    Editor, EditorAction, EditorEvent, ExtensionActionRequest, ExtensionCommandInfo, Mode,
+    TerminalId,
+};
+use lugide_extension_host::{ExtensionHost, ExtensionRegistration, HostEvent, HostRequest};
+use lugide_extension_sdk::{BufferInfo, EditorActionRequest, EditorState, Event, LogLevel};
+use lugide_input::{format_keys, KeyCode, KeyEvent, MapMode, MappingEngine, Resolution};
+use lugide_terminal::{TerminalManager, TerminalSpawnOptions};
+use lugide_tui::{GraphicsSupport, Overlay, RenderState, Renderer, TuiError, TuiEvent};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const USAGE: &str = "\
+Lugide - a Rust-native modal text editor
+
+USAGE:
+    lugide [OPTIONS] [FILE...]
+
+ARGUMENTS:
+    FILE...              Files to open (additional files are loaded as buffers)
+
+OPTIONS:
+    -h, --help           Show this help and exit
+    -V, --version        Show version and exit
+
+Run :help inside Lugide for keybindings, commands, options, and terminal usage.
+Configuration: $XDG_CONFIG_HOME/lugide/config.toml (see docs/CONFIGURATION.md).
+";
+
+struct ShellJob {
+    rx: Receiver<String>,
+}
+
+struct App {
+    editor: Editor,
+    mappings: MappingEngine,
+    terminals: TerminalManager,
+    host: ExtensionHost,
+    overlay: Option<Overlay>,
+    pending_pagers: VecDeque<Overlay>,
+    shell_jobs: Vec<ShellJob>,
+    extension_mappings: Vec<(MapMode, Vec<KeyEvent>)>,
+    terminal_sizes: HashMap<TerminalId, (u16, u16)>,
+    quit: bool,
+    pending_interactive_shell: Option<PathBuf>,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut files = Vec::new();
+    let mut parsing_flags = true;
+    for arg in &args {
+        if parsing_flags && arg == "--" {
+            parsing_flags = false;
+            continue;
+        }
+        if parsing_flags && (arg == "-h" || arg == "--help") {
+            print!("{USAGE}");
+            return;
+        }
+        if parsing_flags && (arg == "-V" || arg == "--version") {
+            println!("lugide {VERSION}");
+            return;
+        }
+        if parsing_flags && arg.starts_with('-') && arg != "-" {
+            eprintln!("lugide: unknown option: {arg}");
+            eprintln!("Try 'lugide --help' for more information.");
+            std::process::exit(2);
+        }
+        if arg == "-" {
+            eprintln!("lugide: reading from stdin is not supported; pass a file name");
+            std::process::exit(2);
+        }
+        files.push(PathBuf::from(arg));
+    }
+
+    let config = match Config::load() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("lugide: configuration error: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let mut app = match App::new(config, &files) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("lugide: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let mut renderer = match Renderer::new() {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("lugide: failed to initialize terminal: {err}");
+            std::process::exit(1);
+        }
+    };
+    let graphics = renderer.detect_graphics();
+    let result = run_loop(&mut app, &mut renderer, graphics);
+
+    app.host.shutdown();
+    app.terminals.close_all();
+    let _ = renderer.restore();
+    if let Err(err) = result {
+        eprintln!("lugide: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run_loop(
+    app: &mut App,
+    renderer: &mut Renderer,
+    graphics: GraphicsSupport,
+) -> Result<(), TuiError> {
+    let mut dirty = true;
+    loop {
+        if app.quit || app.editor.should_quit() {
+            break;
+        }
+        if app.poll_background() {
+            dirty = true;
+        }
+        if app.flush_mapping_timeout() {
+            dirty = true;
+        }
+        if let Some(cwd) = app.pending_interactive_shell.take() {
+            renderer.suspend()?;
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+            let _ = std::process::Command::new(shell).current_dir(cwd).status();
+            renderer.resume()?;
+            dirty = true;
+        }
+        if app.quit || app.editor.should_quit() {
+            break;
+        }
+        if dirty {
+            if let Ok((w, h)) = renderer.size() {
+                app.editor.note_screen_size(w, h);
+                app.sync_terminal_sizes(w, h);
+            }
+            let state = RenderState {
+                editor: &mut app.editor,
+                terminals: &app.terminals,
+                overlay: app.overlay.as_ref(),
+                graphics,
+            };
+            renderer.draw(state)?;
+            dirty = false;
+        }
+        let timeout = Duration::from_millis(30);
+        match renderer.poll_event(timeout)? {
+            Some(TuiEvent::Key(key)) => {
+                if app.handle_key(key) {
+                    dirty = true;
+                }
+            }
+            Some(TuiEvent::Paste(text)) => {
+                let actions = app.editor.handle_paste(&text);
+                app.handle_actions(actions);
+                app.drain_editor_events();
+                dirty = true;
+            }
+            Some(TuiEvent::Resize(_, _)) => {
+                renderer.force_redraw();
+                dirty = true;
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+impl App {
+    fn new(config: Config, files: &[PathBuf]) -> Result<Self, String> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut editor = Editor::new(config.options.clone(), cwd);
+        let mut mappings = MappingEngine::new();
+        mappings.set_timeout_ms(config.timeout_ms());
+        let leader_spec = config.leader_spec();
+        let leader_keys = mappings
+            .parse_keys(&leader_spec)
+            .unwrap_or_else(|_| vec![KeyEvent::char('\\')]);
+        mappings.set_leader(Some(
+            leader_keys.first().copied().unwrap_or(KeyEvent::char('\\')),
+        ));
+        let mut mapping_errors = Vec::new();
+        for m in &config.mappings {
+            let Some(mode) = parse_map_mode(&m.mode) else {
+                mapping_errors.push(format!("Invalid mapping mode: {}", m.mode));
+                continue;
+            };
+            let lhs = match mappings.parse_keys(&m.lhs) {
+                Ok(k) if !k.is_empty() => k,
+                Ok(_) => {
+                    mapping_errors.push(format!("Empty mapping lhs: {}", m.lhs));
+                    continue;
+                }
+                Err(err) => {
+                    mapping_errors.push(format!("Invalid mapping lhs '{}': {err}", m.lhs));
+                    continue;
+                }
+            };
+            let rhs = match mappings.parse_keys(&m.rhs) {
+                Ok(k) => k,
+                Err(err) => {
+                    mapping_errors.push(format!("Invalid mapping rhs '{}': {err}", m.rhs));
+                    continue;
+                }
+            };
+            if let Err(err) = mappings.set_mapping(mode, lhs, rhs, m.is_recursive()) {
+                mapping_errors.push(err.to_string());
+            }
+        }
+        editor.open_files(files);
+        for err in mapping_errors {
+            editor.notify(lugide_core::MessageLevel::Error, err);
+        }
+
+        let workspace_dir = config.extensions_dir();
+        let staging_dir = lugide_config::cache_dir().join("extensions-build");
+        let mut host = ExtensionHost::new(workspace_dir, staging_dir, Duration::from_secs(5));
+        host.start_startup();
+
+        Ok(Self {
+            editor,
+            mappings,
+            terminals: TerminalManager::new(),
+            host,
+            overlay: None,
+            pending_pagers: VecDeque::new(),
+            shell_jobs: Vec::new(),
+            extension_mappings: Vec::new(),
+            terminal_sizes: HashMap::new(),
+            quit: false,
+            pending_interactive_shell: None,
+        })
+    }
+
+    fn mapping_mode(&self) -> MapMode {
+        match self.editor.mode() {
+            Mode::Normal => MapMode::Normal,
+            Mode::Insert | Mode::Replace => MapMode::Insert,
+            Mode::Visual(_) => MapMode::Visual,
+            Mode::CommandLine => MapMode::Cmdline,
+            Mode::Terminal => MapMode::Terminal,
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if self.overlay.is_some() {
+            self.handle_overlay_key(key);
+            return true;
+        }
+        if self.editor.confirm_prompt().is_some() {
+            let actions = self.editor.handle_key(key);
+            self.handle_actions(actions);
+            self.drain_editor_events();
+            return true;
+        }
+        let mode = self.mapping_mode();
+        let now = Instant::now();
+        match self.mappings.resolve(mode, key, now) {
+            Resolution::Unmatched => {
+                self.feed_core_key(key);
+            }
+            Resolution::Pending => {}
+            Resolution::Emit(keys) => {
+                for k in keys {
+                    if self.quit || self.editor.should_quit() {
+                        break;
+                    }
+                    self.feed_core_key(k);
+                }
+            }
+        }
+        true
+    }
+
+    fn feed_core_key(&mut self, key: KeyEvent) {
+        let actions = self.editor.handle_key(key);
+        self.handle_actions(actions);
+        self.drain_editor_events();
+    }
+
+    fn flush_mapping_timeout(&mut self) -> bool {
+        let Some(deadline) = self.mappings.pending_deadline() else {
+            return false;
+        };
+        let now = Instant::now();
+        if now < deadline {
+            return false;
+        }
+        let mode = self.mapping_mode();
+        let keys = self.mappings.flush_pending(mode, now);
+        if keys.is_empty() {
+            return false;
+        }
+        for key in keys {
+            if self.quit || self.editor.should_quit() {
+                break;
+            }
+            if self.overlay.is_some() {
+                break;
+            }
+            self.feed_core_key(key);
+        }
+        true
+    }
+
+    fn handle_overlay_key(&mut self, key: KeyEvent) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        let close = match key.code {
+            KeyCode::Esc | KeyCode::Enter => true,
+            KeyCode::Char('q') if !key.modifiers.ctrl && !key.modifiers.alt => true,
+            KeyCode::Char('c') if key.modifiers.ctrl => true,
+            _ => false,
+        };
+        if close {
+            self.overlay = None;
+            if self.overlay.is_none() {
+                self.overlay = self.pending_pagers.pop_front();
+            }
+            return;
+        }
+        let line_count = overlay.lines().len();
+        let max_scroll = line_count.saturating_sub(1);
+        let page = 15usize;
+        if key.modifiers.ctrl && !key.modifiers.alt {
+            if let KeyCode::Char(c) = key.code {
+                match c.to_ascii_lowercase() {
+                    'd' => overlay.scroll = (overlay.scroll + page).min(max_scroll),
+                    'u' => overlay.scroll = overlay.scroll.saturating_sub(page),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if key.modifiers.alt {
+            return;
+        }
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                overlay.scroll = (overlay.scroll + 1).min(max_scroll);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                overlay.scroll = overlay.scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                overlay.scroll = (overlay.scroll + page).min(max_scroll);
+            }
+            KeyCode::PageUp => {
+                overlay.scroll = overlay.scroll.saturating_sub(page);
+            }
+            KeyCode::Char('g') | KeyCode::Home => overlay.scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => overlay.scroll = max_scroll,
+            _ => {}
+        }
+    }
+
+    fn handle_actions(&mut self, actions: Vec<EditorAction>) {
+        for action in actions {
+            match action {
+                EditorAction::Quit => {
+                    self.quit = true;
+                }
+                EditorAction::OpenTerminal { id, command, cwd } => {
+                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+                    let (program, args) = match command {
+                        Some(cmd) => (shell, vec!["-c".to_string(), cmd]),
+                        None => (shell, Vec::new()),
+                    };
+                    let opts = TerminalSpawnOptions {
+                        program,
+                        args,
+                        cwd,
+                        cols: 80,
+                        rows: 24,
+                        env: vec![
+                            ("TERM".to_string(), "xterm-256color".to_string()),
+                            ("COLORTERM".to_string(), "truecolor".to_string()),
+                        ],
+                    };
+                    if let Err(err) = self.terminals.spawn(id, opts) {
+                        self.editor.notify(
+                            lugide_core::MessageLevel::Error,
+                            format!("E475: Failed to open terminal: {err}"),
+                        );
+                        self.editor.on_terminal_exit(id, None);
+                    }
+                }
+                EditorAction::CloseTerminal(id) => {
+                    self.terminals.close(id);
+                    self.terminal_sizes.remove(&id);
+                }
+                EditorAction::TerminalInput { id, keys } => {
+                    let _ = self.terminals.write_keys(id, &keys);
+                }
+                EditorAction::TerminalPaste { id, text } => {
+                    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+                    let bracketed = self
+                        .terminals
+                        .snapshot(id)
+                        .map(|s| s.bracketed_paste)
+                        .unwrap_or(false);
+                    let payload = if bracketed {
+                        format!("\x1b[200~{normalized}\x1b[201~")
+                    } else {
+                        normalized
+                    };
+                    let _ = self.terminals.write_bytes(id, payload.as_bytes());
+                }
+                EditorAction::TerminalScroll {
+                    id,
+                    delta,
+                    to_bottom,
+                } => {
+                    if to_bottom {
+                        self.terminals.scroll_to_bottom(id);
+                    } else {
+                        self.terminals.scroll(id, delta);
+                    }
+                }
+                EditorAction::ShellCommand { command, cwd } => {
+                    let label = command.clone();
+                    let shown = command.clone();
+                    let (tx, rx) = mpsc::channel();
+                    let _ = std::thread::Builder::new()
+                        .name("lugide-shell".to_string())
+                        .spawn(move || {
+                            let shell =
+                                std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+                            let output = std::process::Command::new(&shell)
+                                .arg("-c")
+                                .arg(&command)
+                                .current_dir(&cwd)
+                                .output();
+                            let text = match output {
+                                Ok(out) => {
+                                    let code = out
+                                        .status
+                                        .code()
+                                        .map(|c| c.to_string())
+                                        .unwrap_or_else(|| "signal".to_string());
+                                    let stdout = String::from_utf8_lossy(&out.stdout);
+                                    let stderr = String::from_utf8_lossy(&out.stderr);
+                                    format!(":!{label}\n{stdout}{stderr}\n[Process exited {code}]")
+                                }
+                                Err(err) => format!(":!{label}\nFailed to run command: {err}"),
+                            };
+                            let _ = tx.send(text);
+                        });
+                    self.shell_jobs.push(ShellJob { rx });
+                    self.editor.notify(
+                        lugide_core::MessageLevel::Info,
+                        format!("Running: :!{shown}"),
+                    );
+                }
+                EditorAction::InteractiveShell { cwd } => {
+                    self.pending_interactive_shell = Some(cwd);
+                }
+                EditorAction::RebuildExtensions => match self.host.begin_rebuild() {
+                    Ok(()) => {}
+                    Err(err) => {
+                        self.editor.notify(
+                            lugide_core::MessageLevel::Error,
+                            format!("LugideRebuild: {err}"),
+                        );
+                    }
+                },
+                EditorAction::RunExtensionCommand {
+                    command,
+                    args,
+                    extension: _,
+                } => {
+                    if !self.host.invoke_command(&command, &args) {
+                        self.editor.notify(
+                            lugide_core::MessageLevel::Error,
+                            format!("E492: Not an editor command: {command}"),
+                        );
+                    }
+                }
+                EditorAction::OpenPager { title, content } => {
+                    let overlay = Overlay::new(title, content);
+                    if self.overlay.is_some() {
+                        self.pending_pagers.push_back(overlay);
+                    } else {
+                        self.overlay = Some(overlay);
+                    }
+                }
+                EditorAction::SetMapping {
+                    mode,
+                    lhs,
+                    rhs,
+                    recursive,
+                } => {
+                    let Some(map_mode) = parse_map_mode(&mode) else {
+                        continue;
+                    };
+                    let lhs_keys = match self.mappings.parse_keys(&lhs) {
+                        Ok(k) if !k.is_empty() => k,
+                        Ok(_) => {
+                            self.editor.notify(
+                                lugide_core::MessageLevel::Error,
+                                "E471: Argument required",
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            self.editor
+                                .notify(lugide_core::MessageLevel::Error, err.to_string());
+                            continue;
+                        }
+                    };
+                    let rhs_keys = match self.mappings.parse_keys(&rhs) {
+                        Ok(k) => k,
+                        Err(err) => {
+                            self.editor
+                                .notify(lugide_core::MessageLevel::Error, err.to_string());
+                            continue;
+                        }
+                    };
+                    if let Err(err) = self
+                        .mappings
+                        .set_mapping(map_mode, lhs_keys, rhs_keys, recursive)
+                    {
+                        self.editor
+                            .notify(lugide_core::MessageLevel::Error, err.to_string());
+                    }
+                }
+                EditorAction::RemoveMapping { mode, lhs } => {
+                    let Some(map_mode) = parse_map_mode(&mode) else {
+                        continue;
+                    };
+                    match self.mappings.parse_keys(&lhs) {
+                        Ok(keys) => {
+                            self.mappings.remove_mapping(map_mode, &keys);
+                        }
+                        Err(err) => {
+                            self.editor
+                                .notify(lugide_core::MessageLevel::Error, err.to_string());
+                        }
+                    }
+                }
+                EditorAction::ClearMappings { mode } => match mode {
+                    Some(m) => {
+                        if let Some(map_mode) = parse_map_mode(&m) {
+                            self.mappings.clear_mappings(Some(map_mode));
+                        }
+                    }
+                    None => self.mappings.clear_mappings(None),
+                },
+                EditorAction::ListMappings => {
+                    let mut lines = Vec::new();
+                    for m in self.mappings.mappings() {
+                        lines.push(format!(
+                            "{}  {}   {}",
+                            map_mode_char(m.mode),
+                            format_keys(&m.lhs),
+                            format_keys(&m.rhs)
+                        ));
+                    }
+                    if lines.is_empty() {
+                        lines.push("No mappings defined.".to_string());
+                    }
+                    let overlay = Overlay::new("Mappings", lines.join("\n"));
+                    if self.overlay.is_some() {
+                        self.pending_pagers.push_back(overlay);
+                    } else {
+                        self.overlay = Some(overlay);
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_background(&mut self) -> bool {
+        let mut dirty = false;
+
+        // Terminal output and process exits.
+        let events = self.terminals.poll();
+        if !events.is_empty() {
+            dirty = true;
+        }
+        for event in events {
+            match event {
+                lugide_terminal::TerminalEvent::Exited(id, status) => {
+                    self.editor.on_terminal_exit(id, status);
+                }
+                lugide_terminal::TerminalEvent::Output(_) => {}
+                lugide_terminal::TerminalEvent::Title(id, title) => {
+                    self.editor.notify(
+                        lugide_core::MessageLevel::Info,
+                        format!("Terminal {id}: {title}"),
+                    );
+                }
+            }
+        }
+
+        // Shell jobs.
+        let mut finished = Vec::new();
+        let mut remaining = Vec::new();
+        for job in self.shell_jobs.drain(..) {
+            match job.rx.try_recv() {
+                Ok(text) => finished.push(text),
+                Err(mpsc::TryRecvError::Empty) => remaining.push(job),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished.push("Shell command terminated without output".to_string());
+                }
+            }
+        }
+        self.shell_jobs = remaining;
+        for text in finished {
+            let overlay = Overlay::new("Shell Output", text);
+            if self.overlay.is_some() || !self.pending_pagers.is_empty() {
+                self.pending_pagers.push_back(overlay);
+            } else {
+                self.overlay = Some(overlay);
+            }
+            dirty = true;
+        }
+
+        // Keep extensions informed of the latest editor state.
+        self.host.set_editor_state(self.sdk_state());
+
+        // Extension host events.
+        let host_events = self.host.poll();
+        if !host_events.is_empty() {
+            dirty = true;
+        }
+        for event in host_events {
+            self.handle_host_event(event);
+        }
+        if self.drain_editor_events() {
+            dirty = true;
+        }
+        if self.overlay.is_none() && !self.pending_pagers.is_empty() {
+            self.overlay = self.pending_pagers.pop_front();
+            dirty = true;
+        }
+        dirty
+    }
+
+    fn handle_host_event(&mut self, event: HostEvent) {
+        match event {
+            HostEvent::Registrations(regs) => {
+                let names: Vec<String> = regs.iter().map(|r| r.extension.clone()).collect();
+                self.apply_registrations(regs);
+                if !names.is_empty() {
+                    self.editor.notify(
+                        lugide_core::MessageLevel::Info,
+                        format!("Extensions loaded: {}", names.join(", ")),
+                    );
+                }
+            }
+            HostEvent::Notification {
+                extension,
+                level,
+                message,
+            } => {
+                let level = match level {
+                    LogLevel::Info => lugide_core::MessageLevel::Info,
+                    LogLevel::Warning => lugide_core::MessageLevel::Warning,
+                    LogLevel::Error => lugide_core::MessageLevel::Error,
+                };
+                self.editor.notify(level, format!("{extension}: {message}"));
+            }
+            HostEvent::Request {
+                extension,
+                request_id,
+                request,
+            } => self.handle_host_request(extension, request_id, request),
+            HostEvent::CommandFinished {
+                extension,
+                command,
+                result,
+            } => {
+                if let Err(err) = result {
+                    self.editor.notify(
+                        lugide_core::MessageLevel::Error,
+                        format!("{extension}: {command}: {err}"),
+                    );
+                }
+            }
+            HostEvent::ExtensionCrashed { extension, message } => {
+                self.editor.notify(
+                    lugide_core::MessageLevel::Error,
+                    format!("Extension '{extension}' failed: {message}"),
+                );
+            }
+            HostEvent::BuildStarted => {
+                self.editor
+                    .notify(lugide_core::MessageLevel::Info, "Building extensions...");
+            }
+            HostEvent::BuildFinished(outcome) => {
+                if outcome.success {
+                    let names = self.host.active_extensions();
+                    if names.is_empty() {
+                        self.editor.notify(
+                            lugide_core::MessageLevel::Info,
+                            "LugideRebuild: extensions built successfully",
+                        );
+                    } else {
+                        self.editor.notify(
+                            lugide_core::MessageLevel::Info,
+                            format!("LugideRebuild: extensions loaded: {}", names.join(", ")),
+                        );
+                    }
+                } else {
+                    let summary = if outcome.errors.is_empty() {
+                        "extension build failed".to_string()
+                    } else {
+                        format!(
+                            "extension build failed: {}",
+                            outcome
+                                .errors
+                                .iter()
+                                .take(1)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        )
+                    };
+                    self.editor
+                        .notify(lugide_core::MessageLevel::Error, summary);
+                    let mut content = String::new();
+                    if !outcome.errors.is_empty() {
+                        content.push_str("Errors:\n");
+                        content.push_str(&outcome.errors.join("\n"));
+                        content.push_str("\n\n");
+                    }
+                    if !outcome.output.is_empty() {
+                        content.push_str("Build output:\n");
+                        content.push_str(&outcome.output);
+                    }
+                    if content.is_empty() {
+                        content.push_str("Extension build failed without diagnostic output.");
+                    }
+                    let overlay = Overlay::new("Extension Build Output", content);
+                    if self.overlay.is_some() || !self.pending_pagers.is_empty() {
+                        self.pending_pagers.push_back(overlay);
+                    } else {
+                        self.overlay = Some(overlay);
+                    }
+                }
+            }
+            HostEvent::Log { message } => {
+                if !message.is_empty() {
+                    self.editor
+                        .notify(lugide_core::MessageLevel::Warning, message);
+                }
+            }
+        }
+    }
+
+    fn handle_host_request(&mut self, extension: String, request_id: u64, request: HostRequest) {
+        match request {
+            HostRequest::GetActiveBufferText => {
+                let result = self
+                    .editor
+                    .extension_get_text(None)
+                    .map(serde_json::Value::String);
+                self.host.respond(&extension, request_id, result);
+            }
+            HostRequest::ApplyEdits { edits } => {
+                let converted: Vec<lugide_core::ExtensionTextEdit> = edits
+                    .into_iter()
+                    .map(|e| lugide_core::ExtensionTextEdit {
+                        start_line: e.start_line,
+                        start_col: e.start_col,
+                        end_line: e.end_line,
+                        end_col: e.end_col,
+                        text: e.text,
+                    })
+                    .collect();
+                let result = self
+                    .editor
+                    .extension_apply_edits(&converted)
+                    .map(|_| serde_json::Value::Null);
+                self.host.respond(&extension, request_id, result);
+                self.drain_editor_events();
+            }
+            HostRequest::RequestAction { action } => {
+                let core_action = match action {
+                    EditorActionRequest::OpenFile { path } => {
+                        ExtensionActionRequest::OpenFile(path)
+                    }
+                    EditorActionRequest::Save => ExtensionActionRequest::Save,
+                    EditorActionRequest::Quit { bang } => ExtensionActionRequest::Quit { bang },
+                    EditorActionRequest::SetOption { name, value } => {
+                        ExtensionActionRequest::SetOption { name, value }
+                    }
+                    EditorActionRequest::SetCursor { line, col } => {
+                        ExtensionActionRequest::SetCursor { line, col }
+                    }
+                    EditorActionRequest::ShowMessage { text } => {
+                        ExtensionActionRequest::ShowMessage(text)
+                    }
+                };
+                match self.editor.extension_request_action(core_action) {
+                    Ok(actions) => {
+                        self.host
+                            .respond(&extension, request_id, Ok(serde_json::Value::Null));
+                        self.handle_actions(actions);
+                    }
+                    Err(err) => {
+                        self.host.respond(&extension, request_id, Err(err));
+                    }
+                }
+                self.drain_editor_events();
+            }
+        }
+    }
+
+    fn apply_registrations(&mut self, regs: Vec<ExtensionRegistration>) {
+        let old = std::mem::take(&mut self.extension_mappings);
+        for (mode, lhs) in old {
+            self.mappings.remove_mapping(mode, &lhs);
+        }
+        let mut commands = Vec::new();
+        for reg in regs {
+            for c in &reg.commands {
+                commands.push(ExtensionCommandInfo {
+                    name: c.name.clone(),
+                    extension: reg.extension.clone(),
+                    description: c.description.clone(),
+                });
+            }
+            for m in &reg.mappings {
+                let Some(mode) = parse_map_mode(&m.mode) else {
+                    self.editor.notify(
+                        lugide_core::MessageLevel::Error,
+                        format!(
+                            "Extension '{}': invalid mapping mode '{}'",
+                            reg.extension, m.mode
+                        ),
+                    );
+                    continue;
+                };
+                let lhs = match self.mappings.parse_keys(&m.lhs) {
+                    Ok(k) if !k.is_empty() => k,
+                    Ok(_) => continue,
+                    Err(err) => {
+                        self.editor.notify(
+                            lugide_core::MessageLevel::Error,
+                            format!(
+                                "Extension '{}': invalid mapping lhs '{}': {err}",
+                                reg.extension, m.lhs
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                let rhs = match self.mappings.parse_keys(&m.rhs) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        self.editor.notify(
+                            lugide_core::MessageLevel::Error,
+                            format!(
+                                "Extension '{}': invalid mapping rhs '{}': {err}",
+                                reg.extension, m.rhs
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                if let Err(err) = self
+                    .mappings
+                    .set_mapping(mode, lhs.clone(), rhs, m.recursive)
+                {
+                    self.editor.notify(
+                        lugide_core::MessageLevel::Error,
+                        format!("Extension '{}': {err}", reg.extension),
+                    );
+                } else {
+                    self.extension_mappings.push((mode, lhs));
+                }
+            }
+        }
+        commands.sort_by(|a, b| a.name.cmp(&b.name));
+        commands.dedup_by(|a, b| a.name == b.name);
+        self.editor.set_extension_commands(commands);
+    }
+
+    fn sdk_state(&self) -> EditorState {
+        let info = self.editor.extension_buffer_info();
+        EditorState {
+            active_buffer: info.map(|i| BufferInfo {
+                id: i.id,
+                path: i.path,
+                modified: i.modified,
+                line_count: i.line_count,
+                cursor_line: i.cursor_line,
+                cursor_col: i.cursor_col,
+                mode: i.mode,
+            }),
+            mode: lugide_core::mode_slug(self.editor.mode()).to_string(),
+            cwd: self.editor.cwd().display().to_string(),
+        }
+    }
+
+    fn drain_editor_events(&mut self) -> bool {
+        let events = self.editor.drain_events();
+        if events.is_empty() {
+            return false;
+        }
+        self.host.set_editor_state(self.sdk_state());
+        let mut any = false;
+        for event in events {
+            let sdk = match event {
+                EditorEvent::ModeChanged { from, to } => Event {
+                    name: "mode_changed".to_string(),
+                    data: serde_json::json!({
+                        "from": lugide_core::mode_slug(from),
+                        "to": lugide_core::mode_slug(to),
+                    }),
+                },
+                EditorEvent::BufferChanged { buffer } => Event {
+                    name: "buffer_changed".to_string(),
+                    data: serde_json::json!({ "buffer": buffer }),
+                },
+                EditorEvent::BufferSaved { buffer, path } => Event {
+                    name: "buffer_saved".to_string(),
+                    data: serde_json::json!({
+                        "buffer": buffer,
+                        "path": path.map(|p| p.display().to_string()),
+                    }),
+                },
+                EditorEvent::BufferOpened { buffer, path } => Event {
+                    name: "buffer_opened".to_string(),
+                    data: serde_json::json!({
+                        "buffer": buffer,
+                        "path": path.map(|p| p.display().to_string()),
+                    }),
+                },
+                EditorEvent::BufferClosed { buffer } => Event {
+                    name: "buffer_closed".to_string(),
+                    data: serde_json::json!({ "buffer": buffer }),
+                },
+                EditorEvent::CursorMoved { buffer, line, col } => Event {
+                    name: "cursor_moved".to_string(),
+                    data: serde_json::json!({
+                        "buffer": buffer,
+                        "line": line + 1,
+                        "column": col + 1,
+                    }),
+                },
+            };
+            self.host.dispatch_event(&sdk);
+            any = true;
+        }
+        any
+    }
+
+    fn sync_terminal_sizes(&mut self, width: u16, height: u16) {
+        let area_h = height.saturating_sub(1).max(1);
+        let rects = self.editor.layout(width, area_h);
+        for r in rects {
+            let Some(win) = self.editor.window(r.window) else {
+                continue;
+            };
+            let bid = win.buffer_id();
+            let Some(tid) = self.editor.buffer(bid).and_then(|b| b.terminal_id()) else {
+                continue;
+            };
+            let cols = r.width.max(1);
+            let rows = if r.height >= 2 { r.height - 1 } else { 1 };
+            if self.terminal_sizes.get(&tid) != Some(&(cols, rows)) {
+                let _ = self.terminals.resize(tid, cols, rows);
+                self.terminal_sizes.insert(tid, (cols, rows));
+            }
+        }
+    }
+}
+
+fn parse_map_mode(mode: &str) -> Option<MapMode> {
+    let m = mode.trim().to_ascii_lowercase();
+    match m.as_str() {
+        "n" | "normal" => Some(MapMode::Normal),
+        "i" | "insert" => Some(MapMode::Insert),
+        "v" | "visual" | "x" => Some(MapMode::Visual),
+        "c" | "cmdline" | "command" | "command-line" | "command_line" => Some(MapMode::Cmdline),
+        "t" | "terminal" => Some(MapMode::Terminal),
+        _ => None,
+    }
+}
+
+fn map_mode_char(mode: MapMode) -> char {
+    match mode {
+        MapMode::Normal => 'n',
+        MapMode::Visual => 'v',
+        MapMode::Cmdline => 'c',
+        MapMode::Insert => 'i',
+        MapMode::Terminal => 't',
+    }
+}

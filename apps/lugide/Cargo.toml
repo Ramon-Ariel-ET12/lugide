@@ -1,0 +1,21 @@
+[package]
+name = "lugide"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lugide"
+path = "src/main.rs"
+
+[dependencies]
+lugide-input.workspace = true
+lugide-config.workspace = true
+lugide-search.workspace = true
+lugide-ex.workspace = true
+lugide-core.workspace = true
+lugide-terminal.workspace = true
+lugide-tui.workspace = true
+lugide-extension-sdk.workspace = true
+lugide-extension-host.workspace = true
+serde_json.workspace = true

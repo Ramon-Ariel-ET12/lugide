@@ -1,0 +1,18 @@
+[package]
+name = "lugide-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lugide-input.workspace = true
+lugide-core.workspace = true
+lugide-terminal.workspace = true
+lugide-config.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+base64.workspace = true

@@ -1,0 +1,1089 @@
+use crate::buffer::{load_file, normalize_path};
+use crate::registers::Registers;
+use crate::search_state::SearchState;
+use crate::window::{LayoutNode, SplitDir};
+use crate::{
+    Buffer, BufferId, CommandLine, Cursor, EditorAction, EditorEvent, ExtensionBufferInfo,
+    ExtensionCommandInfo, FileFormat, Message, MessageLevel, Mode, TerminalId, VisualSelection,
+    Window, WindowId, WindowRect,
+};
+use lugide_config::{canonical_option_name, is_boolean_option, OptionValue, Options};
+use lugide_input::{KeyCode, KeyEvent};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operator {
+    Delete,
+    Change,
+    Yank,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OperatorPending {
+    pub op: Operator,
+    pub count: usize,
+    pub register: Option<char>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Pending {
+    #[default]
+    None,
+    G,
+    Z,
+    Find {
+        forward: bool,
+        till: bool,
+    },
+    ReplaceChar,
+    Register,
+    TextObject {
+        around: bool,
+    },
+    Window,
+    TerminalEscape,
+    InsertRegister,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InsertEntry {
+    LowerI,
+    UpperI,
+    LowerA,
+    UpperA,
+    OpenBelow,
+    OpenAbove,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BlockChange {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InsertSession {
+    pub entry: InsertEntry,
+    pub count: usize,
+    pub typed: String,
+    pub replace: bool,
+    pub replace_backups: Vec<Option<char>>,
+    pub block_change: Option<BlockChange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FindRepeat {
+    pub forward: bool,
+    pub till: bool,
+    pub ch: char,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InputState {
+    pub count: Option<usize>,
+    pub register: Option<char>,
+    pub operator: Option<OperatorPending>,
+    pub pending: Pending,
+    pub insert: Option<InsertSession>,
+    pub visual_anchor: Option<Cursor>,
+    pub last_find: Option<FindRepeat>,
+    pub last_visual: Option<VisualSelection>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Capture {
+    pub keys: Vec<KeyEvent>,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConfirmState {
+    pub pattern: lugide_search::SearchPattern,
+    pub pattern_raw: String,
+    pub replacement: String,
+    pub global: bool,
+    pub line: usize,
+    pub last_line: usize,
+    pub search_from: usize,
+    pub current: Option<(usize, usize)>,
+    pub current_repl: String,
+    pub prompt: String,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Editor {
+    pub(crate) mode: Mode,
+    pub(crate) buffers: Vec<Buffer>,
+    pub(crate) windows: Vec<Window>,
+    pub(crate) layout: LayoutNode,
+    pub(crate) active_window: WindowId,
+    pub(crate) next_buffer_id: BufferId,
+    pub(crate) next_window_id: WindowId,
+    pub(crate) next_terminal_id: TerminalId,
+    pub(crate) registers: Registers,
+    pub(crate) cwd: PathBuf,
+    pub(crate) global_options: Options,
+    pub(crate) buffer_options: HashMap<BufferId, HashMap<&'static str, OptionValue>>,
+    pub(crate) window_options: HashMap<WindowId, HashMap<&'static str, OptionValue>>,
+    pub(crate) search: SearchState,
+    pub(crate) cmdline: Option<CommandLine>,
+    pub(crate) cmd_history: Vec<String>,
+    pub(crate) cmd_history_index: Option<usize>,
+    pub(crate) cmd_draft: String,
+    pub(crate) status: Option<Message>,
+    pub(crate) confirm: Option<ConfirmState>,
+    pub(crate) input: InputState,
+    pub(crate) extension_commands: Vec<ExtensionCommandInfo>,
+    pub(crate) events: Vec<EditorEvent>,
+    pub(crate) quit_requested: bool,
+    pub(crate) last_area: (u16, u16),
+    pub(crate) capture: Option<Capture>,
+    pub(crate) last_change_keys: Option<Vec<KeyEvent>>,
+    pub(crate) replaying: bool,
+    pub(crate) pending_block_change: Option<BlockChange>,
+}
+
+impl Editor {
+    pub fn new(options: Options, cwd: PathBuf) -> Self {
+        let mut editor = Self {
+            mode: Mode::Normal,
+            buffers: Vec::new(),
+            windows: Vec::new(),
+            layout: LayoutNode::leaf(1),
+            active_window: 1,
+            next_buffer_id: 1,
+            next_window_id: 1,
+            next_terminal_id: 1,
+            registers: Registers::default(),
+            cwd,
+            global_options: options,
+            buffer_options: HashMap::new(),
+            window_options: HashMap::new(),
+            search: SearchState::new(),
+            cmdline: None,
+            cmd_history: Vec::new(),
+            cmd_history_index: None,
+            cmd_draft: String::new(),
+            status: None,
+            confirm: None,
+            input: InputState::default(),
+            extension_commands: Vec::new(),
+            events: Vec::new(),
+            quit_requested: false,
+            last_area: (80, 24),
+            capture: None,
+            last_change_keys: None,
+            replaying: false,
+            pending_block_change: None,
+        };
+        let bid = editor.next_buffer_id;
+        editor.next_buffer_id += 1;
+        editor.buffers.push(Buffer::new_text(
+            bid,
+            None,
+            String::new(),
+            FileFormat::Lf,
+            true,
+            false,
+        ));
+        let wid = 1;
+        editor.next_window_id = 2;
+        editor.windows.push(Window::new(wid, bid));
+        editor.layout = LayoutNode::leaf(wid);
+        editor
+    }
+
+    pub(crate) fn create_text_buffer(
+        &mut self,
+        path: Option<PathBuf>,
+        text: String,
+        format: FileFormat,
+        eol: bool,
+        empty_terminated_line: bool,
+    ) -> BufferId {
+        let id = self.next_buffer_id;
+        self.next_buffer_id += 1;
+        self.buffers.push(Buffer::new_text(
+            id,
+            path,
+            text,
+            format,
+            eol,
+            empty_terminated_line,
+        ));
+        id
+    }
+
+    pub(crate) fn open_path_in_new_buffer(&mut self, path: &Path) -> Result<BufferId, String> {
+        let normalized = normalize_path(path);
+        if let Some(existing) = self
+            .buffers
+            .iter()
+            .find(|b| b.path().is_some_and(|p| normalize_path(p) == normalized))
+        {
+            return Ok(existing.id());
+        }
+        match load_file(path) {
+            Ok((text, format, eol)) => {
+                let empty_terminated = text.is_empty() && eol;
+                let id =
+                    self.create_text_buffer(Some(normalized), text, format, eol, empty_terminated);
+                self.emit(EditorEvent::BufferOpened {
+                    buffer: id,
+                    path: Some(path.to_path_buf()),
+                });
+                Ok(id)
+            }
+            Err(err) if err == "ENOENT" => {
+                let id = self.create_text_buffer(
+                    Some(normalized),
+                    String::new(),
+                    FileFormat::Lf,
+                    true,
+                    false,
+                );
+                self.emit(EditorEvent::BufferOpened {
+                    buffer: id,
+                    path: Some(path.to_path_buf()),
+                });
+                Ok(id)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn open_files(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut first_done = false;
+        let initial_id = self.buffers.first().map(|b| b.id());
+        for raw in paths {
+            let p = if raw.is_absolute() {
+                raw.clone()
+            } else {
+                self.cwd.join(raw)
+            };
+            if !first_done && initial_id.is_some() && self.windows.len() == 1 {
+                let normalized = normalize_path(&p);
+                match load_file(&p) {
+                    Ok((text, format, eol)) => {
+                        let empty_terminated = text.is_empty() && eol;
+                        if let Some(buf) = self.buffers.first_mut() {
+                            *buf = Buffer::new_text(
+                                buf.id(),
+                                Some(normalized),
+                                text,
+                                format,
+                                eol,
+                                empty_terminated,
+                            );
+                        }
+                        if let Some(bid) = initial_id {
+                            self.emit(EditorEvent::BufferOpened {
+                                buffer: bid,
+                                path: Some(p.clone()),
+                            });
+                        }
+                        first_done = true;
+                        continue;
+                    }
+                    Err(err) if err == "ENOENT" => {
+                        if let Some(buf) = self.buffers.first_mut() {
+                            *buf = Buffer::new_text(
+                                buf.id(),
+                                Some(normalized),
+                                String::new(),
+                                FileFormat::Lf,
+                                true,
+                                false,
+                            );
+                        }
+                        if let Some(bid) = initial_id {
+                            self.emit(EditorEvent::BufferOpened {
+                                buffer: bid,
+                                path: Some(p.clone()),
+                            });
+                        }
+                        first_done = true;
+                        continue;
+                    }
+                    Err(err) => {
+                        self.notify(MessageLevel::Error, err);
+                        continue;
+                    }
+                }
+            }
+            match self.open_path_in_new_buffer(&p) {
+                Ok(id) => {
+                    if !first_done {
+                        if let Some(w) = self.windows.first_mut() {
+                            w.buffer = id;
+                            w.cursor = Cursor { line: 0, col: 0 };
+                            w.top_line = 0;
+                            w.left_col = 0;
+                        }
+                        first_done = true;
+                    }
+                }
+                Err(err) => {
+                    self.notify(MessageLevel::Error, err);
+                }
+            }
+        }
+        self.clamp_all_cursors();
+    }
+
+    pub(crate) fn emit(&mut self, event: EditorEvent) {
+        self.events.push(event);
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: Mode) {
+        if self.mode != mode {
+            let from = self.mode;
+            self.mode = mode;
+            self.emit(EditorEvent::ModeChanged { from, to: mode });
+        }
+    }
+
+    pub(crate) fn window_index(&self, id: WindowId) -> Option<usize> {
+        self.windows.iter().position(|w| w.id == id)
+    }
+
+    pub(crate) fn buffer_index(&self, id: BufferId) -> Option<usize> {
+        self.buffers.iter().position(|b| b.id == id)
+    }
+
+    pub fn window(&self, id: WindowId) -> Option<&Window> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    pub(crate) fn window_mut(&mut self, id: WindowId) -> Option<&mut Window> {
+        self.windows.iter_mut().find(|w| w.id == id)
+    }
+
+    pub fn buffer(&self, id: BufferId) -> Option<&Buffer> {
+        self.buffers.iter().find(|b| b.id == id)
+    }
+
+    pub(crate) fn buffer_mut(&mut self, id: BufferId) -> Option<&mut Buffer> {
+        self.buffers.iter_mut().find(|b| b.id == id)
+    }
+
+    pub(crate) fn active_buffer_id(&self) -> BufferId {
+        self.window(self.active_window)
+            .map(|w| w.buffer)
+            .unwrap_or_else(|| self.buffers.first().map(|b| b.id()).unwrap_or(1))
+    }
+
+    pub(crate) fn active_cursor(&self) -> Cursor {
+        self.window(self.active_window)
+            .map(|w| w.cursor)
+            .unwrap_or(Cursor { line: 0, col: 0 })
+    }
+
+    pub(crate) fn active_buffer(&self) -> &Buffer {
+        let bid = self.active_buffer_id();
+        self.buffer(bid).unwrap_or_else(|| &self.buffers[0])
+    }
+
+    pub(crate) fn active_buffer_mut(&mut self) -> &mut Buffer {
+        let bid = self.active_buffer_id();
+        let idx = self.buffer_index(bid).unwrap_or(0);
+        &mut self.buffers[idx]
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> Vec<EditorAction> {
+        self.handle_key_internal(key, false)
+    }
+
+    pub(crate) fn handle_key_internal(
+        &mut self,
+        key: KeyEvent,
+        replaying: bool,
+    ) -> Vec<EditorAction> {
+        let in_repeat_blocked_mode = matches!(self.mode, Mode::CommandLine | Mode::Terminal);
+        if !replaying {
+            if in_repeat_blocked_mode {
+                self.capture = None;
+            } else if self.capture.is_none()
+                && self.mode == Mode::Normal
+                && self.state_clean()
+                && self.confirm.is_none()
+            {
+                let generation = self.active_buffer().edit_serial;
+                self.capture = Some(Capture {
+                    keys: Vec::new(),
+                    generation,
+                });
+            }
+            if let Some(cap) = &mut self.capture {
+                cap.keys.push(key);
+            }
+        }
+        let before_cursor = self.active_cursor();
+        let before_serial = self.active_buffer().edit_serial;
+        let actions = self.dispatch_key(key);
+        let after_serial = self.active_buffer().edit_serial;
+        if after_serial != before_serial {
+            let bid = self.active_buffer_id();
+            self.emit(EditorEvent::BufferChanged { buffer: bid });
+        }
+        let after_cursor = self.active_cursor();
+        if after_cursor != before_cursor {
+            let bid = self.active_buffer_id();
+            self.emit(EditorEvent::CursorMoved {
+                buffer: bid,
+                line: after_cursor.line,
+                col: after_cursor.col,
+            });
+        }
+        if !replaying {
+            if matches!(self.mode, Mode::CommandLine | Mode::Terminal) {
+                self.capture = None;
+            } else if self.mode == Mode::Normal && self.state_clean() && self.confirm.is_none() {
+                if let Some(cap) = self.capture.take() {
+                    if self.active_buffer().edit_serial != cap.generation
+                        && !is_dot_repeat_sequence(&cap.keys)
+                    {
+                        self.last_change_keys = Some(cap.keys);
+                    }
+                }
+            }
+        }
+        actions
+    }
+
+    fn state_clean(&self) -> bool {
+        self.mode == Mode::Normal
+            && self.input.pending == Pending::None
+            && self.input.operator.is_none()
+            && self.input.count.is_none()
+            && self.input.register.is_none()
+            && self.input.insert.is_none()
+            && self.confirm.is_none()
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) -> Vec<EditorAction> {
+        if self.confirm.is_some() {
+            return self.handle_confirm_key(key);
+        }
+        match self.mode {
+            Mode::Normal => self.handle_normal_key(key),
+            Mode::Insert => self.handle_insert_key(key, false),
+            Mode::Replace => self.handle_insert_key(key, true),
+            Mode::Visual(kind) => self.handle_visual_key(key, kind),
+            Mode::CommandLine => self.handle_cmdline_key(key),
+            Mode::Terminal => self.handle_terminal_key(key),
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> Vec<EditorAction> {
+        match self.mode {
+            Mode::Insert | Mode::Replace => {
+                for ch in text.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        self.insert_newline();
+                    } else if ch == '\t' {
+                        self.insert_tab();
+                    } else {
+                        self.insert_char(ch);
+                    }
+                }
+                self.ensure_cursor_visible(self.active_window);
+                Vec::new()
+            }
+            Mode::CommandLine => {
+                if let Some(cl) = &mut self.cmdline {
+                    insert_text_at_cursor(cl, text.replace(['\n', '\r'], " "));
+                }
+                Vec::new()
+            }
+            Mode::Terminal => {
+                let Some(id) = self.current_terminal_id() else {
+                    return Vec::new();
+                };
+                vec![EditorAction::TerminalPaste {
+                    id,
+                    text: text.to_string(),
+                }]
+            }
+            Mode::Normal => {
+                if !self.active_buffer().is_text() {
+                    return Vec::new();
+                }
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                if normalized.is_empty() {
+                    return Vec::new();
+                }
+                let bid = self.active_buffer_id();
+                let cursor = self.active_cursor();
+                let inserted_len = normalized.chars().count();
+                let (offset, ends_with_newline) = {
+                    let buf = self.active_buffer();
+                    let off = buf.char_offset(cursor.line, cursor.col);
+                    let eol = normalized.ends_with('\n');
+                    (off, eol)
+                };
+                if let Some(buf) = self.buffer_mut(bid) {
+                    buf.begin_group();
+                    buf.edit_range(offset, offset, &normalized);
+                    if ends_with_newline && offset + inserted_len >= buf.text.len_chars() {
+                        buf.set_eol(true);
+                    }
+                    buf.end_group();
+                }
+                let new_cursor = {
+                    let buf = self.active_buffer();
+                    let end = (offset + inserted_len).min(buf.text.len_chars());
+                    let raw = buf.cursor_at_offset(end.saturating_sub(1));
+                    buf.clamp_normal(raw)
+                };
+                if let Some(w) = self.window_mut(self.active_window) {
+                    w.cursor = new_cursor;
+                    w.desired_col = None;
+                }
+                self.emit(EditorEvent::BufferChanged { buffer: bid });
+                self.ensure_cursor_visible(self.active_window);
+                Vec::new()
+            }
+            Mode::Visual(_) => Vec::new(),
+        }
+    }
+
+    pub(crate) fn effective_options_map(&self, window_id: WindowId) -> Options {
+        let mut opts = self.global_options.clone();
+        if let Some(w) = self.window(window_id) {
+            if let Some(local) = self.buffer_options.get(&w.buffer) {
+                for (name, value) in local {
+                    let _ = opts.set(name, *value);
+                }
+            }
+            if let Some(local) = self.window_options.get(&window_id) {
+                for (name, value) in local {
+                    let _ = opts.set(name, *value);
+                }
+            }
+            if self
+                .buffer(w.buffer)
+                .is_some_and(|b| b.terminal_id().is_some())
+            {
+                opts.wrap = false;
+                opts.number = false;
+                opts.relativenumber = false;
+                opts.scrolloff = 0;
+            }
+        }
+        opts
+    }
+
+    pub fn effective_options(&self, window: WindowId) -> Options {
+        self.effective_options_map(window)
+    }
+
+    pub(crate) fn active_options(&self) -> Options {
+        self.effective_options_map(self.active_window)
+    }
+
+    pub(crate) fn set_option_value(
+        &mut self,
+        scope: crate::ex_impl::OptionScope,
+        name: &str,
+        value: OptionValue,
+        toggle: Option<bool>,
+    ) -> Result<(), String> {
+        let canonical =
+            canonical_option_name(name).ok_or_else(|| format!("E518: Unknown option: {name}"))?;
+        let is_bool = is_boolean_option(canonical).unwrap_or(false);
+        let is_global = matches!(
+            canonical,
+            "ignorecase" | "smartcase" | "hlsearch" | "wrapscan" | "showmode" | "ruler"
+        );
+        let is_window = matches!(
+            canonical,
+            "number" | "relativenumber" | "wrap" | "scrolloff"
+        );
+        let is_buffer = matches!(
+            canonical,
+            "tabstop" | "shiftwidth" | "expandtab" | "autoindent"
+        );
+        let current = match scope {
+            crate::ex_impl::OptionScope::Global => self
+                .global_options
+                .get(canonical)
+                .ok_or_else(|| format!("E518: Unknown option: {name}"))?,
+            crate::ex_impl::OptionScope::Local | crate::ex_impl::OptionScope::Set => self
+                .active_options()
+                .get(canonical)
+                .ok_or_else(|| format!("E518: Unknown option: {name}"))?,
+        };
+        let new_value = match (current, toggle) {
+            (_, Some(t)) => {
+                if is_bool {
+                    OptionValue::Bool(t)
+                } else {
+                    return Err(format!("E474: Invalid argument: {name}"));
+                }
+            }
+            (OptionValue::Bool(_), None) => {
+                if let Some(b) = value.as_bool() {
+                    OptionValue::Bool(b)
+                } else {
+                    return Err(format!("E474: Invalid value for option '{canonical}'"));
+                }
+            }
+            (OptionValue::Int(_), None) => {
+                if let Some(n) = value.as_int() {
+                    OptionValue::Int(n)
+                } else {
+                    return Err(format!("E474: Invalid value for option '{canonical}'"));
+                }
+            }
+        };
+        if is_bool && new_value.as_bool().is_none() {
+            return Err(format!("E474: Invalid value for option '{canonical}'"));
+        }
+        if !is_bool && new_value.as_int().is_none() {
+            return Err(format!("E474: Invalid value for option '{canonical}'"));
+        }
+        match scope {
+            crate::ex_impl::OptionScope::Global => {
+                self.global_options
+                    .set(canonical, new_value)
+                    .map_err(|e| e.to_string())?;
+            }
+            crate::ex_impl::OptionScope::Local => {
+                if is_global {
+                    self.global_options
+                        .set(canonical, new_value)
+                        .map_err(|e| e.to_string())?;
+                } else if is_window {
+                    let wid = self.active_window;
+                    self.window_options
+                        .entry(wid)
+                        .or_default()
+                        .insert(canonical, new_value);
+                } else if is_buffer {
+                    let bid = self.active_buffer_id();
+                    self.buffer_options
+                        .entry(bid)
+                        .or_default()
+                        .insert(canonical, new_value);
+                } else {
+                    self.global_options
+                        .set(canonical, new_value)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            crate::ex_impl::OptionScope::Set => {
+                if is_global {
+                    self.global_options
+                        .set(canonical, new_value)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.global_options
+                        .set(canonical, new_value)
+                        .map_err(|e| e.to_string())?;
+                    if is_window {
+                        let wid = self.active_window;
+                        self.window_options
+                            .entry(wid)
+                            .or_default()
+                            .insert(canonical, new_value);
+                    } else if is_buffer {
+                        let bid = self.active_buffer_id();
+                        self.buffer_options
+                            .entry(bid)
+                            .or_default()
+                            .insert(canonical, new_value);
+                    }
+                }
+                if canonical == "hlsearch" {
+                    if let Some(true) = new_value.as_bool() {
+                        self.search.suppressed = false;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_cursor_visible(&mut self, window_id: WindowId) {
+        let Some(widx) = self.window_index(window_id) else {
+            return;
+        };
+        let buffer_id = self.windows[widx].buffer;
+        let is_terminal = self
+            .buffer(buffer_id)
+            .is_some_and(|b| b.terminal_id().is_some());
+        if is_terminal {
+            return;
+        }
+        let opts = self.effective_options_map(window_id);
+        let height = self.windows[widx].view_height.max(1);
+        let width = self.windows[widx].view_width.max(1);
+        let (cursor, mut top, mut left) = {
+            let w = &self.windows[widx];
+            (w.cursor, w.top_line, w.left_col)
+        };
+        let (line_count, line_len, cursor_display_col) = {
+            let Some(buf) = self.buffer(buffer_id) else {
+                return;
+            };
+            let cursor = if matches!(self.mode, Mode::Insert | Mode::Replace) {
+                buf.clamp_insert(cursor)
+            } else {
+                buf.clamp_normal(cursor)
+            };
+            let display_col = cursor_display_column(buf, cursor, opts.tabstop);
+            (buf.line_count(), buf.line_len(cursor.line), display_col)
+        };
+        let _ = line_len;
+        let scrolloff = opts.scrolloff.min(height.saturating_sub(1) / 2);
+        if cursor.line < top + scrolloff {
+            top = cursor.line.saturating_sub(scrolloff);
+        }
+        if cursor.line + scrolloff >= top + height {
+            top = (cursor.line + scrolloff + 1).saturating_sub(height);
+        }
+        let last_line = line_count.saturating_sub(1);
+        if top > last_line {
+            top = last_line;
+        }
+        if last_line + 1 < height && top > 0 && scrolloff == 0 {
+            // Keep view anchored when buffer fits; leave top as set when cursor moved.
+            if cursor.line + 1 < height {
+                top = 0;
+            }
+        }
+        if opts.wrap {
+            left = 0;
+        } else {
+            if cursor_display_col < left {
+                left = cursor_display_col;
+            }
+            if cursor_display_col >= left + width {
+                left = cursor_display_col + 1 - width;
+            }
+        }
+        let raw_cursor = self.windows[widx].cursor;
+        let new_cursor = match self.buffer(buffer_id) {
+            Some(buf) if matches!(self.mode, Mode::Insert | Mode::Replace) => {
+                buf.clamp_insert(raw_cursor)
+            }
+            Some(buf) => buf.clamp_normal(raw_cursor),
+            None => raw_cursor,
+        };
+        let w = &mut self.windows[widx];
+        w.top_line = top;
+        w.left_col = left;
+        w.cursor = new_cursor;
+    }
+
+    pub fn set_view_sizes(&mut self, sizes: &[(WindowId, u16, u16)]) {
+        for (wid, w, h) in sizes {
+            if let Some(win) = self.window_mut(*wid) {
+                win.view_width = (*w as usize).max(1);
+                win.view_height = (*h as usize).max(1);
+            }
+        }
+        let ids: Vec<WindowId> = self.windows.iter().map(|w| w.id).collect();
+        for id in ids {
+            self.ensure_cursor_visible(id);
+        }
+    }
+
+    pub fn set_window_scroll(&mut self, window: WindowId, top_line: usize, left_col: usize) {
+        let max_line = self
+            .window(window)
+            .and_then(|w| {
+                self.buffer(w.buffer)
+                    .map(|b| b.line_count().saturating_sub(1))
+            })
+            .unwrap_or(0);
+        if let Some(win) = self.window_mut(window) {
+            win.top_line = top_line.min(max_line);
+            win.left_col = left_col;
+        }
+    }
+
+    pub fn note_screen_size(&mut self, width: u16, height: u16) {
+        self.last_area = (width.max(1), height.max(1));
+    }
+
+    pub fn layout(&self, width: u16, height: u16) -> Vec<WindowRect> {
+        let mut out = Vec::new();
+        let area = WindowRect {
+            window: 0,
+            x: 0,
+            y: 0,
+            width: width.max(1),
+            height: height.max(1),
+        };
+        self.layout.place(area, &mut out);
+        out
+    }
+
+    pub(crate) fn split_current_window(
+        &mut self,
+        dir: SplitDir,
+        buffer: Option<BufferId>,
+    ) -> WindowId {
+        let new_id = self.next_window_id;
+        self.next_window_id += 1;
+        let bid = buffer.unwrap_or_else(|| self.active_buffer_id());
+        self.windows.push(Window::new(new_id, bid));
+        let current = self.active_window;
+        let new_first = true;
+        self.layout.split_leaf(current, new_id, dir, new_first);
+        self.active_window = new_id;
+        self.ensure_cursor_visible(new_id);
+        new_id
+    }
+
+    pub(crate) fn focus_window(&mut self, id: WindowId) {
+        if self.window(id).is_some() {
+            self.active_window = id;
+            self.input.visual_anchor = None;
+            self.input.pending = Pending::None;
+            self.input.operator = None;
+            self.input.count = None;
+            self.input.register = None;
+            self.ensure_cursor_visible(id);
+        }
+    }
+
+    pub(crate) fn focus_next_window(&mut self) {
+        let mut order = Vec::new();
+        self.layout.leaves(&mut order);
+        if order.len() < 2 {
+            return;
+        }
+        if let Some(pos) = order.iter().position(|w| *w == self.active_window) {
+            let next = order[(pos + 1) % order.len()];
+            self.focus_window(next);
+        }
+    }
+
+    pub(crate) fn focus_direction(&mut self, dir: SplitDir, forward: bool) {
+        let (w, h) = self.last_area;
+        let rects = self.layout(w, h.saturating_sub(1).max(1));
+        let Some(active_rect) = rects.iter().find(|r| r.window == self.active_window) else {
+            return;
+        };
+        let acx = active_rect.x as i32 * 2 + active_rect.width as i32;
+        let acy = active_rect.y as i32 * 2 + active_rect.height as i32;
+        let mut best: Option<(WindowId, i32)> = None;
+        for r in &rects {
+            if r.window == self.active_window {
+                continue;
+            }
+            let rcx = r.x as i32 * 2 + r.width as i32;
+            let rcy = r.y as i32 * 2 + r.height as i32;
+            let (dx, dy) = (rcx - acx, rcy - acy);
+            let ok = match (dir, forward) {
+                (SplitDir::Vertical, true) => dx > 0,
+                (SplitDir::Vertical, false) => dx < 0,
+                (SplitDir::Horizontal, true) => dy > 0,
+                (SplitDir::Horizontal, false) => dy < 0,
+            };
+            if !ok {
+                continue;
+            }
+            let dist = dx.abs() + dy.abs();
+            if match best {
+                Some((_, best_dist)) => dist < best_dist,
+                None => true,
+            } {
+                best = Some((r.window, dist));
+            }
+        }
+        if let Some((id, _)) = best {
+            self.focus_window(id);
+        }
+    }
+
+    pub(crate) fn close_window_actions(
+        &mut self,
+        id: WindowId,
+        force: bool,
+    ) -> Result<Vec<EditorAction>, String> {
+        if self.windows.len() <= 1 {
+            return Err("E444: Cannot close last window".to_string());
+        }
+        let Some(widx) = self.window_index(id) else {
+            return Ok(Vec::new());
+        };
+        let buffer_id = self.windows[widx].buffer;
+        let modified = self
+            .buffer(buffer_id)
+            .map(|b| b.is_modified())
+            .unwrap_or(false);
+        let is_terminal = self
+            .buffer(buffer_id)
+            .is_some_and(|b| b.terminal_id().is_some());
+        if modified && !force && !is_terminal {
+            let other_window_shows = self
+                .windows
+                .iter()
+                .any(|w| w.id != id && w.buffer == buffer_id);
+            if !other_window_shows {
+                return Err("E37: No write since last change (add ! to override)".to_string());
+            }
+        }
+        let mut actions = Vec::new();
+        let was_active = self.active_window == id;
+        self.windows.remove(widx);
+        self.window_options.remove(&id);
+        self.layout.remove_leaf(id);
+        if was_active {
+            let mut order = Vec::new();
+            self.layout.leaves(&mut order);
+            if let Some(&next) = order.last() {
+                self.active_window = next;
+            }
+        }
+        let still_shown = self.windows.iter().any(|w| w.buffer == buffer_id);
+        if is_terminal && !still_shown {
+            if let Some(tid) = self.buffer(buffer_id).and_then(|b| b.terminal_id()) {
+                actions.push(EditorAction::CloseTerminal(tid));
+            }
+            self.buffers.retain(|b| b.id() != buffer_id);
+            self.buffer_options.remove(&buffer_id);
+            self.emit(EditorEvent::BufferClosed { buffer: buffer_id });
+        }
+        if was_active {
+            self.ensure_cursor_visible(self.active_window);
+        }
+        Ok(actions)
+    }
+
+    pub(crate) fn terminal_ids(&self) -> Vec<TerminalId> {
+        self.buffers
+            .iter()
+            .filter_map(|b| b.terminal_id())
+            .collect()
+    }
+
+    pub(crate) fn current_terminal_id(&self) -> Option<TerminalId> {
+        self.active_buffer().terminal_id()
+    }
+
+    pub(crate) fn request_quit(&mut self, force: bool, all: bool) -> Vec<EditorAction> {
+        if all || self.windows.len() <= 1 {
+            if !force {
+                let modified: Vec<String> = self
+                    .buffers
+                    .iter()
+                    .filter(|b| b.is_modified())
+                    .map(|b| b.display_name())
+                    .collect();
+                if !modified.is_empty() {
+                    self.notify(
+                        MessageLevel::Error,
+                        "E37: No write since last change (add ! to override)",
+                    );
+                    return Vec::new();
+                }
+            }
+            let mut actions = Vec::new();
+            for tid in self.terminal_ids() {
+                actions.push(EditorAction::CloseTerminal(tid));
+            }
+            self.quit_requested = true;
+            actions.push(EditorAction::Quit);
+            actions
+        } else {
+            let wid = self.active_window;
+            match self.close_window_actions(wid, force) {
+                Ok(actions) => actions,
+                Err(err) => {
+                    self.notify(MessageLevel::Error, err);
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    pub(crate) fn active_buffer_info(&self) -> ExtensionBufferInfo {
+        let w = self.window(self.active_window);
+        let (line, col) = w
+            .map(|w| (w.cursor.line + 1, w.cursor.col + 1))
+            .unwrap_or((1, 1));
+        ExtensionBufferInfo {
+            id: self.active_buffer_id(),
+            path: self.active_buffer().path().map(|p| p.display().to_string()),
+            modified: self.active_buffer().is_modified(),
+            line_count: self.active_buffer().line_count(),
+            cursor_line: line,
+            cursor_col: col,
+            mode: crate::mode_slug(self.mode).to_string(),
+        }
+    }
+
+    pub(crate) fn clamp_all_cursors(&mut self) {
+        for i in 0..self.windows.len() {
+            let bid = self.windows[i].buffer;
+            let Some(buf) = self.buffer(bid) else {
+                continue;
+            };
+            let c = if matches!(self.mode, Mode::Insert | Mode::Replace) {
+                buf.clamp_insert(self.windows[i].cursor)
+            } else {
+                buf.clamp_normal(self.windows[i].cursor)
+            };
+            self.windows[i].cursor = c;
+            let wid = self.windows[i].id;
+            self.ensure_cursor_visible(wid);
+        }
+    }
+
+    pub(crate) fn clear_status(&mut self) {
+        self.status = None;
+    }
+}
+
+pub(crate) fn cursor_display_column(buffer: &Buffer, cursor: Cursor, tabstop: usize) -> usize {
+    let chars = buffer.line_chars(cursor.line);
+    let mut col = 0usize;
+    let ts = tabstop.max(1);
+    for (i, ch) in chars.iter().enumerate() {
+        if i >= cursor.col {
+            break;
+        }
+        if *ch == '\t' {
+            col += ts - (col % ts);
+        } else {
+            col += unicode_width::UnicodeWidthChar::width(*ch).unwrap_or(0);
+        }
+    }
+    col
+}
+
+pub(crate) fn insert_text_at_cursor(cl: &mut CommandLine, text: String) {
+    let byte_idx = char_to_byte(&cl.text, cl.cursor);
+    cl.text.insert_str(byte_idx, &text);
+    cl.cursor += text.chars().count();
+}
+
+pub(crate) fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
+}
+
+fn is_dot_repeat_sequence(keys: &[KeyEvent]) -> bool {
+    let mut idx = 0;
+    while idx < keys.len() {
+        match &keys[idx].code {
+            KeyCode::Char(c) if c.is_ascii_digit() && !(idx == 0 && *c == '0') => idx += 1,
+            KeyCode::Char('.') if idx == keys.len() - 1 => return true,
+            _ => return false,
+        }
+    }
+    false
+}

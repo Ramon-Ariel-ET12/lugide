@@ -1,0 +1,13 @@
+[package]
+name = "lugide-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lugide-input.workspace = true
+portable-pty.workspace = true
+vt100.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+libc.workspace = true
