@@ -4,9 +4,9 @@ Lugide extensions are written in Rust and compiled into standalone executables.
 They run as worker processes launched by the editor; no Lua, Vimscript, or
 embedded scripting runtime is involved.
 
-Extensions are trusted local programs running with your operating-system
+Extensions are trusted local Rust programs running with your operating-system
 permissions. The process boundary keeps the native ABI out of the contract and
-isolates crashes, but it is not a sandbox.
+isolates crashes and malformed IPC, but it is not a sandbox.
 
 ## Workspace layout
 
@@ -21,25 +21,25 @@ $XDG_CONFIG_HOME/lugide/extensions/
 ```
 
 Each extension crate builds a `[[bin]]` executable. The binary file stem is the
-extension name. `extensions_dir` in `config.toml` can point to a different
-workspace directory.
+extension name. Set `extensions_dir` in your Rust configuration project to use
+a different workspace.
 
 ## Minimal example
 
 A complete example lives in
 [`examples/extensions/lugide-example`](../examples/extensions/lugide-example).
-To use it, copy the example workspace into your extension directory and make
-the SDK path in its `Cargo.toml` point to this repository's
+Copy the example workspace into your extension directory and point the SDK
+dependency in its `Cargo.toml` to this repository's
 `crates/lugide-extension-sdk`:
 
 ```bash
 mkdir -p ~/.config/lugide/extensions
 cp -r examples/extensions/* ~/.config/lugide/extensions/
-# edit ~/.config/lugide/extensions/Cargo.toml:
+# edit ~/.config/lugide/extensions/lugide-example/Cargo.toml:
 #   lugide-extension-sdk = { path = "/absolute/path/to/lugide/crates/lugide-extension-sdk" }
 ```
 
-Start Lugide (it builds and loads existing extension workspaces in the
+Start Lugide (it builds and loads an existing extension workspace in the
 background) or run `:LugideRebuild` inside the editor.
 
 The example registers two commands and one mapping:
@@ -118,6 +118,12 @@ fn main() {
 positions are exclusive. Inserting at `(line_count, last_line_len + 1)` appends
 at the end of the buffer.
 
+`setup` runs during initialization before the host receives the handshake
+response; use it only for `register_command`, `register_mapping`, and
+`subscribe`. Calling `buffer_text()`, `apply_edits()`, or `request_action()`
+from `setup` returns an error ("extension is still initializing") rather than
+acting on the editor.
+
 ### Editor events
 
 `setup` can subscribe to:
@@ -131,39 +137,65 @@ at the end of the buffer.
 
 The event's editor state is updated before the callback runs.
 
-## Protocol
+## Protocol and limits
 
-The SDK hides a line-delimited JSON-RPC-style protocol over stdin/stdout:
+The SDK hides a bounded line-delimited JSON-RPC-style protocol over stdin/stdout:
 
-- Protocol version: `1` (`PROTOCOL_VERSION`), negotiated in an `initialize`
-  handshake. Incompatible workers are rejected with a clear error.
-- The host sends `initialize`, `invoke_command` requests, and `event`
-  notifications.
-- Workers send `register_command`, `register_mapping`, `subscribe`, and
-  `notify` notifications, plus `get_active_buffer_text`, `apply_edits`, and
-  `request_action` requests.
-- Extension binaries must not write non-protocol data to stdout; use stderr
-  for diagnostics or `ctx.notify` for user-visible messages.
-- Command invocation and initialization are bounded by a host timeout (5
-  seconds by default). Malformed messages are discarded without freezing the
-  editor; an unresponsive worker is terminated and reported.
+- Protocol version `1` (`PROTOCOL_VERSION`) is negotiated in `initialize`: the
+  host advertises its supported versions, the worker verifies its own version is
+  supported and replies with the selected version. Mismatches produce a clear
+  diagnostic instead of silent failure.
+- Messages are bounded to 1 MiB in both directions. Reading is incremental and
+  bounded; oversized lines are discarded/classified without unbounded allocation.
+- Outbound per-worker queue: 512 messages / 4 MiB. Critical responses (command
+  responses, host-request responses, initialize) are never silently dropped: if
+  the queue cannot accept one, the worker is failed/reported. Event lines are
+  bounded and may be dropped/coalesced under pressure.
+- Inbound shared queue: 1024 messages / 8 MiB estimated; workers experience
+  natural stdout backpressure when the host is busy. The host drains at most
+  256 messages / 2 MiB per poll.
+- Per-worker caps: 128 commands, 128 mappings, 64 subscriptions, 32 pending host
+  requests, 16 pending commands, 64 deferred events. Cursor/buffer events are
+  coalesced; high-frequency notifications and logs are rate-limited (8/s).
+  Request parameters are capped at 512 KiB and 1024 edits; notification text at
+  8 KiB.
+- Stderr stores the last 40 lines within a 64 KiB total tail; lines are capped
+  at 64 KiB.
+- Builds: 120 s timeout, 512 KiB captured diagnostics, 32 reported errors, at
+  most 32 extension binaries. Cargo processes run in their own process group and
+  are terminated/reaped on timeout; shutdown cancels an in-flight build and
+  waits for it to clean up within a bounded budget.
+- Command invocation and initialization timeouts default to 5 s. Worker
+  shutdown kills the process group and joins helper threads with bounded waits,
+  so a broken extension cannot freeze the editor.
+- Extension binaries must not write non-protocol data to stdout; use stderr for
+  diagnostics or `ctx.notify` for user-visible messages.
 
 ## Build and reload lifecycle
 
-`:LugideRebuild` (or the background build performed at startup when a workspace
-exists):
+`:LugideRebuild` is a unified rebuild of configuration and extensions (see
+[Configuration](CONFIGURATION.md)); at startup, Lugide loads the last valid
+configuration snapshot and builds an existing extension workspace in the
+background.
 
-1. Runs `cargo build --manifest-path <workspace>/Cargo.toml --target-dir
-   $XDG_CACHE_HOME/lugide/extensions-build --message-format=json` in a
-   background thread; the editor UI stays responsive.
-2. On success, gracefully stops the old worker processes, launches the new
-   binaries, collects their registrations, and replaces the extension command
-   and mapping registry.
-3. On failure, reports the build errors (and opens the compiler output in a
-   dismissible overlay) while keeping the previously working extensions active.
-4. If a worker crashes or hangs, it is reported and removed; registrations are
-   rebuilt from the remaining workers and removing an extension removes its
-   commands and mappings.
+1. `cargo build --manifest-path <workspace>/Cargo.toml --target-dir
+   $XDG_CACHE_HOME/lugide/extensions-build --message-format=json` runs in a
+   background thread; the UI stays responsive and compilation output is bounded.
+2. On compile success, candidate worker processes are launched alongside the
+   active generation and initialized. Candidate registrations are hidden until
+   the whole candidate generation initializes successfully.
+3. Only then is the candidate generation committed: old workers are retired with
+   a bounded grace period, candidate workers become active, and a full
+   registration snapshot replaces the command/mapping registry. When the
+   configuration project changed `extensions_dir`, that workspace path is
+   updated only at commit.
+4. If compilation fails, or any candidate worker fails to start/initialize or
+   times out, the entire candidate generation is terminated and the previously
+   active configuration, workspace, workers, commands, and mappings remain in
+   place. Compiler errors and worker diagnostics appear in a dismissible overlay.
+5. After commit, a crashing or hanging worker is reported and removed; its
+   registrations disappear and are rebuilt from the remaining workers. A failed
+   worker can be retried with `:LugideRebuild`.
 
-The extension workspace is not modified by the host; Cargo build artifacts go
-only to the staging/cache directory.
+The extension workspace source is never modified by the host; build artifacts
+go to the staging/cache directory.

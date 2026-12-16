@@ -54,7 +54,7 @@ Mappings
   :map :nmap :imap :vmap :xmap :cmap :tmap   :noremap variants
   :unmap :mapclear
   Notation: <Esc> <CR> <Space> <Tab> <BS> <C-x> <S-x> <A-x> <Leader>
-  Leader defaults to \\ (configurable in config.toml).
+  Leader defaults to \\ (configurable in the Rust configuration project).
 
 Terminal and shell
 ------------------
@@ -62,24 +62,17 @@ Terminal and shell
   :!command             run a shell command and show output (async)
   :sh                   start an interactive shell, return when it exits
 
-Extensions (Rust only)
-----------------------
-  :LugideRebuild        build and reload extensions from the configured workspace
-  Extension workspace defaults to $XDG_CONFIG_HOME/lugide/extensions.
-  See docs/EXTENSIONS.md and examples/extensions/lugide-example.
-
-Configuration
--------------
-  $XDG_CONFIG_HOME/lugide/config.toml (TOML):
-    leader = \"<Space>\"
-    timeoutlen = 1000
-    [options]
-    number = true
-    [[mappings]]
-    mode = \"n\"
-    lhs = \"<Leader>w\"
-    rhs = \":w<CR>\"
-  See docs/CONFIGURATION.md for the full format.
+Configuration and extensions (Rust only)
+----------------------------------------
+  :LugideConfigInit     create a starter Rust configuration project
+  :LugideMigrateConfig  convert legacy config.toml (TOML is no longer read)
+  :LugideRebuild        rebuild and apply Rust configuration and extensions
+  Project: $XDG_CONFIG_HOME/lugide/config/{Cargo.toml,src/main.rs}
+  SDK:     $XDG_CONFIG_HOME/lugide/sdk/lugide-config-sdk (managed)
+  Extensions workspace: $XDG_CONFIG_HOME/lugide/extensions
+  Persistent options/mappings are written in Rust using lugide_config_sdk;
+  runtime :set/:map change only the current session.
+  See docs/CONFIGURATION.md and docs/EXTENSIONS.md.
 
 Press Enter, q or Esc to close this help.
 ";

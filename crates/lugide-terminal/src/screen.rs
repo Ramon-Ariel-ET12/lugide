@@ -1,8 +1,15 @@
-//! VT emulation state, scrollback handling, and snapshot conversion.
+//! VT emulation state, scrollback handling, query responses, and snapshot conversion.
 
-use crate::graphics::{FilterPiece, GraphicsFilter, GraphicsState};
-use crate::{GraphicsImage, SessionId, TermCell, TermColor, TerminalSnapshot, DEFAULT_SCROLLBACK};
+use crate::graphics::{FilterPiece, GraphicsFilter, GraphicsState, ResponseSink};
+use crate::{
+    GraphicsCapabilities, GraphicsImage, SessionId, TermCell, TermColor, TerminalGeometry,
+    TerminalSnapshot, DEFAULT_SCROLLBACK,
+};
 use std::num::NonZeroU16;
+
+const MAX_TITLE_BYTES: usize = 256;
+const MAX_RESPONSES_PER_CALL: usize = 128;
+const INPUT_CHUNK_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Default)]
 pub(crate) struct TerminalCallbacks {
@@ -27,7 +34,8 @@ impl TerminalCallbacks {
 
 impl vt100::Callbacks for TerminalCallbacks {
     fn set_window_title(&mut self, _screen: &mut vt100::Screen, title: &[u8]) {
-        let title = String::from_utf8_lossy(title).into_owned();
+        let decoded = String::from_utf8_lossy(title);
+        let title = truncate_utf8(&decoded, MAX_TITLE_BYTES).to_string();
         if self.title.as_deref() != Some(title.as_str()) {
             self.title = Some(title);
             self.title_dirty = true;
@@ -35,157 +43,192 @@ impl vt100::Callbacks for TerminalCallbacks {
     }
 }
 
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub(crate) struct TerminalScreen {
     parser: vt100::Parser<TerminalCallbacks>,
     filter: GraphicsFilter,
     graphics: GraphicsState,
-    query_buffer: Vec<u8>,
+    geometry: TerminalGeometry,
 }
 
 impl TerminalScreen {
     pub(crate) fn new(rows: u16, cols: u16) -> Self {
-        let rows = match NonZeroU16::new(rows.max(1)) {
-            Some(value) => value,
-            None => NonZeroU16::MIN,
-        };
-        let cols = match NonZeroU16::new(cols.max(1)) {
-            Some(value) => value,
-            None => NonZeroU16::MIN,
-        };
+        let rows_nz = NonZeroU16::new(rows.max(1)).unwrap_or(NonZeroU16::MIN);
+        let cols_nz = NonZeroU16::new(cols.max(1)).unwrap_or(NonZeroU16::MIN);
         let parser = vt100::Parser::new_with_callbacks(
-            rows,
-            cols,
+            rows_nz,
+            cols_nz,
             DEFAULT_SCROLLBACK,
             TerminalCallbacks::default(),
         );
+        let geometry = TerminalGeometry {
+            rows: rows_nz.get(),
+            cols: cols_nz.get(),
+            pixel_width: 0,
+            pixel_height: 0,
+            cell_pixel_width: 0,
+            cell_pixel_height: 0,
+        };
         Self {
             parser,
             filter: GraphicsFilter::default(),
             graphics: GraphicsState::new(),
-            query_buffer: Vec::new(),
+            geometry,
         }
+    }
+
+    pub(crate) fn set_capabilities(&mut self, caps: GraphicsCapabilities) {
+        self.graphics.set_capabilities(caps);
+    }
+
+    pub(crate) fn set_geometry(&mut self, geometry: TerminalGeometry) {
+        let rows = NonZeroU16::new(geometry.rows.max(1)).unwrap_or(NonZeroU16::MIN);
+        let cols = NonZeroU16::new(geometry.cols.max(1)).unwrap_or(NonZeroU16::MIN);
+        self.parser.set_size(rows, cols);
+        self.geometry = geometry;
+        self.geometry.rows = rows.get();
+        self.geometry.cols = cols.get();
     }
 
     pub(crate) fn process_output(&mut self, bytes: &[u8], responses: &mut Vec<Vec<u8>>) {
-        self.query_buffer.extend_from_slice(bytes);
-        self.filter.push(bytes);
-        while let Some(piece) = self.filter.next_piece() {
-            match piece {
-                FilterPiece::Text(data) => self.parser.process(&data),
-                FilterPiece::Kitty(content) => {
-                    let (row, col) = self.parser.screen().cursor_position();
-                    self.graphics.handle_kitty(&content, row, col, responses);
-                }
-                FilterPiece::Iterm2(content) => {
-                    let (row, col) = self.parser.screen().cursor_position();
-                    self.graphics.handle_iterm(&content, row, col);
-                }
-            }
-        }
-        self.respond_to_queries(responses);
-    }
-
-    fn respond_to_queries(&mut self, responses: &mut Vec<Vec<u8>>) {
-        if self.query_buffer.len() > 128 * 1024 {
-            let cutoff = self.query_buffer.len() - 16;
-            self.query_buffer.drain(..cutoff);
-        }
-        let buf = std::mem::take(&mut self.query_buffer);
-        let mut i = 0usize;
-        let mut keep_from = None;
-        while i < buf.len() {
-            if buf[i] != 0x1b {
-                i += 1;
-                continue;
-            }
-            if i + 1 >= buf.len() {
-                keep_from = Some(i);
-                break;
-            }
-            match buf[i + 1] {
-                b'_' | b']' => {
-                    let mut j = i + 2;
-                    let mut end = None;
-                    while j < buf.len() {
-                        if buf[j] == 0x07 || buf[j] == 0x9c {
-                            end = Some(j + 1);
-                            break;
-                        }
-                        if buf[j] == 0x1b {
-                            if j + 1 >= buf.len() {
-                                break;
-                            }
-                            if buf[j + 1] == b'\\' {
-                                end = Some(j + 2);
-                                break;
-                            }
-                        }
-                        j += 1;
+        let mut sink = ResponseSink::new(responses, MAX_RESPONSES_PER_CALL);
+        for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
+            self.filter.push(chunk);
+            while let Some(piece) = self.filter.next_piece() {
+                match piece {
+                    FilterPiece::Text(data) => {
+                        self.parser.process(&data);
+                        self.graphics
+                            .set_alternate_screen(self.parser.screen().alternate_screen());
                     }
-                    match end {
-                        Some(next) => i = next,
-                        None => {
-                            keep_from = Some(i);
-                            break;
+                    FilterPiece::Csi(sequence) => {
+                        self.handle_csi(&sequence, &mut sink);
+                        self.graphics
+                            .set_alternate_screen(self.parser.screen().alternate_screen());
+                    }
+                    FilterPiece::Kitty(content) => {
+                        let (row, col, alternate) = {
+                            let screen = self.parser.screen();
+                            let (row, col) = screen.cursor_position();
+                            (row, col, screen.alternate_screen())
+                        };
+                        self.graphics
+                            .handle_kitty(&content, row, col, alternate, &mut sink);
+                    }
+                    FilterPiece::Iterm2(content) => {
+                        if self.graphics.iterm2_enabled() {
+                            let (row, col, alternate) = {
+                                let screen = self.parser.screen();
+                                let (row, col) = screen.cursor_position();
+                                (row, col, screen.alternate_screen())
+                            };
+                            self.graphics.handle_iterm(&content, row, col, alternate);
                         }
                     }
                 }
-                b'[' => {
-                    let mut j = i + 2;
-                    let mut final_byte = None;
-                    while j < buf.len() {
-                        let b = buf[j];
-                        if (0x40..=0x7e).contains(&b) {
-                            final_byte = Some((b, j));
-                            break;
-                        }
-                        if b == 0x1b {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    let Some((fb, end_pos)) = final_byte else {
-                        if j >= buf.len() {
-                            keep_from = Some(i);
-                            break;
-                        }
-                        i = j;
-                        continue;
-                    };
-                    let params = &buf[i + 2..end_pos];
-                    if fb == b'c' && matches!(params, b"" | b"0") {
-                        responses.push(b"\x1b[?1;2c".to_vec());
-                    } else if fb == b'c' && matches!(params, b">" | b">0") {
-                        responses.push(b"\x1b[>0;0;0c".to_vec());
-                    } else if fb == b'n' && params == b"6" {
-                        let (row, col) = self.parser.screen().cursor_position();
-                        responses.push(
-                            format!("\x1b[{};{}R", row.saturating_add(1), col.saturating_add(1))
-                                .into_bytes(),
-                        );
-                    }
-                    i = end_pos + 1;
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-        if let Some(start) = keep_from {
-            if start < buf.len() {
-                self.query_buffer = buf[start..].to_vec();
             }
         }
     }
 
-    pub(crate) fn set_size(&mut self, cols: u16, rows: u16) {
-        let Some(rows) = NonZeroU16::new(rows.max(1)) else {
+    fn handle_csi(&mut self, sequence: &[u8], sink: &mut ResponseSink) {
+        if sequence.len() < 3 {
+            self.parser.process(sequence);
             return;
+        }
+        let final_byte = sequence[sequence.len() - 1];
+        let params = &sequence[2..sequence.len() - 1];
+        match final_byte {
+            b'c' if params.is_empty() || params == b"0" => {
+                sink.push(b"\x1b[?1;2c".to_vec());
+            }
+            b'c' if params == b">" || params == b">0" => {
+                sink.push(b"\x1b[>0;0;0c".to_vec());
+            }
+            b'n' if params == b"6" => {
+                let (row, col) = self.parser.screen().cursor_position();
+                sink.push(
+                    format!("\x1b[{};{}R", row.saturating_add(1), col.saturating_add(1))
+                        .into_bytes(),
+                );
+            }
+            b'n' if params == b"?6" => {
+                let (row, col) = self.parser.screen().cursor_position();
+                sink.push(
+                    format!(
+                        "\x1b[?{};{};1R",
+                        row.saturating_add(1),
+                        col.saturating_add(1)
+                    )
+                    .into_bytes(),
+                );
+            }
+            b't' if params == b"14" => {
+                let height = self.geometry.pixel_height;
+                let width = self.geometry.pixel_width;
+                sink.push(format!("\x1b[4;{height};{width}t").into_bytes());
+            }
+            b't' if params == b"16" => {
+                let height = self.cell_pixel_height();
+                let width = self.cell_pixel_width();
+                sink.push(format!("\x1b[6;{height};{width}t").into_bytes());
+            }
+            b't' if params == b"18" => {
+                let (rows, cols) = self.viewport_size();
+                sink.push(format!("\x1b[8;{rows};{cols}t").into_bytes());
+            }
+            _ => self.parser.process(sequence),
+        }
+    }
+
+    fn viewport_size(&self) -> (u16, u16) {
+        let (rows_nz, cols_nz) = self.parser.screen().size();
+        let rows = if self.geometry.rows > 0 {
+            self.geometry.rows
+        } else {
+            rows_nz.get()
         };
-        let Some(cols) = NonZeroU16::new(cols.max(1)) else {
-            return;
+        let cols = if self.geometry.cols > 0 {
+            self.geometry.cols
+        } else {
+            cols_nz.get()
         };
-        self.parser.set_size(rows, cols);
+        (rows, cols)
+    }
+
+    fn cell_pixel_width(&self) -> u16 {
+        if self.geometry.cell_pixel_width > 0 {
+            return self.geometry.cell_pixel_width;
+        }
+        let (_, cols) = self.viewport_size();
+        if self.geometry.pixel_width > 0 && cols > 0 {
+            let value = u32::from(self.geometry.pixel_width) / u32::from(cols);
+            u16::try_from(value).unwrap_or(u16::MAX)
+        } else {
+            0
+        }
+    }
+
+    fn cell_pixel_height(&self) -> u16 {
+        if self.geometry.cell_pixel_height > 0 {
+            return self.geometry.cell_pixel_height;
+        }
+        let (rows, _) = self.viewport_size();
+        if self.geometry.pixel_height > 0 && rows > 0 {
+            let value = u32::from(self.geometry.pixel_height) / u32::from(rows);
+            u16::try_from(value).unwrap_or(u16::MAX)
+        } else {
+            0
+        }
     }
 
     pub(crate) fn application_cursor(&self) -> bool {
@@ -238,6 +281,7 @@ impl TerminalScreen {
         } else {
             None
         };
+        let alternate_screen = screen.alternate_screen();
 
         TerminalSnapshot {
             id,
@@ -246,12 +290,14 @@ impl TerminalScreen {
             cells,
             cursor,
             title: self.parser.callbacks().title(),
-            alternate_screen: screen.alternate_screen(),
+            alternate_screen,
             scrollback_len,
             scrollback_offset,
             bracketed_paste: screen.bracketed_paste(),
             application_cursor: screen.application_cursor(),
-            graphics: self.graphics.placements(scrollback_offset, rows, cols),
+            graphics: self
+                .graphics
+                .placements(scrollback_offset, rows, cols, alternate_screen),
         }
     }
 

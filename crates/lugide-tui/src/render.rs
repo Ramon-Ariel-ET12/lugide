@@ -30,7 +30,7 @@ pub(crate) fn render_frame(
     terminals: &TerminalManager,
     overlay: Option<&Overlay>,
     rects: &[WindowRect],
-    cell_px: (u32, u32),
+    cell_px: Option<(u32, u32)>,
     graphics_any: bool,
 ) -> RenderOutput {
     let area = frame.area();
@@ -120,7 +120,7 @@ fn render_editor(
     editor: &Editor,
     terminals: &TerminalManager,
     rects: &[WindowRect],
-    cell_px: (u32, u32),
+    cell_px: Option<(u32, u32)>,
     graphics_any: bool,
 ) -> (Option<(u16, u16)>, Vec<PlacementSpec>) {
     let mode = editor.mode();
@@ -184,15 +184,7 @@ fn render_editor(
                     }
                 }
                 if graphics_any && s.scrollback_offset == 0 {
-                    collect_placements(
-                        &mut placements,
-                        tid,
-                        r.window as u32,
-                        s,
-                        content,
-                        cell_px,
-                        terminals,
-                    );
+                    collect_placements(&mut placements, tid, s, content, cell_px, terminals);
                 }
             }
             draw_status_line(
@@ -315,10 +307,9 @@ fn term_cell_style(cell: &TermCell) -> Style {
 fn collect_placements(
     out: &mut Vec<PlacementSpec>,
     session: u64,
-    window_slot: u32,
     snap: &TerminalSnapshot,
     content: Rect,
-    cell_px: (u32, u32),
+    cell_px: Option<(u32, u32)>,
     terminals: &TerminalManager,
 ) {
     if snap.scrollback_offset != 0 {
@@ -328,51 +319,105 @@ fn collect_placements(
     let top = content.y as i64;
     let content_right = left + content.width as i64;
     let content_bottom = top + content.height as i64;
-    let cell_w = u64::from(cell_px.0.max(1));
-    let cell_h = u64::from(cell_px.1.max(1));
     for p in &snap.graphics {
+        if p.unicode_placeholder {
+            // Unicode placeholder forwarding is a documented limitation; do not
+            // turn a virtual placement into a misplaced direct placement.
+            continue;
+        }
         let Some(img) = terminals.image(session, p.image_id) else {
             continue;
         };
-        let cx = content.x as i64 + p.col as i64 + p.x_offset_cells as i64;
-        let cy = content.y as i64 + p.row as i64 + p.y_offset_cells as i64;
+        let cx = content.x as i64 + p.col as i64;
+        let cy = content.y as i64 + p.row as i64;
         if cx < left || cy < top || cx >= content_right || cy >= content_bottom {
             continue;
         }
-        let cols_raw = if p.cols > 0 {
-            u64::from(p.cols)
-        } else {
-            u64::from(img.width_px).div_ceil(cell_w)
-        };
-        let rows_raw = if p.rows > 0 {
-            u64::from(p.rows)
-        } else {
-            u64::from(img.height_px).div_ceil(cell_h)
-        };
         let avail_cols = (content_right - cx) as u64;
         let avail_rows = (content_bottom - cy) as u64;
-        let cols = cols_raw.min(avail_cols);
-        let rows = rows_raw.min(avail_rows);
-        if cols == 0 || rows == 0 {
+
+        let natural_source_w = if img.width_px > 0 {
+            u64::from(img.width_px)
+        } else if p.source_width > 0 {
+            u64::from(p.source_width)
+        } else {
+            0
+        };
+        let natural_source_h = if img.height_px > 0 {
+            u64::from(img.height_px)
+        } else if p.source_height > 0 {
+            u64::from(p.source_height)
+        } else {
+            0
+        };
+        let src_x = u64::try_from(p.x_pixel.max(0)).unwrap_or(0);
+        let src_y = u64::try_from(p.y_pixel.max(0)).unwrap_or(0);
+        let mut src_w = if p.source_width > 0 {
+            u64::from(p.source_width)
+        } else {
+            natural_source_w.saturating_sub(src_x)
+        };
+        let mut src_h = if p.source_height > 0 {
+            u64::from(p.source_height)
+        } else {
+            natural_source_h.saturating_sub(src_y)
+        };
+        if src_w == 0 || src_h == 0 {
             continue;
         }
-        let base = if p.placement_id == 0 {
-            1
+
+        let mut cols = if p.cols > 0 {
+            u64::from(p.cols)
+        } else if let (Some((cw, _)), true) = (cell_px, natural_source_w > 0) {
+            natural_source_w.div_ceil(u64::from(cw.max(1))).max(1)
         } else {
-            p.placement_id
+            0
         };
-        let placement_id = base.wrapping_mul(1000).wrapping_add(window_slot % 1000);
-        let placement_id = if placement_id == 0 { 1 } else { placement_id };
+        let mut rows = if p.rows > 0 {
+            u64::from(p.rows)
+        } else if let (Some((_, ch)), true) = (cell_px, natural_source_h > 0) {
+            natural_source_h.div_ceil(u64::from(ch.max(1))).max(1)
+        } else {
+            0
+        };
+
+        // Clip to the visible pane by cropping the source rectangle while
+        // keeping the advertised cell rectangle proportional.
+        if cols > avail_cols {
+            src_w = (src_w.saturating_mul(avail_cols.max(1)) / cols.max(1)).max(1);
+            cols = avail_cols;
+        }
+        if rows > avail_rows {
+            src_h = (src_h.saturating_mul(avail_rows.max(1)) / rows.max(1)).max(1);
+            rows = avail_rows;
+        }
+        if p.cols > 0 && cols == 0 {
+            continue;
+        }
+        if p.rows > 0 && rows == 0 {
+            continue;
+        }
+        if p.cols == 0 && cols > avail_cols {
+            cols = avail_cols;
+        }
+        if p.rows == 0 && rows > avail_rows {
+            rows = avail_rows;
+        }
+
         out.push(PlacementSpec {
             session,
             image_id: p.image_id,
-            placement_id,
+            serial: p.serial,
             x: cx as u16,
             y: cy as u16,
             cols: cols.min(u64::from(u32::MAX)) as u32,
             rows: rows.min(u64::from(u32::MAX)) as u32,
-            x_pixel: p.x_pixel,
-            y_pixel: p.y_pixel,
+            source_x: src_x.min(u64::from(u32::MAX)) as u32,
+            source_y: src_y.min(u64::from(u32::MAX)) as u32,
+            source_width: src_w.min(u64::from(u32::MAX)) as u32,
+            source_height: src_h.min(u64::from(u32::MAX)) as u32,
+            offset_x: p.x_offset_cells,
+            offset_y: p.y_offset_cells,
             z_index: p.z_index,
         });
     }

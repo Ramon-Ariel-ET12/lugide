@@ -6,10 +6,9 @@ mod pty;
 mod screen;
 
 use lugide_input::KeyEvent;
-use pty::{Session, ThreadMessage};
+use pty::Session;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::mpsc;
 use thiserror::Error;
 
 pub type SessionId = u64;
@@ -52,6 +51,24 @@ impl Default for TermCell {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalGeometry {
+    pub rows: u16,
+    pub cols: u16,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+    pub cell_pixel_width: u16,
+    pub cell_pixel_height: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphicsCapabilities {
+    pub kitty: bool,
+    pub kitty_unicode_placeholders: bool,
+    pub kitty_cursor_policy: bool,
+    pub iterm2: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphicsPlacement {
     pub image_id: u32,
@@ -62,11 +79,17 @@ pub struct GraphicsPlacement {
     /// Cell extent (0 means natural/unspecified).
     pub cols: u32,
     pub rows: u32,
+    /// Kitty source rectangle x/y in pixels.
     pub x_pixel: i32,
     pub y_pixel: i32,
+    /// Kitty X/Y pixel offsets within the anchor cell (legacy field names).
     pub x_offset_cells: i32,
     pub y_offset_cells: i32,
     pub z_index: i32,
+    pub serial: u64,
+    pub unicode_placeholder: bool,
+    pub source_width: u32,
+    pub source_height: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +103,7 @@ pub struct GraphicsImage {
     pub data: Vec<u8>,
     /// Whether raw data is zlib-compressed (`o=z`).
     pub compressed: bool,
+    pub generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,8 +129,7 @@ pub struct TerminalSpawnOptions {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
-    pub cols: u16,
-    pub rows: u16,
+    pub geometry: TerminalGeometry,
     pub env: Vec<(String, String)>,
 }
 
@@ -125,16 +148,28 @@ pub enum TerminalError {
     Spawn(String),
     #[error("terminal I/O error: {0}")]
     Io(String),
+    #[error("terminal input backpressure: {0}")]
+    Backpressure(String),
+    #[error("terminal limit: {0}")]
+    Limit(String),
 }
 
 pub const DEFAULT_SCROLLBACK: usize = 10000;
+pub const MAX_TERMINAL_SESSIONS: usize = 16;
+
+pub(crate) const MAX_PENDING_OUTPUT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PENDING_INPUT_BYTES: usize = 256 * 1024;
 
 const MAX_MESSAGES_PER_POLL: usize = 256;
+const MAX_BYTES_PER_POLL: usize = 256 * 1024;
+const PER_SESSION_MESSAGES_PER_POLL: usize = 64;
+const PER_SESSION_BYTES_PER_POLL: usize = 64 * 1024;
 
+#[derive(Default)]
 pub struct TerminalManager {
     sessions: BTreeMap<SessionId, Session>,
-    tx: mpsc::Sender<ThreadMessage>,
-    rx: mpsc::Receiver<ThreadMessage>,
+    graphics_capabilities: GraphicsCapabilities,
+    round_robin_last: Option<SessionId>,
 }
 
 impl std::fmt::Debug for TerminalManager {
@@ -143,17 +178,6 @@ impl std::fmt::Debug for TerminalManager {
         f.debug_struct("TerminalManager")
             .field("sessions", &ids)
             .finish()
-    }
-}
-
-impl Default for TerminalManager {
-    fn default() -> Self {
-        let (tx, rx) = mpsc::channel();
-        Self {
-            sessions: BTreeMap::new(),
-            tx,
-            rx,
-        }
     }
 }
 
@@ -172,9 +196,24 @@ impl TerminalManager {
                 "terminal session {id} already exists"
             )));
         }
-        let session = Session::spawn(id, opts, self.tx.clone())?;
+        if self.sessions.len() >= MAX_TERMINAL_SESSIONS {
+            return Err(TerminalError::Limit(format!(
+                "maximum number of terminal sessions reached ({MAX_TERMINAL_SESSIONS})"
+            )));
+        }
+        let mut session = Session::spawn(id, opts)?;
+        session
+            .screen_mut()
+            .set_capabilities(self.graphics_capabilities);
         self.sessions.insert(id, session);
         Ok(())
+    }
+
+    pub fn set_graphics_capabilities(&mut self, caps: GraphicsCapabilities) {
+        self.graphics_capabilities = caps;
+        for session in self.sessions.values_mut() {
+            session.screen_mut().set_capabilities(caps);
+        }
     }
 
     /// Terminate the session's process and release resources. Idempotent.
@@ -182,13 +221,23 @@ impl TerminalManager {
         if let Some(mut session) = self.sessions.remove(&id) {
             session.kill();
         }
+        if self.round_robin_last == Some(id) {
+            self.round_robin_last = None;
+        }
     }
 
     pub fn close_all(&mut self) {
-        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
-        for id in ids {
-            self.close(id);
+        if self.sessions.is_empty() {
+            return;
         }
+        let mut removed: Vec<Session> = std::mem::take(&mut self.sessions).into_values().collect();
+        for session in &mut removed {
+            session.begin_shutdown();
+        }
+        for mut session in removed {
+            session.finish_shutdown();
+        }
+        self.round_robin_last = None;
     }
 
     pub fn exists(&self, id: SessionId) -> bool {
@@ -219,53 +268,73 @@ impl TerminalManager {
         session.write_bytes(bytes)
     }
 
-    pub fn resize(&mut self, id: SessionId, cols: u16, rows: u16) -> Result<(), TerminalError> {
+    pub fn resize(
+        &mut self,
+        id: SessionId,
+        geometry: TerminalGeometry,
+    ) -> Result<(), TerminalError> {
         let session = self
             .sessions
             .get_mut(&id)
             .ok_or(TerminalError::NotFound(id))?;
-        session.resize(cols, rows)
+        session.resize(geometry)
     }
 
     /// Non-blocking poll for process output/exit events. Must be cheap to call every frame.
     pub fn poll(&mut self) -> Vec<TerminalEvent> {
         let mut events = Vec::new();
         let mut output_reported: BTreeSet<SessionId> = BTreeSet::new();
+        let mut total_messages = 0usize;
+        let mut total_bytes = 0usize;
 
-        for _ in 0..MAX_MESSAGES_PER_POLL {
-            let Ok(message) = self.rx.try_recv() else {
+        for id in self.poll_order() {
+            if total_messages >= MAX_MESSAGES_PER_POLL || total_bytes >= MAX_BYTES_PER_POLL {
                 break;
+            }
+            let remaining_messages = MAX_MESSAGES_PER_POLL - total_messages;
+            let remaining_bytes = MAX_BYTES_PER_POLL - total_bytes;
+            let max_messages = PER_SESSION_MESSAGES_PER_POLL.min(remaining_messages);
+            let max_bytes = PER_SESSION_BYTES_PER_POLL.min(remaining_bytes);
+            if max_messages == 0 || max_bytes == 0 {
+                break;
+            }
+
+            self.round_robin_last = Some(id);
+            let Some(session) = self.sessions.get_mut(&id) else {
+                continue;
             };
-            match message {
-                ThreadMessage::Output(id, bytes) => {
-                    let Some(session) = self.sessions.get_mut(&id) else {
-                        continue;
-                    };
-                    let mut responses = Vec::new();
-                    session.screen_mut().process_output(&bytes, &mut responses);
-                    for response in responses {
-                        session.write_raw(&response);
-                    }
-                    if output_reported.insert(id) {
-                        events.push(TerminalEvent::Output(id));
-                    }
-                    if let Some(title) = session.screen_mut().take_title_event() {
-                        events.push(TerminalEvent::Title(id, title));
-                    }
+
+            let mut chunks = Vec::new();
+            let (bytes, count) = session.drain_output(max_bytes, max_messages, &mut chunks);
+            total_bytes += bytes;
+            total_messages += count;
+
+            if !chunks.is_empty() {
+                let mut responses = Vec::new();
+                for chunk in chunks {
+                    session.screen_mut().process_output(&chunk, &mut responses);
                 }
-                ThreadMessage::Exit(id, status) => {
-                    let Some(session) = self.sessions.get_mut(&id) else {
-                        continue;
-                    };
-                    if !session.is_exited() {
-                        session.mark_exited();
-                        events.push(TerminalEvent::Exited(id, status));
-                    }
+                for response in responses {
+                    session.write_response(&response);
                 }
+                if output_reported.insert(id) {
+                    events.push(TerminalEvent::Output(id));
+                }
+                if let Some(title) = session.screen_mut().take_title_event() {
+                    events.push(TerminalEvent::Title(id, title));
+                }
+            }
+
+            if let Some(status) = session.take_ready_exit() {
+                events.push(TerminalEvent::Exited(id, status));
             }
         }
 
         events
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.sessions.values().any(|session| session.has_pending())
     }
 
     pub fn snapshot(&self, id: SessionId) -> Option<TerminalSnapshot> {
@@ -291,6 +360,16 @@ impl TerminalManager {
         self.sessions
             .get(&id)
             .and_then(|session| session.screen().image(image_id))
+    }
+
+    fn poll_order(&self) -> Vec<SessionId> {
+        let mut ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        if let Some(last) = self.round_robin_last {
+            if let Some(position) = ids.iter().position(|&id| id > last) {
+                ids.rotate_left(position);
+            }
+        }
+        ids
     }
 }
 

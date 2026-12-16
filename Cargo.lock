@@ -648,10 +648,17 @@ dependencies = [
 name = "lugide-config"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "lugide-input",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml",
 ]
+
+[[package]]
+name = "lugide-config-sdk"
+version = "0.1.0"
 
 [[package]]
 name = "lugide-core"
@@ -677,6 +684,7 @@ dependencies = [
 name = "lugide-extension-host"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "lugide-extension-sdk",
  "serde",
  "serde_json",

@@ -1,4 +1,4 @@
-use lugide_config::Config;
+use lugide_config::{Config, ConfigRebuildResult};
 use lugide_core::{
     Editor, EditorAction, EditorEvent, ExtensionActionRequest, ExtensionCommandInfo, Mode,
     TerminalId,
@@ -6,7 +6,7 @@ use lugide_core::{
 use lugide_extension_host::{ExtensionHost, ExtensionRegistration, HostEvent, HostRequest};
 use lugide_extension_sdk::{BufferInfo, EditorActionRequest, EditorState, Event, LogLevel};
 use lugide_input::{format_keys, KeyCode, KeyEvent, MapMode, MappingEngine, Resolution};
-use lugide_terminal::{TerminalManager, TerminalSpawnOptions};
+use lugide_terminal::{TerminalGeometry, TerminalManager, TerminalSpawnOptions};
 use lugide_tui::{GraphicsSupport, Overlay, RenderState, Renderer, TuiError, TuiEvent};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ OPTIONS:
     -V, --version        Show version and exit
 
 Run :help inside Lugide for keybindings, commands, options, and terminal usage.
-Configuration: $XDG_CONFIG_HOME/lugide/config.toml (see docs/CONFIGURATION.md).
+Configuration: Rust project at $XDG_CONFIG_HOME/lugide/config/ (see docs/CONFIGURATION.md).
 ";
 
 struct ShellJob {
@@ -45,7 +45,15 @@ struct App {
     pending_pagers: VecDeque<Overlay>,
     shell_jobs: Vec<ShellJob>,
     extension_mappings: Vec<(MapMode, Vec<KeyEvent>)>,
-    terminal_sizes: HashMap<TerminalId, (u16, u16)>,
+    extension_registrations: Vec<ExtensionRegistration>,
+    terminal_sizes: HashMap<TerminalId, TerminalGeometry>,
+    active_config: Config,
+    config_build_rx: Option<Receiver<ConfigRebuildResult>>,
+    config_build_startup: bool,
+    pending_config: Option<Config>,
+    pending_unified: bool,
+    last_screen_size: (u16, u16),
+    last_cell_px: Option<(u32, u32)>,
     quit: bool,
     pending_interactive_shell: Option<PathBuf>,
 }
@@ -79,15 +87,8 @@ fn main() {
         files.push(PathBuf::from(arg));
     }
 
-    let config = match Config::load() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("lugide: configuration error: {err}");
-            std::process::exit(2);
-        }
-    };
-
-    let mut app = match App::new(config, &files) {
+    let loaded = lugide_config::load_startup();
+    let mut app = match App::new(loaded.config, loaded.notices, &files) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("lugide: {err}");
@@ -103,6 +104,8 @@ fn main() {
         }
     };
     let graphics = renderer.detect_graphics();
+    app.terminals
+        .set_graphics_capabilities(graphics.terminal_capabilities());
     let result = run_loop(&mut app, &mut renderer, graphics);
 
     app.host.shutdown();
@@ -133,7 +136,21 @@ fn run_loop(
         if let Some(cwd) = app.pending_interactive_shell.take() {
             renderer.suspend()?;
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-            let _ = std::process::Command::new(shell).current_dir(cwd).status();
+            match std::process::Command::new(shell).current_dir(&cwd).status() {
+                Ok(status) if !status.success() => {
+                    app.editor.notify(
+                        lugide_core::MessageLevel::Warning,
+                        format!("Shell exited with {status}"),
+                    );
+                }
+                Err(err) => {
+                    app.editor.notify(
+                        lugide_core::MessageLevel::Error,
+                        format!("Failed to start shell: {err}"),
+                    );
+                }
+                _ => {}
+            }
             renderer.resume()?;
             dirty = true;
         }
@@ -143,7 +160,12 @@ fn run_loop(
         if dirty {
             if let Ok((w, h)) = renderer.size() {
                 app.editor.note_screen_size(w, h);
-                app.sync_terminal_sizes(w, h);
+                app.sync_terminal_sizes(
+                    w,
+                    h,
+                    renderer.window_pixel_size(),
+                    renderer.cell_pixel_size(),
+                );
             }
             let state = RenderState {
                 editor: &mut app.editor,
@@ -154,7 +176,11 @@ fn run_loop(
             renderer.draw(state)?;
             dirty = false;
         }
-        let timeout = Duration::from_millis(30);
+        let timeout = if app.terminals.has_pending() {
+            Duration::from_millis(5)
+        } else {
+            Duration::from_millis(30)
+        };
         match renderer.poll_event(timeout)? {
             Some(TuiEvent::Key(key)) => {
                 if app.handle_key(key) {
@@ -178,57 +204,27 @@ fn run_loop(
 }
 
 impl App {
-    fn new(config: Config, files: &[PathBuf]) -> Result<Self, String> {
+    fn new(config: Config, notices: Vec<String>, files: &[PathBuf]) -> Result<Self, String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut editor = Editor::new(config.options.clone(), cwd);
-        let mut mappings = MappingEngine::new();
-        mappings.set_timeout_ms(config.timeout_ms());
-        let leader_spec = config.leader_spec();
-        let leader_keys = mappings
-            .parse_keys(&leader_spec)
-            .unwrap_or_else(|_| vec![KeyEvent::char('\\')]);
-        mappings.set_leader(Some(
-            leader_keys.first().copied().unwrap_or(KeyEvent::char('\\')),
-        ));
-        let mut mapping_errors = Vec::new();
-        for m in &config.mappings {
-            let Some(mode) = parse_map_mode(&m.mode) else {
-                mapping_errors.push(format!("Invalid mapping mode: {}", m.mode));
-                continue;
-            };
-            let lhs = match mappings.parse_keys(&m.lhs) {
-                Ok(k) if !k.is_empty() => k,
-                Ok(_) => {
-                    mapping_errors.push(format!("Empty mapping lhs: {}", m.lhs));
-                    continue;
-                }
-                Err(err) => {
-                    mapping_errors.push(format!("Invalid mapping lhs '{}': {err}", m.lhs));
-                    continue;
-                }
-            };
-            let rhs = match mappings.parse_keys(&m.rhs) {
-                Ok(k) => k,
-                Err(err) => {
-                    mapping_errors.push(format!("Invalid mapping rhs '{}': {err}", m.rhs));
-                    continue;
-                }
-            };
-            if let Err(err) = mappings.set_mapping(mode, lhs, rhs, m.is_recursive()) {
-                mapping_errors.push(err.to_string());
-            }
-        }
+        let (mappings, mapping_errors) = create_mapping_engine(&config);
         editor.open_files(files);
+        for notice in notices {
+            editor.notify(lugide_core::MessageLevel::Warning, notice);
+        }
         for err in mapping_errors {
             editor.notify(lugide_core::MessageLevel::Error, err);
         }
 
         let workspace_dir = config.extensions_dir();
         let staging_dir = lugide_config::cache_dir().join("extensions-build");
+        let has_config_project = lugide_config::config_project_exists();
         let mut host = ExtensionHost::new(workspace_dir, staging_dir, Duration::from_secs(5));
-        host.start_startup();
+        if !has_config_project {
+            host.start_startup();
+        }
 
-        Ok(Self {
+        let mut app = Self {
             editor,
             mappings,
             terminals: TerminalManager::new(),
@@ -237,10 +233,317 @@ impl App {
             pending_pagers: VecDeque::new(),
             shell_jobs: Vec::new(),
             extension_mappings: Vec::new(),
+            extension_registrations: Vec::new(),
             terminal_sizes: HashMap::new(),
+            active_config: config,
+            config_build_rx: None,
+            config_build_startup: false,
+            pending_config: None,
+            pending_unified: false,
+            last_screen_size: (0, 0),
+            last_cell_px: None,
             quit: false,
             pending_interactive_shell: None,
-        })
+        };
+        if has_config_project {
+            app.spawn_config_build(true);
+        }
+        Ok(app)
+    }
+
+    fn spawn_config_build(&mut self, startup: bool) {
+        if self.config_build_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.config_build_rx = Some(rx);
+        self.config_build_startup = startup;
+        let spawned = std::thread::Builder::new()
+            .name("lugide-config-build".to_string())
+            .spawn(move || {
+                let result = lugide_config::compile_config_project();
+                let _ = tx.send(result);
+            });
+        if let Err(err) = spawned {
+            self.config_build_rx = None;
+            lugide_config::discard_config_candidate();
+            self.editor.notify(
+                lugide_core::MessageLevel::Error,
+                format!("Configuration build thread failed: {err}"),
+            );
+            if startup {
+                self.host.start_startup();
+            } else {
+                self.pending_config = None;
+                self.pending_unified = false;
+            }
+            return;
+        }
+        let message = if startup {
+            "Building Rust configuration...".to_string()
+        } else {
+            "LugideRebuild: building Rust configuration...".to_string()
+        };
+        self.editor.notify(lugide_core::MessageLevel::Info, message);
+    }
+
+    fn poll_config_build(&mut self) -> bool {
+        let Some(rx) = self.config_build_rx.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.finish_config_build(result);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.config_build_rx = Some(rx);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.finish_config_build(ConfigRebuildResult::Failed {
+                    errors: vec!["configuration build thread terminated unexpectedly".to_string()],
+                    output: String::new(),
+                });
+                true
+            }
+        }
+    }
+
+    fn finish_config_build(&mut self, result: ConfigRebuildResult) {
+        let startup = self.config_build_startup;
+        match result {
+            ConfigRebuildResult::NotPresent => {
+                lugide_config::discard_config_candidate();
+                if startup {
+                    self.host.start_startup();
+                } else if self.pending_unified {
+                    self.start_extension_rebuild(None);
+                }
+            }
+            ConfigRebuildResult::Success(config) => {
+                if startup {
+                    self.apply_config_runtime(&config);
+                    self.active_config = config;
+                    self.commit_config_candidate();
+                    self.editor.notify(
+                        lugide_core::MessageLevel::Info,
+                        "Loaded Rust configuration project".to_string(),
+                    );
+                    let workspace = self.active_config.extensions_dir();
+                    if workspace.join("Cargo.toml").is_file() {
+                        match self.host.begin_rebuild_with_workspace(workspace) {
+                            Ok(()) => {}
+                            Err(err) => self.editor.notify(
+                                lugide_core::MessageLevel::Error,
+                                format!("LugideRebuild: {err}"),
+                            ),
+                        }
+                    }
+                } else if self.pending_unified {
+                    self.start_extension_rebuild(Some(config));
+                } else {
+                    self.apply_config_runtime(&config);
+                    self.active_config = config;
+                    self.commit_config_candidate();
+                }
+            }
+            ConfigRebuildResult::Failed { errors, output } => {
+                lugide_config::discard_config_candidate();
+                let summary = if errors.is_empty() {
+                    "configuration build failed".to_string()
+                } else {
+                    format!(
+                        "configuration build failed: {}",
+                        errors
+                            .iter()
+                            .take(1)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                };
+                let prefix = if startup {
+                    "Configuration error: "
+                } else {
+                    "LugideRebuild: "
+                };
+                self.editor.notify(
+                    lugide_core::MessageLevel::Error,
+                    format!("{prefix}{summary}; previous configuration preserved"),
+                );
+                let mut content = String::new();
+                if !errors.is_empty() {
+                    content.push_str(&errors.join("\n"));
+                    content.push_str("\n\n");
+                }
+                if !output.is_empty() {
+                    content.push_str(&output);
+                }
+                if content.is_empty() {
+                    content.push_str("Configuration build failed without diagnostic output.");
+                }
+                let overlay = Overlay::new("Configuration Build Output", content);
+                if self.overlay.is_some() || !self.pending_pagers.is_empty() {
+                    self.pending_pagers.push_back(overlay);
+                } else {
+                    self.overlay = Some(overlay);
+                }
+                if startup {
+                    self.host.start_startup();
+                }
+                self.pending_config = None;
+                self.pending_unified = false;
+            }
+        }
+    }
+
+    fn commit_config_candidate(&mut self) {
+        if let Err(err) = lugide_config::commit_config_candidate() {
+            self.editor.notify(
+                lugide_core::MessageLevel::Error,
+                format!("Configuration applied, but snapshot commit failed: {err}"),
+            );
+        }
+    }
+
+    fn start_extension_rebuild(&mut self, candidate: Option<Config>) {
+        if self.host.is_building() {
+            self.editor.notify(
+                lugide_core::MessageLevel::Error,
+                "LugideRebuild: an extension build is already in progress; previous configuration and extensions preserved"
+                    .to_string(),
+            );
+            lugide_config::discard_config_candidate();
+            self.pending_config = None;
+            self.pending_unified = false;
+            return;
+        }
+        let workspace = candidate
+            .as_ref()
+            .map(|config| config.extensions_dir())
+            .unwrap_or_else(|| self.active_config.extensions_dir());
+        if workspace.join("Cargo.toml").is_file() {
+            match self.host.begin_rebuild_with_workspace(workspace) {
+                Ok(()) => {
+                    self.pending_config = candidate;
+                }
+                Err(err) => {
+                    lugide_config::discard_config_candidate();
+                    self.editor.notify(
+                        lugide_core::MessageLevel::Error,
+                        format!("LugideRebuild: {err}; previous environment preserved"),
+                    );
+                    self.pending_config = None;
+                    self.pending_unified = false;
+                }
+            }
+            return;
+        }
+        let active_extensions = self.host.active_extensions();
+        if !active_extensions.is_empty() {
+            lugide_config::discard_config_candidate();
+            self.editor.notify(
+                lugide_core::MessageLevel::Error,
+                format!(
+                    "LugideRebuild: extension workspace not found at {}; previous configuration and extensions preserved",
+                    workspace.display()
+                ),
+            );
+        } else if let Some(config) = candidate {
+            self.apply_config_runtime(&config);
+            self.active_config = config;
+            self.commit_config_candidate();
+            self.editor.notify(
+                lugide_core::MessageLevel::Info,
+                "LugideRebuild: configuration applied (no extension workspace)".to_string(),
+            );
+        } else {
+            lugide_config::discard_config_candidate();
+            self.editor.notify(
+                lugide_core::MessageLevel::Error,
+                format!(
+                    "LugideRebuild: no extension workspace at {}",
+                    workspace.display()
+                ),
+            );
+        }
+        self.pending_config = None;
+        self.pending_unified = false;
+    }
+
+    fn apply_config_runtime(&mut self, config: &Config) {
+        self.editor.apply_config_options(
+            config.options.clone(),
+            config.buffer_options.clone(),
+            config.window_options.clone(),
+        );
+        let (mappings, errors) = create_mapping_engine(config);
+        self.mappings = mappings;
+        self.extension_mappings.clear();
+        for err in errors {
+            self.editor.notify(lugide_core::MessageLevel::Error, err);
+        }
+        let regs = self.extension_registrations.clone();
+        self.apply_registrations(regs);
+    }
+
+    fn begin_unified_rebuild(&mut self) {
+        if self.config_build_rx.is_some() || self.pending_unified || self.host.is_building() {
+            self.editor.notify(
+                lugide_core::MessageLevel::Info,
+                "LugideRebuild: a rebuild is already in progress".to_string(),
+            );
+            return;
+        }
+        if lugide_config::legacy_config_path().is_file() && !lugide_config::config_project_exists()
+        {
+            self.editor.notify(
+                lugide_core::MessageLevel::Warning,
+                "Legacy config.toml is no longer read; run :LugideMigrateConfig".to_string(),
+            );
+        }
+        self.pending_unified = true;
+        if lugide_config::config_project_exists() {
+            self.spawn_config_build(false);
+        } else {
+            self.start_extension_rebuild(None);
+        }
+    }
+
+    fn handle_config_command(&mut self, migrate: bool) {
+        let result = if migrate {
+            lugide_config::migrate_legacy_toml()
+        } else {
+            lugide_config::init_config_project()
+        };
+        match result {
+            Ok(migration) => {
+                let action = if migrate {
+                    "Migrated legacy configuration"
+                } else {
+                    "Created Rust configuration project"
+                };
+                self.editor.notify(
+                    lugide_core::MessageLevel::Info,
+                    format!(
+                        "{} at {}. Run :LugideRebuild to compile and apply it",
+                        action,
+                        migration.project_dir.display()
+                    ),
+                );
+                for warning in migration.warnings {
+                    self.editor
+                        .notify(lugide_core::MessageLevel::Warning, warning);
+                }
+            }
+            Err(err) => {
+                self.editor.notify(
+                    lugide_core::MessageLevel::Error,
+                    format!("Configuration project: {err}"),
+                );
+            }
+        }
     }
 
     fn mapping_mode(&self) -> MapMode {
@@ -378,16 +681,13 @@ impl App {
                         Some(cmd) => (shell, vec!["-c".to_string(), cmd]),
                         None => (shell, Vec::new()),
                     };
+                    let geometry = self.terminal_geometry_for(id);
                     let opts = TerminalSpawnOptions {
                         program,
                         args,
                         cwd,
-                        cols: 80,
-                        rows: 24,
-                        env: vec![
-                            ("TERM".to_string(), "xterm-256color".to_string()),
-                            ("COLORTERM".to_string(), "truecolor".to_string()),
-                        ],
+                        geometry,
+                        env: Vec::new(),
                     };
                     if let Err(err) = self.terminals.spawn(id, opts) {
                         self.editor.notify(
@@ -395,6 +695,8 @@ impl App {
                             format!("E475: Failed to open terminal: {err}"),
                         );
                         self.editor.on_terminal_exit(id, None);
+                    } else {
+                        self.terminal_sizes.insert(id, geometry);
                     }
                 }
                 EditorAction::CloseTerminal(id) => {
@@ -402,7 +704,10 @@ impl App {
                     self.terminal_sizes.remove(&id);
                 }
                 EditorAction::TerminalInput { id, keys } => {
-                    let _ = self.terminals.write_keys(id, &keys);
+                    if let Err(err) = self.terminals.write_keys(id, &keys) {
+                        self.editor
+                            .notify(lugide_core::MessageLevel::Error, format!("Terminal: {err}"));
+                    }
                 }
                 EditorAction::TerminalPaste { id, text } => {
                     let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
@@ -416,7 +721,10 @@ impl App {
                     } else {
                         normalized
                     };
-                    let _ = self.terminals.write_bytes(id, payload.as_bytes());
+                    if let Err(err) = self.terminals.write_bytes(id, payload.as_bytes()) {
+                        self.editor
+                            .notify(lugide_core::MessageLevel::Error, format!("Terminal: {err}"));
+                    }
                 }
                 EditorAction::TerminalScroll {
                     id,
@@ -467,15 +775,15 @@ impl App {
                 EditorAction::InteractiveShell { cwd } => {
                     self.pending_interactive_shell = Some(cwd);
                 }
-                EditorAction::RebuildExtensions => match self.host.begin_rebuild() {
-                    Ok(()) => {}
-                    Err(err) => {
-                        self.editor.notify(
-                            lugide_core::MessageLevel::Error,
-                            format!("LugideRebuild: {err}"),
-                        );
-                    }
-                },
+                EditorAction::RebuildExtensions => {
+                    self.begin_unified_rebuild();
+                }
+                EditorAction::ConfigInit => {
+                    self.handle_config_command(false);
+                }
+                EditorAction::MigrateLegacyConfig => {
+                    self.handle_config_command(true);
+                }
                 EditorAction::RunExtensionCommand {
                     command,
                     args,
@@ -584,6 +892,10 @@ impl App {
 
     fn poll_background(&mut self) -> bool {
         let mut dirty = false;
+
+        if self.poll_config_build() {
+            dirty = true;
+        }
 
         // Terminal output and process exits.
         let events = self.terminals.poll();
@@ -701,20 +1013,51 @@ impl App {
                     .notify(lugide_core::MessageLevel::Info, "Building extensions...");
             }
             HostEvent::BuildFinished(outcome) => {
+                let unified = self.pending_unified || self.pending_config.is_some();
                 if outcome.success {
-                    let names = self.host.active_extensions();
-                    if names.is_empty() {
+                    let applied_config = self.pending_config.take();
+                    if let Some(config) = applied_config {
+                        self.apply_config_runtime(&config);
+                        self.active_config = config;
+                        self.commit_config_candidate();
                         self.editor.notify(
                             lugide_core::MessageLevel::Info,
-                            "LugideRebuild: extensions built successfully",
+                            "LugideRebuild: configuration and extensions applied".to_string(),
                         );
                     } else {
-                        self.editor.notify(
-                            lugide_core::MessageLevel::Info,
-                            format!("LugideRebuild: extensions loaded: {}", names.join(", ")),
-                        );
+                        let names = self.host.active_extensions();
+                        if unified {
+                            if names.is_empty() {
+                                self.editor.notify(
+                                    lugide_core::MessageLevel::Info,
+                                    "LugideRebuild: extensions built successfully".to_string(),
+                                );
+                            } else {
+                                self.editor.notify(
+                                    lugide_core::MessageLevel::Info,
+                                    format!(
+                                        "LugideRebuild: extensions loaded: {}",
+                                        names.join(", ")
+                                    ),
+                                );
+                            }
+                        } else if names.is_empty() {
+                            self.editor.notify(
+                                lugide_core::MessageLevel::Info,
+                                "Extensions built successfully",
+                            );
+                        } else {
+                            self.editor.notify(
+                                lugide_core::MessageLevel::Info,
+                                format!("Extensions loaded: {}", names.join(", ")),
+                            );
+                        }
                     }
                 } else {
+                    if unified {
+                        lugide_config::discard_config_candidate();
+                    }
+                    self.pending_config = None;
                     let summary = if outcome.errors.is_empty() {
                         "extension build failed".to_string()
                     } else {
@@ -729,8 +1072,15 @@ impl App {
                                 .join("; ")
                         )
                     };
+                    let message = if unified {
+                        format!(
+                            "LugideRebuild: {summary}; previous configuration and extensions preserved"
+                        )
+                    } else {
+                        summary
+                    };
                     self.editor
-                        .notify(lugide_core::MessageLevel::Error, summary);
+                        .notify(lugide_core::MessageLevel::Error, message);
                     let mut content = String::new();
                     if !outcome.errors.is_empty() {
                         content.push_str("Errors:\n");
@@ -751,6 +1101,7 @@ impl App {
                         self.overlay = Some(overlay);
                     }
                 }
+                self.pending_unified = false;
             }
             HostEvent::Log { message } => {
                 if !message.is_empty() {
@@ -821,6 +1172,7 @@ impl App {
     }
 
     fn apply_registrations(&mut self, regs: Vec<ExtensionRegistration>) {
+        self.extension_registrations = regs.clone();
         let old = std::mem::take(&mut self.extension_mappings);
         for (mode, lhs) in old {
             self.mappings.remove_mapping(mode, &lhs);
@@ -960,8 +1312,77 @@ impl App {
         any
     }
 
-    fn sync_terminal_sizes(&mut self, width: u16, height: u16) {
+    fn terminal_geometry_for(&self, id: TerminalId) -> TerminalGeometry {
+        let (width, height) = self.last_screen_size;
+        let cell_px = self.last_cell_px;
+        let cell_w = cell_px
+            .map(|(w, _)| u16::try_from(w).unwrap_or(u16::MAX))
+            .unwrap_or(0);
+        let cell_h = cell_px
+            .map(|(_, h)| u16::try_from(h).unwrap_or(u16::MAX))
+            .unwrap_or(0);
+        let mut cols = 80u16;
+        let mut rows = 24u16;
+        if width > 0 && height > 0 {
+            let area_h = height.saturating_sub(1).max(1);
+            for rect in self.editor.layout(width, area_h) {
+                let Some(win) = self.editor.window(rect.window) else {
+                    continue;
+                };
+                let bid = win.buffer_id();
+                if self.editor.buffer(bid).and_then(|b| b.terminal_id()) == Some(id) {
+                    cols = rect.width.max(1);
+                    rows = if rect.height >= 2 { rect.height - 1 } else { 1 };
+                    break;
+                }
+            }
+        }
+        let pixel_width = if cell_w > 0 {
+            (u32::from(cols) * u32::from(cell_w)).min(u32::from(u16::MAX)) as u16
+        } else {
+            0
+        };
+        let pixel_height = if cell_h > 0 {
+            (u32::from(rows) * u32::from(cell_h)).min(u32::from(u16::MAX)) as u16
+        } else {
+            0
+        };
+        TerminalGeometry {
+            rows,
+            cols,
+            pixel_width,
+            pixel_height,
+            cell_pixel_width: cell_w,
+            cell_pixel_height: cell_h,
+        }
+    }
+
+    fn sync_terminal_sizes(
+        &mut self,
+        width: u16,
+        height: u16,
+        window_px: Option<(u16, u16)>,
+        cell_px: Option<(u32, u32)>,
+    ) {
         let area_h = height.saturating_sub(1).max(1);
+        let cell_px = cell_px.or_else(|| {
+            let (win_w, win_h) = window_px?;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            Some((
+                (u32::from(win_w) / u32::from(width)).max(1),
+                (u32::from(win_h) / u32::from(height)).max(1),
+            ))
+        });
+        self.last_screen_size = (width, height);
+        self.last_cell_px = cell_px;
+        let cell_w = cell_px
+            .map(|(w, _)| u16::try_from(w).unwrap_or(u16::MAX))
+            .unwrap_or(0);
+        let cell_h = cell_px
+            .map(|(_, h)| u16::try_from(h).unwrap_or(u16::MAX))
+            .unwrap_or(0);
         let rects = self.editor.layout(width, area_h);
         for r in rects {
             let Some(win) = self.editor.window(r.window) else {
@@ -973,12 +1394,71 @@ impl App {
             };
             let cols = r.width.max(1);
             let rows = if r.height >= 2 { r.height - 1 } else { 1 };
-            if self.terminal_sizes.get(&tid) != Some(&(cols, rows)) {
-                let _ = self.terminals.resize(tid, cols, rows);
-                self.terminal_sizes.insert(tid, (cols, rows));
+            let pixel_width = if cell_w > 0 {
+                (u32::from(cols) * u32::from(cell_w)).min(u32::from(u16::MAX)) as u16
+            } else {
+                0
+            };
+            let pixel_height = if cell_h > 0 {
+                (u32::from(rows) * u32::from(cell_h)).min(u32::from(u16::MAX)) as u16
+            } else {
+                0
+            };
+            let geometry = TerminalGeometry {
+                rows,
+                cols,
+                pixel_width,
+                pixel_height,
+                cell_pixel_width: cell_w,
+                cell_pixel_height: cell_h,
+            };
+            if self.terminal_sizes.get(&tid) != Some(&geometry) {
+                let _ = self.terminals.resize(tid, geometry);
+                self.terminal_sizes.insert(tid, geometry);
             }
         }
     }
+}
+
+fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
+    let mut mappings = MappingEngine::new();
+    mappings.set_timeout_ms(config.timeout_ms());
+    let leader_spec = config.leader_spec();
+    let leader_keys = mappings
+        .parse_keys(&leader_spec)
+        .unwrap_or_else(|_| vec![KeyEvent::char('\\')]);
+    mappings.set_leader(Some(
+        leader_keys.first().copied().unwrap_or(KeyEvent::char('\\')),
+    ));
+    let mut errors = Vec::new();
+    for m in &config.mappings {
+        let Some(mode) = parse_map_mode(&m.mode) else {
+            errors.push(format!("Invalid mapping mode: {}", m.mode));
+            continue;
+        };
+        let lhs = match mappings.parse_keys(&m.lhs) {
+            Ok(k) if !k.is_empty() => k,
+            Ok(_) => {
+                errors.push(format!("Empty mapping lhs: {}", m.lhs));
+                continue;
+            }
+            Err(err) => {
+                errors.push(format!("Invalid mapping lhs '{}': {err}", m.lhs));
+                continue;
+            }
+        };
+        let rhs = match mappings.parse_keys(&m.rhs) {
+            Ok(k) => k,
+            Err(err) => {
+                errors.push(format!("Invalid mapping rhs '{}': {err}", m.rhs));
+                continue;
+            }
+        };
+        if let Err(err) = mappings.set_mapping(mode, lhs, rhs, m.is_recursive()) {
+            errors.push(err.to_string());
+        }
+    }
+    (mappings, errors)
 }
 
 fn parse_map_mode(mode: &str) -> Option<MapMode> {

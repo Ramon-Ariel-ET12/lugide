@@ -1,8 +1,24 @@
-//! Configuration loading (TOML) and editor option definitions.
+//! Native Rust configuration loading, validation and snapshot handling.
+
+mod project;
+
+pub use project::{
+    commit_config_candidate, compile_config_project, config_project_dir, config_project_exists,
+    config_project_manifest, config_sdk_dir, config_snapshot_path, discard_config_candidate,
+    ensure_config_sdk, init_config_project, legacy_config_path, migrate_legacy_toml,
+    rebuild_config_project, ConfigRebuildResult, MigrationResult,
+};
 
 use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+/// Snapshot API version accepted by this version of Lugide.
+pub const CONFIG_API_VERSION: u32 = 1;
+
+const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionValue {
@@ -189,7 +205,172 @@ impl Options {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Sparse option overrides used for buffer-local/window-local defaults and
+/// for deserializing snapshots. Unset fields are omitted from serialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OptionsOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relativenumber: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignorecase: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smartcase: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hlsearch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrapscan: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tabstop: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shiftwidth: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expandtab: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autoindent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scrolloff: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub showmode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ruler: Option<bool>,
+}
+
+impl OptionsOverrides {
+    /// True if no overrides are set.
+    pub fn is_empty(&self) -> bool {
+        self.number.is_none()
+            && self.relativenumber.is_none()
+            && self.ignorecase.is_none()
+            && self.smartcase.is_none()
+            && self.hlsearch.is_none()
+            && self.wrapscan.is_none()
+            && self.wrap.is_none()
+            && self.tabstop.is_none()
+            && self.shiftwidth.is_none()
+            && self.expandtab.is_none()
+            && self.autoindent.is_none()
+            && self.scrolloff.is_none()
+            && self.showmode.is_none()
+            && self.ruler.is_none()
+    }
+
+    /// Apply every set override to `options`.
+    pub fn apply_to(&self, options: &mut Options) {
+        if let Some(value) = self.number {
+            options.number = value;
+        }
+        if let Some(value) = self.relativenumber {
+            options.relativenumber = value;
+        }
+        if let Some(value) = self.ignorecase {
+            options.ignorecase = value;
+        }
+        if let Some(value) = self.smartcase {
+            options.smartcase = value;
+        }
+        if let Some(value) = self.hlsearch {
+            options.hlsearch = value;
+        }
+        if let Some(value) = self.wrapscan {
+            options.wrapscan = value;
+        }
+        if let Some(value) = self.wrap {
+            options.wrap = value;
+        }
+        if let Some(value) = self.tabstop {
+            options.tabstop = value;
+        }
+        if let Some(value) = self.shiftwidth {
+            options.shiftwidth = value;
+        }
+        if let Some(value) = self.expandtab {
+            options.expandtab = value;
+        }
+        if let Some(value) = self.autoindent {
+            options.autoindent = value;
+        }
+        if let Some(value) = self.scrolloff {
+            options.scrolloff = value;
+        }
+        if let Some(value) = self.showmode {
+            options.showmode = value;
+        }
+        if let Some(value) = self.ruler {
+            options.ruler = value;
+        }
+    }
+
+    /// Return the set overrides as `(canonical option name, value)` pairs.
+    pub fn to_pairs(&self) -> Vec<(String, OptionValue)> {
+        let mut pairs = Vec::new();
+        if let Some(value) = self.number {
+            pairs.push(("number".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.relativenumber {
+            pairs.push(("relativenumber".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.ignorecase {
+            pairs.push(("ignorecase".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.smartcase {
+            pairs.push(("smartcase".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.hlsearch {
+            pairs.push(("hlsearch".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.wrapscan {
+            pairs.push(("wrapscan".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.wrap {
+            pairs.push(("wrap".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.tabstop {
+            pairs.push(("tabstop".to_string(), OptionValue::Int(value)));
+        }
+        if let Some(value) = self.shiftwidth {
+            pairs.push(("shiftwidth".to_string(), OptionValue::Int(value)));
+        }
+        if let Some(value) = self.expandtab {
+            pairs.push(("expandtab".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.autoindent {
+            pairs.push(("autoindent".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.scrolloff {
+            pairs.push(("scrolloff".to_string(), OptionValue::Int(value)));
+        }
+        if let Some(value) = self.showmode {
+            pairs.push(("showmode".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.ruler {
+            pairs.push(("ruler".to_string(), OptionValue::Bool(value)));
+        }
+        pairs
+    }
+}
+
+fn validate_overrides(label: &str, overrides: &OptionsOverrides) -> Result<(), String> {
+    if overrides.tabstop == Some(0) {
+        Err(format!("{label}.tabstop must be at least 1 (got 0)"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_options(options: &Options) -> Result<(), String> {
+    if options.tabstop == 0 {
+        Err("option 'tabstop' must be at least 1 (got 0)".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MappingConfig {
     pub mode: String,
@@ -217,7 +398,7 @@ impl MappingConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub leader: String,
@@ -225,6 +406,8 @@ pub struct Config {
     pub extensions_dir: Option<String>,
     pub mappings: Vec<MappingConfig>,
     pub options: Options,
+    pub buffer_options: OptionsOverrides,
+    pub window_options: OptionsOverrides,
 }
 
 impl Default for Config {
@@ -235,6 +418,8 @@ impl Default for Config {
             extensions_dir: None,
             mappings: Vec::new(),
             options: Options::default(),
+            buffer_options: OptionsOverrides::default(),
+            window_options: OptionsOverrides::default(),
         }
     }
 }
@@ -246,11 +431,24 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("failed to parse configuration {path}: {source}")]
+    #[error("failed to write configuration {path}: {source}")]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("failed to parse legacy configuration {path}: {source}")]
     Parse {
         path: PathBuf,
         source: toml::de::Error,
     },
+    #[error("configuration snapshot error: {0}")]
+    Snapshot(String),
+    #[error("configuration build error: {0}")]
+    Build(String),
+    #[error("configuration migration error: {0}")]
+    Migration(String),
+    #[error("failed to inherit configuration: {0}")]
+    Inherit(String),
     #[error("E518: Unknown option: {0}")]
     UnknownOption(String),
     #[error("E474: Invalid value '{value}' for option '{name}'")]
@@ -281,8 +479,10 @@ pub fn cache_dir() -> PathBuf {
     PathBuf::from(".cache").join("lugide")
 }
 
+/// Legacy TOML path. Kept only for migration and the "TOML is no longer read"
+/// notice; it is never loaded as active configuration.
 pub fn config_path() -> PathBuf {
-    config_dir().join("config.toml")
+    legacy_config_path()
 }
 
 /// Expand a leading `~` to the user's home directory.
@@ -300,24 +500,11 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 }
 
 impl Config {
+    /// Load the active configuration snapshot, falling back to defaults.
+    ///
+    /// This never reads TOML. Prefer [`load_startup`] to receive notices.
     pub fn load() -> Result<Self, ConfigError> {
-        let path = config_path();
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        Self::load_from(&path)
-    }
-
-    pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let config: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(config)
+        Ok(load_startup().config)
     }
 
     pub fn timeout_ms(&self) -> u64 {
@@ -341,5 +528,233 @@ impl Config {
             Some(dir) => expand_tilde(dir),
             None => config_dir().join("extensions"),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigSource {
+    Snapshot,
+    Defaults,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub notices: Vec<String>,
+    pub source: ConfigSource,
+}
+
+pub(crate) fn canonical_mapping_mode(mode: &str) -> Option<&'static str> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "n" | "normal" => Some("normal"),
+        "i" | "insert" => Some("insert"),
+        "v" | "visual" | "x" => Some("visual"),
+        "c" | "cmdline" | "command" | "command-line" | "command_line" => Some("cmdline"),
+        "t" | "terminal" => Some("terminal"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotOptions {
+    number: bool,
+    relativenumber: bool,
+    ignorecase: bool,
+    smartcase: bool,
+    hlsearch: bool,
+    wrapscan: bool,
+    wrap: bool,
+    tabstop: usize,
+    shiftwidth: usize,
+    expandtab: bool,
+    autoindent: bool,
+    scrolloff: usize,
+    showmode: bool,
+    ruler: bool,
+}
+
+impl From<SnapshotOptions> for Options {
+    fn from(value: SnapshotOptions) -> Self {
+        Options {
+            number: value.number,
+            relativenumber: value.relativenumber,
+            ignorecase: value.ignorecase,
+            smartcase: value.smartcase,
+            hlsearch: value.hlsearch,
+            wrapscan: value.wrapscan,
+            wrap: value.wrap,
+            tabstop: value.tabstop,
+            shiftwidth: value.shiftwidth,
+            expandtab: value.expandtab,
+            autoindent: value.autoindent,
+            scrolloff: value.scrolloff,
+            showmode: value.showmode,
+            ruler: value.ruler,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotMapping {
+    mode: String,
+    lhs: String,
+    rhs: String,
+    recursive: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigSnapshot {
+    api_version: u32,
+    leader: String,
+    timeoutlen: u64,
+    extensions_dir: Option<String>,
+    options: SnapshotOptions,
+    buffer_options: OptionsOverrides,
+    window_options: OptionsOverrides,
+    mappings: Vec<SnapshotMapping>,
+}
+
+fn snapshot_into_config(snapshot: ConfigSnapshot) -> Result<Config, String> {
+    if snapshot.api_version != CONFIG_API_VERSION {
+        return Err(format!(
+            "unsupported api_version {} (expected {})",
+            snapshot.api_version, CONFIG_API_VERSION
+        ));
+    }
+    let options: Options = snapshot.options.into();
+    validate_options(&options).map_err(|reason| format!("options: {reason}"))?;
+    validate_overrides("buffer_options", &snapshot.buffer_options)?;
+    validate_overrides("window_options", &snapshot.window_options)?;
+
+    let leader = snapshot.leader;
+    if leader.is_empty() {
+        return Err("leader must not be empty".to_string());
+    }
+    let leader_keys = lugide_input::parse_key_notation(&leader, None)
+        .map_err(|error| format!("invalid leader '{leader}': {error}"))?;
+    let Some(&leader_key) = leader_keys.first() else {
+        return Err("leader must expand to at least one key".to_string());
+    };
+
+    let mut mappings = Vec::with_capacity(snapshot.mappings.len());
+    for (index, mapping) in snapshot.mappings.into_iter().enumerate() {
+        let number = index + 1;
+        let mode = canonical_mapping_mode(&mapping.mode)
+            .ok_or_else(|| format!("mapping #{number}: invalid mode '{}'", mapping.mode))?;
+        if mapping.lhs.is_empty() {
+            return Err(format!("mapping #{number}: lhs must not be empty"));
+        }
+        let lhs_keys =
+            lugide_input::parse_key_notation(&mapping.lhs, Some(leader_key)).map_err(|error| {
+                format!("mapping #{number}: invalid lhs '{}': {error}", mapping.lhs)
+            })?;
+        if lhs_keys.is_empty() {
+            return Err(format!("mapping #{number}: lhs must not be empty"));
+        }
+        lugide_input::parse_key_notation(&mapping.rhs, Some(leader_key)).map_err(|error| {
+            format!("mapping #{number}: invalid rhs '{}': {error}", mapping.rhs)
+        })?;
+        mappings.push(MappingConfig {
+            mode: mode.to_string(),
+            lhs: mapping.lhs,
+            rhs: mapping.rhs,
+            recursive: mapping.recursive,
+            noremap: None,
+        });
+    }
+
+    Ok(Config {
+        leader,
+        timeoutlen: snapshot.timeoutlen,
+        extensions_dir: snapshot.extensions_dir,
+        mappings,
+        options,
+        buffer_options: snapshot.buffer_options,
+        window_options: snapshot.window_options,
+    })
+}
+
+pub(crate) fn parse_snapshot_bytes(bytes: &[u8]) -> Result<Config, String> {
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "snapshot exceeds the {} byte limit",
+            MAX_SNAPSHOT_BYTES
+        ));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| format!("snapshot is not valid UTF-8: {error}"))?;
+    let snapshot: ConfigSnapshot =
+        serde_json::from_str(text).map_err(|error| format!("invalid snapshot JSON: {error}"))?;
+    snapshot_into_config(snapshot)
+}
+
+fn read_snapshot_file(path: &Path) -> Result<Vec<u8>, String> {
+    let file =
+        File::open(path).map_err(|error| format!("failed to open {}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    let mut reader = file.take((MAX_SNAPSHOT_BYTES + 1) as u64);
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "snapshot exceeds the {} byte limit",
+            MAX_SNAPSHOT_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
+fn load_snapshot(path: &Path) -> Result<Config, String> {
+    let bytes = read_snapshot_file(path)?;
+    parse_snapshot_bytes(&bytes)
+}
+
+/// Load the last valid configuration snapshot for startup.
+///
+/// Missing snapshots yield defaults. Invalid snapshots yield defaults plus an
+/// error notice. The editor never exits because of a bad configuration, and a
+/// bad snapshot is never partially applied.
+pub fn load_startup() -> LoadedConfig {
+    let snapshot_path = config_snapshot_path();
+    let legacy_path = legacy_config_path();
+    let mut notices = Vec::new();
+
+    let loaded = if snapshot_path.exists() {
+        match load_snapshot(&snapshot_path) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                notices.push(format!(
+                    "configuration snapshot {} is invalid ({error}); using defaults",
+                    snapshot_path.display()
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if legacy_path.exists() {
+        notices.push(format!(
+            "legacy TOML configuration {} is no longer read; run :LugideMigrateConfig to migrate it to a Rust configuration project",
+            legacy_path.display()
+        ));
+    }
+
+    match loaded {
+        Some(config) => LoadedConfig {
+            config,
+            notices,
+            source: ConfigSource::Snapshot,
+        },
+        None => LoadedConfig {
+            config: Config::default(),
+            notices,
+            source: ConfigSource::Defaults,
+        },
     }
 }

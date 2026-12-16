@@ -169,6 +169,8 @@ pub enum EditorAction {
         cwd: PathBuf,
     },
     RebuildExtensions,
+    ConfigInit,
+    MigrateLegacyConfig,
     RunExtensionCommand {
         command: String,
         args: Vec<String>,

@@ -7,7 +7,9 @@ use crate::{
     ExtensionCommandInfo, FileFormat, Message, MessageLevel, Mode, TerminalId, VisualSelection,
     Window, WindowId, WindowRect,
 };
-use lugide_config::{canonical_option_name, is_boolean_option, OptionValue, Options};
+use lugide_config::{
+    canonical_option_name, is_boolean_option, OptionValue, Options, OptionsOverrides,
+};
 use lugide_input::{KeyCode, KeyEvent};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -126,6 +128,8 @@ pub struct Editor {
     pub(crate) registers: Registers,
     pub(crate) cwd: PathBuf,
     pub(crate) global_options: Options,
+    pub(crate) buffer_default_options: OptionsOverrides,
+    pub(crate) window_default_options: OptionsOverrides,
     pub(crate) buffer_options: HashMap<BufferId, HashMap<&'static str, OptionValue>>,
     pub(crate) window_options: HashMap<WindowId, HashMap<&'static str, OptionValue>>,
     pub(crate) search: SearchState,
@@ -160,6 +164,8 @@ impl Editor {
             registers: Registers::default(),
             cwd,
             global_options: options,
+            buffer_default_options: OptionsOverrides::default(),
+            window_default_options: OptionsOverrides::default(),
             buffer_options: HashMap::new(),
             window_options: HashMap::new(),
             search: SearchState::new(),
@@ -554,8 +560,28 @@ impl Editor {
         }
     }
 
+    /// Apply a newly activated persistent configuration's option values.
+    ///
+    /// Runtime `:setlocal` overrides are cleared so the new configuration is
+    /// applied consistently to all existing buffers and windows.
+    pub fn apply_config_options(
+        &mut self,
+        options: Options,
+        buffer_defaults: OptionsOverrides,
+        window_defaults: OptionsOverrides,
+    ) {
+        self.global_options = options;
+        self.buffer_default_options = buffer_defaults;
+        self.window_default_options = window_defaults;
+        self.buffer_options.clear();
+        self.window_options.clear();
+        self.clear_status();
+    }
+
     pub(crate) fn effective_options_map(&self, window_id: WindowId) -> Options {
         let mut opts = self.global_options.clone();
+        self.buffer_default_options.apply_to(&mut opts);
+        self.window_default_options.apply_to(&mut opts);
         if let Some(w) = self.window(window_id) {
             if let Some(local) = self.buffer_options.get(&w.buffer) {
                 for (name, value) in local {

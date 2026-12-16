@@ -11,7 +11,7 @@ report an error.
 | Command | Description |
 |---|---|
 | `:edit[!] [file]` | Open a file. Without a file name, reload the current file. `!` discards changes. |
-| `:write[!] [file]` | Write the buffer. Without a file name, write to the current path. `!` allows overwriting an existing different path. |
+| `:write[!] [file]` | Atomically write the buffer. Without a file name, write to the current path. `!` allows overwriting an existing different path and bypasses read-only/concurrent-change checks when the filesystem permits it. |
 | `:wq[!]` | Write the current file, then close the current window (quit if it is the last window). |
 | `:xit[!]` / `:x[!]` | Write the current file if modified, then close/quit. |
 | `:quit[!]` / `:q[!]` | Close current window, or quit if last. Refuses if a buffer has unsaved changes unless `!`. |
@@ -27,6 +27,13 @@ report an error.
 (`E13`). Saving preserves CRLF vs LF line endings and preserves whether the
 file had a trailing newline. Files that are not valid UTF-8 or contain NUL
 bytes are rejected with an error instead of being silently modified.
+
+Saving writes a unique temporary file in the destination directory, fsyncs it,
+preserves existing permissions, and atomically renames it over the target
+(writing through symlinks and cleaning up temporary files on failure). External
+modification since the file was read is detected and refused unless `!` is
+given. Read-only files fail without `!`. Atomicity is per file, not across
+multiple buffers.
 
 `:wq`/`:x` on the last window still refuse to exit if other buffers have
 unsaved changes; use `:q!` or save them first.
@@ -128,11 +135,16 @@ defaults.
 | `:nohlsearch` / `:noh` | Clear search highlighting until the next search (without changing `hlsearch`). |
 | `:help [topic]` | Open the built-in help overlay. |
 
-## Extensions
+## Configuration and extensions
 
 | Command | Description |
 |---|---|
-| `:LugideRebuild` | Build the configured extension workspace in the background, then swap extension workers on success. A failed build keeps currently running extensions active. |
+| `:LugideRebuild` | Unified asynchronous rebuild: compile and validate the Rust configuration project, compile the extension workspace, initialize candidate workers, then apply the new configuration and extensions transactionally. Any failure preserves the previously active configuration and workers. |
+| `:LugideConfigInit` | Create a starter Rust configuration project under `$XDG_CONFIG_HOME/lugide/config/` without overwriting existing files. |
+| `:LugideMigrateConfig` | Convert a legacy `config.toml` into an equivalent Rust configuration project. The TOML file is left untouched; run `:LugideRebuild` afterwards. |
+
+Configuration is a native Rust project (see [Configuration](CONFIGURATION.md));
+TOML is not read as active configuration.
 
 Extension commands use capitalized names registered by an extension (for
 example `:LugideExampleWordCount`). Unknown names produce

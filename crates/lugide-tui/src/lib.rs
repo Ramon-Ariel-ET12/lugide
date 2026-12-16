@@ -1,10 +1,12 @@
-//! Terminal user interface: rendering, input events, overlays, and outer-terminal
-//! graphics (Kitty Graphics Protocol / iTerm2) forwarding.
+//! Terminal user interface: rendering, input events, overlays, host-terminal
+//! graphics capability negotiation, and protocol forwarding.
 
+mod caps;
 mod render;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use caps::{ReplyParser, DA1_GRACE, DETECTION_DEADLINE};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event,
@@ -17,7 +19,7 @@ use crossterm::terminal::{
 };
 use lugide_core::{Editor, WindowId, WindowRect};
 use lugide_input::{KeyCode, KeyEvent, Modifiers};
-use lugide_terminal::{GraphicsImage, TerminalManager};
+use lugide_terminal::{GraphicsCapabilities, GraphicsImage, TerminalManager};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
@@ -30,11 +32,28 @@ use thiserror::Error;
 pub struct GraphicsSupport {
     pub kitty: bool,
     pub iterm2: bool,
+    pub tmux_passthrough: bool,
+    /// Host feature support discovered via feature query. Kept informational:
+    /// Lugide does not forward Unicode placeholder placements.
+    pub kitty_unicode_placeholders: bool,
+    pub kitty_cursor_policy: bool,
 }
 
 impl GraphicsSupport {
     pub fn any(&self) -> bool {
         self.kitty || self.iterm2
+    }
+
+    /// Capabilities advertised back to programs running in integrated terminals.
+    /// Unicode placeholders are deliberately false until placeholder rendering is
+    /// implemented; nothing is claimed that Lugide cannot faithfully forward.
+    pub fn terminal_capabilities(&self) -> GraphicsCapabilities {
+        GraphicsCapabilities {
+            kitty: self.kitty,
+            kitty_unicode_placeholders: false,
+            kitty_cursor_policy: self.kitty_cursor_policy,
+            iterm2: self.iterm2,
+        }
     }
 }
 
@@ -85,14 +104,32 @@ pub enum TuiError {
 pub(crate) struct PlacementSpec {
     pub session: u64,
     pub image_id: u32,
-    pub placement_id: u32,
+    pub serial: u64,
     pub x: u16,
     pub y: u16,
+    /// 0 means let the outer terminal use the image's natural size.
     pub cols: u32,
     pub rows: u32,
-    pub x_pixel: i32,
-    pub y_pixel: i32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    /// Kitty X/Y pixel offsets within the anchor cell.
+    pub offset_x: i32,
+    pub offset_y: i32,
     pub z_index: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ImageEntry {
+    host_id: u32,
+}
+
+#[derive(Default)]
+struct SessionGraphics {
+    images: HashMap<u32, ImageEntry>,
+    generations: HashMap<u32, u64>,
+    specs: Vec<PlacementSpec>,
 }
 
 pub struct Renderer {
@@ -100,12 +137,18 @@ pub struct Renderer {
     active: bool,
     restored: bool,
     redraw_graphics: bool,
-    cell_px: (u32, u32),
-    images: HashMap<(u64, u32), u32>,
-    emitted: HashMap<u64, Vec<PlacementSpec>>,
+    cell_px: Option<(u32, u32)>,
+    cell_px_explicit: bool,
+    host_pixels: Option<(u32, u32)>,
+    tmux_passthrough: bool,
+    session_graphics: HashMap<u64, SessionGraphics>,
+    iterm2_emitted: HashMap<u64, (Vec<PlacementSpec>, HashMap<u32, u64>)>,
     next_image_id: u32,
+    next_placement_id: u32,
     graphics_mode: u8,
     pending_raw: Vec<u8>,
+    late_reply_parser: ReplyParser,
+    late_reply_until: Option<Instant>,
 }
 
 impl Renderer {
@@ -118,37 +161,55 @@ impl Renderer {
             active: true,
             restored: false,
             redraw_graphics: false,
-            cell_px: (8, 16),
-            images: HashMap::new(),
-            emitted: HashMap::new(),
+            cell_px: None,
+            cell_px_explicit: false,
+            host_pixels: None,
+            tmux_passthrough: false,
+            session_graphics: HashMap::new(),
+            iterm2_emitted: HashMap::new(),
             next_image_id: 10000,
+            next_placement_id: 1000,
             graphics_mode: 0,
             pending_raw: Vec::new(),
+            late_reply_parser: ReplyParser::new(),
+            late_reply_until: None,
         })
     }
 
-    /// Detect outer terminal graphics support (active Kitty query + safe env fallbacks).
-    /// Call once after `new()` before the first draw; consumes graphics query replies.
+    /// Discover host-terminal graphics capabilities through protocol
+    /// negotiation. The host terminal is never selected or launched by Lugide.
+    /// Call once after `new()` before the first draw; consumes capability replies
+    /// and preserves any non-reply bytes as input.
     pub fn detect_graphics(&mut self) -> GraphicsSupport {
-        const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[14t";
+        self.refresh_geometry_from_os();
+        let tmux = std::env::var_os("TMUX")
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+        let payload = caps::capability_query();
+        let wire = if tmux {
+            caps::wrap_tmux(&payload)
+        } else {
+            payload
+        };
         let mut stdout = io::stdout();
-        if stdout.write_all(QUERY).is_err() || stdout.flush().is_err() {
+        if stdout.write_all(&wire).is_err() || stdout.flush().is_err() {
             return GraphicsSupport::default();
         }
-        let mut buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut parser = ReplyParser::new();
         let start = Instant::now();
-        let hard_deadline = start + Duration::from_millis(300);
-        let mut deadline = start + Duration::from_millis(250);
-        let mut got_kitty = false;
-        let mut got_cell = false;
-        let mut shortened = false;
+        let hard_deadline = start + DETECTION_DEADLINE;
+        let mut deadline = hard_deadline;
+        let mut grace_armed = false;
         loop {
             let now = Instant::now();
-            if now >= deadline || now >= hard_deadline {
+            if now >= deadline {
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+            if remaining.is_zero() {
+                break;
+            }
+            let timeout_ms = remaining.as_millis().min(20).min(i32::MAX as u128) as i32;
             let mut pfd = libc::pollfd {
                 fd: 0,
                 events: libc::POLLIN,
@@ -162,15 +223,14 @@ impl Renderer {
                 break;
             }
             if rc == 0 {
-                break;
-            }
-            if pfd.revents & (libc::POLLNVAL | libc::POLLERR) != 0 {
-                break;
-            }
-            if pfd.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
                 continue;
             }
-            let mut chunk = [0u8; 1024];
+            if pfd.revents & (libc::POLLNVAL | libc::POLLERR | libc::POLLHUP) != 0
+                && pfd.revents & libc::POLLIN == 0
+            {
+                break;
+            }
+            let mut chunk = [0u8; 2048];
             let n = unsafe { libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
             if n < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -181,45 +241,62 @@ impl Renderer {
             if n == 0 {
                 break;
             }
-            buf.extend_from_slice(&chunk[..n as usize]);
-            if buf.len() > 16384 {
-                break;
+            parser.push(&chunk[..n as usize]);
+            if parser.info.da1 && !grace_armed {
+                grace_armed = true;
+                let grace = Instant::now() + DA1_GRACE;
+                if grace < deadline {
+                    deadline = grace;
+                }
             }
-            if !got_kitty && response_has_kitty_ok(&buf) {
-                got_kitty = true;
-                if !shortened {
-                    shortened = true;
-                    let grace = Instant::now() + Duration::from_millis(20);
-                    if grace < deadline {
-                        deadline = grace;
+        }
+        parser.finish();
+        if !parser.leftovers.is_empty() {
+            self.pending_raw.extend_from_slice(&parser.leftovers);
+        }
+        // Continue filtering reply-shaped bytes for a short bounded window so
+        // late capability responses cannot reach the keyboard pipeline.
+        self.late_reply_parser = ReplyParser::new();
+        self.late_reply_until = Some(Instant::now() + Duration::from_millis(750));
+        let info = parser.info;
+        if let Some(pixels) = info.window_pixels {
+            self.host_pixels = Some(pixels);
+        }
+        if let Some(cell) = info.cell_pixels {
+            self.cell_px = Some(cell);
+            self.cell_px_explicit = true;
+        }
+        if !self.cell_px_explicit {
+            self.recompute_cell_from_ratio();
+        }
+        if self.host_pixels.is_none() {
+            if let Some((cols, rows, w, h)) = caps::host_window_size() {
+                if w > 0 && h > 0 {
+                    self.host_pixels = Some((w, h));
+                    if !self.cell_px_explicit && cols > 0 && rows > 0 {
+                        self.cell_px =
+                            Some(((w / u32::from(cols)).max(1), (h / u32::from(rows)).max(1)));
                     }
                 }
             }
-            if !got_cell && parse_cell_px(&buf).is_some() {
-                got_cell = true;
-            }
-            if got_kitty && got_cell {
-                break;
-            }
         }
-        if let Some(cell) = parse_cell_px(&buf) {
-            self.cell_px = cell;
-        }
-        // Preserve any non-reply bytes read during detection (for example
-        // fast startup typing) so they are replayed as input events.
-        let leftovers = split_query_replies(&buf);
-        if !leftovers.is_empty() {
-            self.pending_raw.extend_from_slice(&leftovers);
-        }
-        let tmux = std::env::var_os("TMUX")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
+
+        let tmux_passthrough = tmux && info.kitty_query_ok;
+        let kitty = info.kitty_query_ok;
         let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
         let lc_terminal = std::env::var("LC_TERMINAL").unwrap_or_default();
-        // Kitty support is advertised only when the active query is answered.
-        let kitty = got_kitty;
-        let iterm2 = !tmux && (term_program == "iTerm.app" || lc_terminal.contains("iTerm"));
-        GraphicsSupport { kitty, iterm2 }
+        // iTerm2 inline images have no protocol query; preserve the environment
+        // hint only outside tmux and when Kitty was not negotiated.
+        let iterm2 =
+            !tmux && !kitty && (term_program == "iTerm.app" || lc_terminal.contains("iTerm"));
+        self.tmux_passthrough = tmux_passthrough;
+        GraphicsSupport {
+            kitty,
+            iterm2,
+            tmux_passthrough,
+            kitty_unicode_placeholders: info.unicode_placeholders,
+            kitty_cursor_policy: info.cursor_policy,
+        }
     }
 
     pub fn draw(&mut self, state: RenderState<'_>) -> Result<(), TuiError> {
@@ -294,10 +371,20 @@ impl Renderer {
         if !self.active {
             return Ok(None);
         }
+        self.drain_late_replies();
         if !self.pending_raw.is_empty() {
             if let Some(event) = decode_raw_event(&mut self.pending_raw) {
                 return Ok(Some(event));
             }
+            // Incomplete UTF-8 tail from startup input: try to append bytes that
+            // are already available, otherwise drop the incomplete tail so it
+            // can never wedge pending input forever.
+            if self.try_append_raw_input() {
+                if let Some(event) = decode_raw_event(&mut self.pending_raw) {
+                    return Ok(Some(event));
+                }
+            }
+            self.pending_raw.clear();
         }
         let deadline = Instant::now() + timeout;
         loop {
@@ -318,7 +405,10 @@ impl Renderer {
                     }
                 }
                 Event::Paste(text) => return Ok(Some(TuiEvent::Paste(text))),
-                Event::Resize(w, h) => return Ok(Some(TuiEvent::Resize(w, h))),
+                Event::Resize(w, h) => {
+                    self.refresh_geometry();
+                    return Ok(Some(TuiEvent::Resize(w, h)));
+                }
                 _ => {}
             }
             if Instant::now() >= deadline && !event::poll(Duration::ZERO)? {
@@ -327,8 +417,111 @@ impl Renderer {
         }
     }
 
+    fn drain_late_replies(&mut self) {
+        let Some(until) = self.late_reply_until else {
+            return;
+        };
+        if Instant::now() >= until {
+            self.late_reply_until = None;
+            return;
+        }
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc <= 0 || pfd.revents & libc::POLLIN == 0 {
+                break;
+            }
+            let mut chunk = [0u8; 1024];
+            let n = unsafe { libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+            if n <= 0 {
+                break;
+            }
+            self.late_reply_parser.push(&chunk[..n as usize]);
+            if !self.late_reply_parser.leftovers.is_empty() {
+                let leftovers = std::mem::take(&mut self.late_reply_parser.leftovers);
+                self.pending_raw.extend_from_slice(&leftovers);
+                self.late_reply_until = None;
+                break;
+            }
+        }
+    }
+
+    fn try_append_raw_input(&mut self) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc <= 0 || pfd.revents & libc::POLLIN == 0 {
+            return false;
+        }
+        let mut chunk = [0u8; 64];
+        let n = unsafe { libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+        if n <= 0 {
+            return false;
+        }
+        self.pending_raw.extend_from_slice(&chunk[..n as usize]);
+        true
+    }
+
     pub fn size(&self) -> Result<(u16, u16), TuiError> {
         Ok(crossterm::terminal::size()?)
+    }
+
+    /// Host terminal window pixels `(width, height)` when known from the OS or
+    /// active CSI 14t reply. Never invented.
+    pub fn window_pixel_size(&self) -> Option<(u16, u16)> {
+        self.host_pixels.map(|(w, h)| {
+            (
+                u16::try_from(w).unwrap_or(u16::MAX),
+                u16::try_from(h).unwrap_or(u16::MAX),
+            )
+        })
+    }
+
+    /// Host cell pixels `(width, height)` when known from a CSI 16t reply or
+    /// derived from valid window pixels and text-grid dimensions.
+    pub fn cell_pixel_size(&self) -> Option<(u32, u32)> {
+        self.cell_px
+    }
+
+    /// Refresh geometry after a resize; pixel values remain unknown if the host
+    /// does not expose them.
+    pub fn refresh_geometry(&mut self) {
+        self.refresh_geometry_from_os();
+        if !self.cell_px_explicit {
+            self.recompute_cell_from_ratio();
+        }
+    }
+
+    fn refresh_geometry_from_os(&mut self) {
+        if let Some((cols, rows, w, h)) = caps::host_window_size() {
+            if w > 0 && h > 0 {
+                self.host_pixels = Some((w, h));
+                if !self.cell_px_explicit && cols > 0 && rows > 0 {
+                    self.cell_px =
+                        Some(((w / u32::from(cols)).max(1), (h / u32::from(rows)).max(1)));
+                }
+            }
+        }
+    }
+
+    fn recompute_cell_from_ratio(&mut self) {
+        let Some((w, h)) = self.host_pixels else {
+            return;
+        };
+        let Ok((cols, rows)) = crossterm::terminal::size() else {
+            return;
+        };
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        self.cell_px = Some(((w / u32::from(cols)).max(1), (h / u32::from(rows)).max(1)));
     }
 
     /// Leave raw mode/alternate screen so an interactive shell can use the terminal.
@@ -372,9 +565,10 @@ impl Renderer {
         self.active = true;
         self.restored = false;
         self.redraw_graphics = true;
-        self.images.clear();
-        self.emitted.clear();
+        self.session_graphics.clear();
+        self.iterm2_emitted.clear();
         self.graphics_mode = 0;
+        self.refresh_geometry_from_os();
         Ok(())
     }
 
@@ -410,8 +604,7 @@ impl Renderer {
         }
     }
 
-    /// Cleanup outer graphics images belonging to a closed terminal session.
-    /// Force a complete redraw on the next `draw`.
+    /// Force a complete redraw on the next `draw` (including graphics).
     pub fn force_redraw(&mut self) {
         if self.active && !self.restored {
             if let Ok((w, h)) = crossterm::terminal::size() {
@@ -425,33 +618,57 @@ impl Renderer {
     }
 
     fn cleanup_graphics_best_effort(&mut self) {
-        let mut out = String::new();
-        if !self.images.is_empty() {
-            let hosts: Vec<u32> = self.images.values().copied().collect();
+        let mut body = String::new();
+        if self.graphics_mode == 1 || self.graphics_mode == 0 {
+            let hosts: Vec<u32> = self
+                .session_graphics
+                .values()
+                .flat_map(|session| session.images.values().map(|entry| entry.host_id))
+                .collect();
             for host in hosts {
-                delete_image(&mut out, host);
+                delete_image(&mut body, host);
             }
         }
-        self.images.clear();
-        self.emitted.clear();
+        self.session_graphics.clear();
+        self.iterm2_emitted.clear();
         self.graphics_mode = 0;
-        if !out.is_empty() {
-            let mut stdout = io::stdout();
-            let _ = stdout.write_all(out.as_bytes());
-            let _ = stdout.flush();
+        if body.is_empty() {
+            return;
         }
+        let payload = if self.tmux_passthrough {
+            caps::wrap_tmux_str(&body)
+        } else {
+            body
+        };
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(payload.as_bytes());
+        let _ = stdout.flush();
     }
 
     fn alloc_host_id(&mut self) -> u32 {
         loop {
             let mut id = self.next_image_id;
-            if id == 0 || id == 31 {
+            if id == 0 || id == 31 || id == 32 {
                 id = 10000;
             }
             self.next_image_id = if id >= u32::MAX - 1 { 10000 } else { id + 1 };
-            if !self.images.values().any(|existing| *existing == id) {
+            if !self
+                .session_graphics
+                .values()
+                .any(|session| session.images.values().any(|entry| entry.host_id == id))
+            {
                 return id;
             }
+        }
+    }
+
+    fn alloc_placement_id(&mut self) -> u32 {
+        let id = self.next_placement_id.max(1);
+        self.next_placement_id = if id >= u32::MAX - 1 { 1000 } else { id + 1 };
+        if id == 0 {
+            1
+        } else {
+            id
         }
     }
 
@@ -470,14 +687,16 @@ impl Renderer {
         };
         let mut body = String::new();
         if self.redraw_graphics || mode != self.graphics_mode {
-            if !self.images.is_empty() {
-                let hosts: Vec<u32> = self.images.values().copied().collect();
-                for host in hosts {
-                    delete_image(&mut body, host);
-                }
-                self.images.clear();
+            let hosts: Vec<u32> = self
+                .session_graphics
+                .values()
+                .flat_map(|session| session.images.values().map(|entry| entry.host_id))
+                .collect();
+            for host in hosts {
+                delete_image(&mut body, host);
             }
-            self.emitted.clear();
+            self.session_graphics.clear();
+            self.iterm2_emitted.clear();
             self.redraw_graphics = false;
             self.graphics_mode = mode;
         }
@@ -489,9 +708,14 @@ impl Renderer {
         if body.is_empty() {
             return Ok(false);
         }
-        let mut seq = String::with_capacity(body.len() + 8);
+        let payload = if self.tmux_passthrough {
+            caps::wrap_tmux_str(&body)
+        } else {
+            body
+        };
+        let mut seq = String::with_capacity(payload.len() + 8);
         seq.push_str("\x1b[?25l");
-        seq.push_str(&body);
+        seq.push_str(&payload);
         let mut stdout = io::stdout();
         stdout.write_all(seq.as_bytes())?;
         stdout.flush()?;
@@ -506,87 +730,80 @@ impl Renderer {
     ) {
         let mut grouped: BTreeMap<u64, Vec<PlacementSpec>> = BTreeMap::new();
         for spec in desired {
-            if spec.cols == 0 || spec.rows == 0 {
+            let Some(image) = terminals.image(spec.session, spec.image_id) else {
+                continue;
+            };
+            if !image_transmittable(image) {
                 continue;
             }
             grouped.entry(spec.session).or_default().push(spec.clone());
         }
-        let mut to_remove: Vec<u64> = Vec::new();
-        for session in self.emitted.keys() {
-            if !grouped.contains_key(session) {
-                to_remove.push(*session);
-            }
-        }
-        for (session, _) in self.images.keys() {
-            if !grouped.contains_key(session) && !to_remove.contains(session) {
-                to_remove.push(*session);
-            }
-        }
-        for session in to_remove {
-            let keys: Vec<(u64, u32)> = self
-                .images
-                .keys()
-                .filter(|(s, _)| *s == session)
-                .cloned()
-                .collect();
-            for key in keys {
-                if let Some(host) = self.images.remove(&key) {
-                    delete_image(body, host);
+
+        let remove_sessions: Vec<u64> = self
+            .session_graphics
+            .keys()
+            .filter(|session| !grouped.contains_key(session))
+            .copied()
+            .collect();
+        for session in remove_sessions {
+            if let Some(old) = self.session_graphics.remove(&session) {
+                for entry in old.images.values() {
+                    delete_image(body, entry.host_id);
                 }
             }
-            self.emitted.remove(&session);
         }
 
         for (session, list) in grouped {
-            let list_changed = match self.emitted.get(&session) {
-                Some(previous) => previous != &list,
-                None => true,
-            };
-            let images_ok = list
-                .iter()
-                .all(|spec| self.images.contains_key(&(session, spec.image_id)));
-            let changed = list_changed || !images_ok;
-            if changed {
-                let old_keys: Vec<(u64, u32)> = self
-                    .images
-                    .keys()
-                    .filter(|(s, _)| *s == session)
-                    .cloned()
-                    .collect();
-                for key in old_keys {
-                    if let Some(host) = self.images.remove(&key) {
-                        delete_image(body, host);
-                    }
-                }
-                let mut seen: HashSet<u32> = HashSet::new();
-                for spec in &list {
-                    if !seen.insert(spec.image_id) {
-                        continue;
-                    }
-                    let Some(img) = terminals.image(session, spec.image_id) else {
-                        continue;
-                    };
-                    let host = self.alloc_host_id();
-                    transmit_kitty_image(body, host, img);
-                    self.images.insert((session, spec.image_id), host);
-                }
-                let mut actual: Vec<PlacementSpec> = Vec::new();
-                for spec in &list {
-                    let Some(host) = self.images.get(&(session, spec.image_id)).copied() else {
-                        continue;
-                    };
-                    emit_kitty_placement(body, host, spec);
-                    actual.push(spec.clone());
-                }
-                self.emitted.insert(session, actual);
-            } else {
-                for spec in &list {
-                    let Some(host) = self.images.get(&(session, spec.image_id)).copied() else {
-                        continue;
-                    };
-                    emit_kitty_placement(body, host, spec);
+            if let Some(existing) = self.session_graphics.get(&session) {
+                let specs_changed = existing.specs != list;
+                let images_missing = list
+                    .iter()
+                    .any(|spec| !existing.images.contains_key(&spec.image_id));
+                let generations_changed = list.iter().any(|spec| {
+                    let current = terminals
+                        .image(session, spec.image_id)
+                        .map(|image| image.generation);
+                    current != existing.generations.get(&spec.image_id).copied()
+                });
+                if !specs_changed && !images_missing && !generations_changed {
+                    continue;
                 }
             }
+            if let Some(old) = self.session_graphics.remove(&session) {
+                for entry in old.images.values() {
+                    delete_image(body, entry.host_id);
+                }
+            }
+            let mut entry = SessionGraphics::default();
+            let mut seen: HashSet<u32> = HashSet::new();
+            for spec in &list {
+                if !seen.insert(spec.image_id) {
+                    continue;
+                }
+                let Some(image) = terminals.image(session, spec.image_id) else {
+                    continue;
+                };
+                if !image_transmittable(image) {
+                    continue;
+                }
+                let host = self.alloc_host_id();
+                transmit_kitty_image(body, host, image);
+                entry
+                    .images
+                    .insert(spec.image_id, ImageEntry { host_id: host });
+                entry.generations.insert(spec.image_id, image.generation);
+            }
+            let mut emitted = Vec::new();
+            for spec in &list {
+                let Some(image) = entry.images.get(&spec.image_id) else {
+                    continue;
+                };
+                let placement_id = self.alloc_placement_id();
+                emit_kitty_placement(body, image.host_id, placement_id, spec);
+                emitted.push(spec.clone());
+            }
+            entry.specs = emitted;
+            self.session_graphics.insert(session, entry);
         }
     }
 
@@ -604,17 +821,27 @@ impl Renderer {
             grouped.entry(spec.session).or_default().push(spec.clone());
         }
         let stale: Vec<u64> = self
-            .emitted
+            .iterm2_emitted
             .keys()
-            .filter(|s| !grouped.contains_key(s))
-            .cloned()
+            .filter(|session| !grouped.contains_key(session))
+            .copied()
             .collect();
         for session in stale {
-            self.emitted.remove(&session);
+            self.iterm2_emitted.remove(&session);
         }
         for (session, list) in grouped {
-            if self.emitted.get(&session) == Some(&list) {
-                continue;
+            let generations: HashMap<u32, u64> = list
+                .iter()
+                .filter_map(|spec| {
+                    terminals
+                        .image(session, spec.image_id)
+                        .map(|img| (spec.image_id, img.generation))
+                })
+                .collect();
+            if let Some((previous, previous_generations)) = self.iterm2_emitted.get(&session) {
+                if previous == &list && previous_generations == &generations {
+                    continue;
+                }
             }
             for spec in &list {
                 let Some(img) = terminals.image(session, spec.image_id) else {
@@ -633,7 +860,7 @@ impl Renderer {
                     encoded
                 ));
             }
-            self.emitted.insert(session, list);
+            self.iterm2_emitted.insert(session, (list, generations));
         }
     }
 }
@@ -766,55 +993,6 @@ fn translate_key(key: CKeyEvent) -> Option<KeyEvent> {
         code,
         modifiers: special_mods,
     })
-}
-
-fn split_query_replies(buf: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < buf.len() {
-        if buf[i] != 0x1b {
-            out.push(buf[i]);
-            i += 1;
-            continue;
-        }
-        if i + 1 < buf.len() && buf[i + 1] == b'_' {
-            // Kitty query reply APC: ESC _ G ... ST
-            let mut j = i + 2;
-            let mut end = None;
-            while j < buf.len() {
-                if buf[j] == 0x07 || buf[j] == 0x9c {
-                    end = Some(j + 1);
-                    break;
-                }
-                if buf[j] == 0x1b && j + 1 < buf.len() && buf[j + 1] == b'\\' {
-                    end = Some(j + 2);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(next) = end {
-                i = next;
-                continue;
-            }
-        }
-        if i + 1 < buf.len() && buf[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < buf.len() && !(0x40..=0x7e).contains(&buf[j]) {
-                j += 1;
-            }
-            if j < buf.len() {
-                let final_byte = buf[j];
-                let params = &buf[i + 2..j];
-                if final_byte == b't' && params.starts_with(b"4;") {
-                    i = j + 1;
-                    continue;
-                }
-            }
-        }
-        out.push(buf[i]);
-        i += 1;
-    }
-    out
 }
 
 fn decode_raw_event(bytes: &mut Vec<u8>) -> Option<TuiEvent> {
@@ -955,38 +1133,29 @@ fn decode_raw_event(bytes: &mut Vec<u8>) -> Option<TuiEvent> {
     }
 }
 
-fn response_has_kitty_ok(buf: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(buf);
-    text.contains("i=31") && text.contains("OK") && (text.contains("\x1b_G") || text.contains("_G"))
-}
-
-fn parse_cell_px(buf: &[u8]) -> Option<(u32, u32)> {
-    let text = String::from_utf8_lossy(buf);
-    let start = text.find("\x1b[4;")?;
-    let rest = &text[start + 4..];
-    let end = rest.find('t')?;
-    let mut parts = rest[..end].split(';');
-    let h_text = parts.next()?;
-    let w_text = parts.next()?;
-    let h: u32 = h_text.trim().parse().ok()?;
-    let w: u32 = w_text.trim().parse().ok()?;
-    let (cols, rows) = crossterm::terminal::size().ok()?;
-    if cols == 0 || rows == 0 || h == 0 || w == 0 {
-        return None;
+fn image_transmittable(image: &GraphicsImage) -> bool {
+    if image.data.is_empty() {
+        return false;
     }
-    let cell_w = (w / u32::from(cols)).max(1);
-    let cell_h = (h / u32::from(rows)).max(1);
-    Some((cell_w, cell_h))
+    if image.format != 100 && (image.width_px == 0 || image.height_px == 0) {
+        return false;
+    }
+    // Compressed PNG needs the original uncompressed size in the S key, which
+    // is not tracked; refuse rather than emit an invalid image.
+    if image.compressed && image.format == 100 {
+        return false;
+    }
+    true
 }
 
 fn delete_image(out: &mut String, host_id: u32) {
-    out.push_str("\x1b_Ga=d,d=i,i=");
+    out.push_str("\x1b_Ga=d,d=I,i=");
     out.push_str(&host_id.to_string());
     out.push_str(",q=2\x1b\\");
 }
 
 fn transmit_kitty_image(out: &mut String, host_id: u32, image: &GraphicsImage) {
-    if image.data.is_empty() {
+    if !image_transmittable(image) {
         return;
     }
     let encoded = STANDARD.encode(&image.data);
@@ -1002,10 +1171,16 @@ fn transmit_kitty_image(out: &mut String, host_id: u32, image: &GraphicsImage) {
             out.push_str(&image.format.to_string());
             out.push_str(",t=d,i=");
             out.push_str(&host_id.to_string());
-            out.push_str(",q=2");
-            if image.compressed && image.format != 100 {
+            if image.format != 100 {
+                out.push_str(",s=");
+                out.push_str(&image.width_px.to_string());
+                out.push_str(",v=");
+                out.push_str(&image.height_px.to_string());
+            }
+            if image.compressed {
                 out.push_str(",o=z");
             }
+            out.push_str(",q=2");
             out.push_str(if more { ",m=1;" } else { ",m=0;" });
             if let Ok(text) = std::str::from_utf8(chunk) {
                 out.push_str(text);
@@ -1023,27 +1198,46 @@ fn transmit_kitty_image(out: &mut String, host_id: u32, image: &GraphicsImage) {
     }
 }
 
-fn emit_kitty_placement(out: &mut String, host_id: u32, spec: &PlacementSpec) {
+fn emit_kitty_placement(
+    out: &mut String,
+    host_image: u32,
+    host_placement: u32,
+    spec: &PlacementSpec,
+) {
     out.push_str(&format!(
         "\x1b[{};{}H",
         u32::from(spec.y).saturating_add(1),
         u32::from(spec.x).saturating_add(1)
     ));
     out.push_str("\x1b_Ga=p,i=");
-    out.push_str(&host_id.to_string());
+    out.push_str(&host_image.to_string());
     out.push_str(",p=");
-    out.push_str(&spec.placement_id.to_string());
-    out.push_str(",c=");
-    out.push_str(&spec.cols.to_string());
-    out.push_str(",r=");
-    out.push_str(&spec.rows.to_string());
-    if spec.x_pixel > 0 {
-        out.push_str(",x=");
-        out.push_str(&spec.x_pixel.to_string());
+    out.push_str(&host_placement.to_string());
+    if spec.cols > 0 {
+        out.push_str(",c=");
+        out.push_str(&spec.cols.to_string());
     }
-    if spec.y_pixel > 0 {
+    if spec.rows > 0 {
+        out.push_str(",r=");
+        out.push_str(&spec.rows.to_string());
+    }
+    if spec.source_width > 0 && spec.source_height > 0 {
+        out.push_str(",x=");
+        out.push_str(&spec.source_x.to_string());
         out.push_str(",y=");
-        out.push_str(&spec.y_pixel.to_string());
+        out.push_str(&spec.source_y.to_string());
+        out.push_str(",w=");
+        out.push_str(&spec.source_width.to_string());
+        out.push_str(",h=");
+        out.push_str(&spec.source_height.to_string());
+    }
+    if spec.offset_x > 0 {
+        out.push_str(",X=");
+        out.push_str(&spec.offset_x.to_string());
+    }
+    if spec.offset_y > 0 {
+        out.push_str(",Y=");
+        out.push_str(&spec.offset_y.to_string());
     }
     if spec.z_index != 0 {
         out.push_str(",z=");

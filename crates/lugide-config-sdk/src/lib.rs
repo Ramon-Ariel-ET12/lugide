@@ -1,0 +1,1244 @@
+//! Lugide native Rust configuration SDK.
+//!
+//! User configuration projects depend on this crate and implement a
+//! `configure(&mut ConfigBuilder)` function. Calling [`run`] validates the
+//! resulting configuration and writes a single versioned JSON snapshot to
+//! stdout. Lugide's host builds the project with Cargo, executes the resulting
+//! binary, validates the snapshot and atomically stores it as the active
+//! configuration.
+//!
+//! # Example
+//!
+//! ```rust
+//! use lugide_config_sdk::prelude::*;
+//!
+//! fn main() {
+//!     if let Err(e) = run(configure) {
+//!         eprintln!("lugide config: {e}");
+//!         std::process::exit(1);
+//!     }
+//! }
+//!
+//! fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
+//!     config.leader(Key::Space);
+//!     config
+//!         .options()
+//!         .number(true)
+//!         .relativenumber(true)
+//!         .tabstop(4)
+//!         .shiftwidth(4)
+//!         .expandtab(true);
+//!     config.map(Mode::Normal, "<Leader>w", Action::Write);
+//!     config.noremap(Mode::Normal, "<Leader>q", Action::Quit);
+//!     config.map(Mode::Insert, "jk", Action::keys("<Esc>"));
+//!     Ok(())
+//! }
+//! ```
+
+use std::fmt;
+use std::io::Write;
+
+/// Version of the snapshot/config API supported by this SDK.
+pub const CONFIG_API_VERSION: u32 = 1;
+
+/// Alias for [`CONFIG_API_VERSION`].
+pub const SUPPORTED_API_VERSION: u32 = CONFIG_API_VERSION;
+
+/// Return the snapshot/config API version supported by this SDK.
+pub fn api_version() -> u32 {
+    CONFIG_API_VERSION
+}
+
+/// Editor mode targeted by a mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mode {
+    /// Normal mode.
+    Normal,
+    /// Insert mode.
+    Insert,
+    /// Visual mode.
+    Visual,
+    /// Command-line mode.
+    Cmdline,
+    /// Terminal mode.
+    Terminal,
+}
+
+impl Mode {
+    /// Canonical snapshot name of the mode.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Mode::Normal => "normal",
+            Mode::Insert => "insert",
+            Mode::Visual => "visual",
+            Mode::Cmdline => "cmdline",
+            Mode::Terminal => "terminal",
+        }
+    }
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A single typed key, optionally wrapped with Ctrl or Alt modifiers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// A literal character.
+    Char(char),
+    /// Space key.
+    Space,
+    /// Tab key.
+    Tab,
+    /// Enter/Return key.
+    Enter,
+    /// Escape key.
+    Esc,
+    /// Backspace key.
+    Backspace,
+    /// Delete key.
+    Delete,
+    /// Insert key.
+    Insert,
+    /// Home key.
+    Home,
+    /// End key.
+    End,
+    /// Page Up key.
+    PageUp,
+    /// Page Down key.
+    PageDown,
+    /// Up arrow.
+    Up,
+    /// Down arrow.
+    Down,
+    /// Left arrow.
+    Left,
+    /// Right arrow.
+    Right,
+    /// Function key (`<F1>` through `<F12>` are understood by Lugide).
+    F(u8),
+    /// A Ctrl-modified key.
+    Ctrl(Box<Key>),
+    /// An Alt/Meta-modified key.
+    Alt(Box<Key>),
+    /// A Shift-modified key.
+    Shift(Box<Key>),
+}
+
+impl Key {
+    /// Construct a literal character key.
+    pub fn char(ch: char) -> Self {
+        Key::Char(ch)
+    }
+
+    /// Construct a function key.
+    pub fn f(number: u8) -> Self {
+        Key::F(number)
+    }
+
+    /// Wrap this key with the Ctrl modifier.
+    pub fn ctrl(self) -> Self {
+        Key::Ctrl(Box::new(self))
+    }
+
+    /// Wrap this key with the Alt modifier.
+    pub fn alt(self) -> Self {
+        Key::Alt(Box::new(self))
+    }
+
+    /// Wrap this key with the Shift modifier.
+    pub fn shift(self) -> Self {
+        Key::Shift(Box::new(self))
+    }
+
+    /// Encode this key in Lugide key notation.
+    pub fn to_notation(&self) -> String {
+        format_key_notation(self)
+    }
+}
+
+impl From<char> for Key {
+    fn from(ch: char) -> Self {
+        Key::Char(ch)
+    }
+}
+
+fn format_key_notation(key: &Key) -> String {
+    let mut modifiers = String::new();
+    let mut current = key;
+    loop {
+        match current {
+            Key::Ctrl(inner) => {
+                modifiers.push_str("C-");
+                current = inner.as_ref();
+            }
+            Key::Alt(inner) => {
+                modifiers.push_str("M-");
+                current = inner.as_ref();
+            }
+            Key::Shift(inner) => {
+                modifiers.push_str("S-");
+                current = inner.as_ref();
+            }
+            _ => break,
+        }
+    }
+
+    let (base, literal) = match current {
+        Key::Char(' ') => ("Space".to_string(), false),
+        Key::Char('<') => ("lt".to_string(), false),
+        Key::Char('\n') | Key::Char('\r') => ("CR".to_string(), false),
+        Key::Char('\t') => ("Tab".to_string(), false),
+        Key::Char(ch) => (ch.to_string(), true),
+        Key::Space => ("Space".to_string(), false),
+        Key::Tab => ("Tab".to_string(), false),
+        Key::Enter => ("CR".to_string(), false),
+        Key::Esc => ("Esc".to_string(), false),
+        Key::Backspace => ("BS".to_string(), false),
+        Key::Delete => ("Del".to_string(), false),
+        Key::Insert => ("Insert".to_string(), false),
+        Key::Home => ("Home".to_string(), false),
+        Key::End => ("End".to_string(), false),
+        Key::PageUp => ("PageUp".to_string(), false),
+        Key::PageDown => ("PageDown".to_string(), false),
+        Key::Up => ("Up".to_string(), false),
+        Key::Down => ("Down".to_string(), false),
+        Key::Left => ("Left".to_string(), false),
+        Key::Right => ("Right".to_string(), false),
+        Key::F(number) => (format!("F{number}"), false),
+        Key::Ctrl(_) | Key::Alt(_) | Key::Shift(_) => {
+            unreachable!("modifiers are consumed above")
+        }
+    };
+
+    if modifiers.is_empty() {
+        if literal {
+            base
+        } else {
+            format!("<{base}>")
+        }
+    } else {
+        format!("<{modifiers}{base}>")
+    }
+}
+
+/// A key sequence in Lugide key notation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeySequence(String);
+
+impl KeySequence {
+    /// Construct a key sequence from key notation.
+    pub fn new(specification: impl Into<String>) -> Self {
+        Self(specification.into())
+    }
+
+    /// Borrow the key-notation string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// True if the sequence has no keys.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Validate that the sequence is non-empty and uses well-formed key notation.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.0.is_empty() {
+            return Err(ConfigError::InvalidKeyNotation {
+                value: self.0.clone(),
+                reason: "key sequence must not be empty".to_string(),
+            });
+        }
+        if let Some(reason) = key_notation_error(&self.0) {
+            return Err(ConfigError::InvalidKeyNotation {
+                value: self.0.clone(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl From<&str> for KeySequence {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<String> for KeySequence {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<Key> for KeySequence {
+    fn from(key: Key) -> Self {
+        Self(key.to_notation())
+    }
+}
+
+impl fmt::Display for KeySequence {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// High-level mapping action.
+///
+/// Actions map to key-notation right-hand sides; see [`Action::to_notation`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Save the current buffer.
+    Write,
+    /// Quit the editor.
+    Quit,
+    /// Quit without saving.
+    ForceQuit,
+    /// Save and quit.
+    WriteQuit,
+    /// Save and force-quit.
+    ForceWriteQuit,
+    /// Open a terminal.
+    OpenTerminal,
+    /// Rebuild extensions.
+    Rebuild,
+    /// Open help.
+    Help,
+    /// Run an Ex command (a leading `:` is supplied automatically).
+    Command(String),
+    /// Emit an arbitrary key sequence.
+    Keys(KeySequence),
+}
+
+impl Action {
+    /// Construct an Ex command action.
+    pub fn command(command: impl Into<String>) -> Self {
+        Action::Command(command.into())
+    }
+
+    /// Construct an arbitrary key-sequence action.
+    pub fn keys(keys: impl Into<KeySequence>) -> Self {
+        Action::Keys(keys.into())
+    }
+
+    /// Map this action to its key-notation right-hand side.
+    pub fn to_notation(&self) -> String {
+        match self {
+            Action::Write => ":w<CR>".to_string(),
+            Action::Quit => ":q<CR>".to_string(),
+            Action::ForceQuit => ":q!<CR>".to_string(),
+            Action::WriteQuit => ":wq<CR>".to_string(),
+            Action::ForceWriteQuit => ":wq!<CR>".to_string(),
+            Action::OpenTerminal => ":terminal<CR>".to_string(),
+            Action::Rebuild => ":LugideRebuild<CR>".to_string(),
+            Action::Help => ":help<CR>".to_string(),
+            Action::Command(command) => format!(":<C-u>{command}<CR>"),
+            Action::Keys(sequence) => sequence.as_str().to_string(),
+        }
+    }
+}
+
+/// Error returned while building or validating a configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// Invalid value for an editor option.
+    InvalidOptionValue {
+        /// Canonical option name.
+        option: String,
+        /// Rendered invalid value.
+        value: String,
+        /// Explanation of the constraint.
+        reason: String,
+    },
+    /// Invalid key notation.
+    InvalidKeyNotation {
+        /// Offending key-notation text.
+        value: String,
+        /// Explanation of the syntax problem.
+        reason: String,
+    },
+    /// Invalid mapping definition.
+    InvalidMapping {
+        /// Mapping mode.
+        mode: String,
+        /// Left-hand side key notation.
+        lhs: String,
+        /// Explanation of the problem.
+        reason: String,
+    },
+    /// Invalid leader key.
+    InvalidLeader {
+        /// Offending leader notation.
+        value: String,
+        /// Explanation of the problem.
+        reason: String,
+    },
+    /// Failed to write the snapshot to stdout.
+    Output(String),
+    /// Multiple configuration errors collected together.
+    Multiple(Vec<ConfigError>),
+}
+
+impl ConfigError {
+    /// Construct an invalid option value error.
+    pub fn invalid_option(
+        option: impl Into<String>,
+        value: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        ConfigError::InvalidOptionValue {
+            option: option.into(),
+            value: value.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::InvalidOptionValue {
+                option,
+                value,
+                reason,
+            } => write!(
+                formatter,
+                "invalid value '{value}' for option '{option}': {reason}"
+            ),
+            ConfigError::InvalidKeyNotation { value, reason } => {
+                write!(formatter, "invalid key notation '{value}': {reason}")
+            }
+            ConfigError::InvalidMapping { mode, lhs, reason } => {
+                write!(formatter, "invalid {mode} mapping '{lhs}': {reason}")
+            }
+            ConfigError::InvalidLeader { value, reason } => {
+                write!(formatter, "invalid leader '{value}': {reason}")
+            }
+            ConfigError::Output(message) => {
+                write!(
+                    formatter,
+                    "failed to write configuration snapshot: {message}"
+                )
+            }
+            ConfigError::Multiple(errors) => {
+                let joined = errors
+                    .iter()
+                    .map(|error| error.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                formatter.write_str(&joined)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+fn is_modifier_prefix(input: &str, prefix: &str) -> Option<usize> {
+    let head = input.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(prefix.len())
+    } else {
+        None
+    }
+}
+
+fn strip_modifier_prefix(input: &str) -> Option<&str> {
+    const PREFIXES: [&str; 8] = ["ctrl-", "shift-", "alt-", "meta-", "c-", "s-", "a-", "m-"];
+    for prefix in PREFIXES {
+        if let Some(length) = is_modifier_prefix(input, prefix) {
+            return input.get(length..);
+        }
+    }
+    None
+}
+
+fn validate_angle_key(inner: &str) -> Result<(), String> {
+    if inner.is_empty() {
+        return Err("empty key name in '<>'".to_string());
+    }
+    let mut rest = inner;
+    while let Some(next) = strip_modifier_prefix(rest) {
+        rest = next;
+    }
+    if rest.is_empty() {
+        return Err(format!("missing key name in '<{inner}>'"));
+    }
+    let lower = rest.to_ascii_lowercase();
+    let special = matches!(
+        lower.as_str(),
+        "esc"
+            | "escape"
+            | "cr"
+            | "enter"
+            | "return"
+            | "space"
+            | "tab"
+            | "bs"
+            | "backspace"
+            | "del"
+            | "delete"
+            | "left"
+            | "right"
+            | "up"
+            | "down"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pgup"
+            | "pagedown"
+            | "pgdown"
+            | "pgdn"
+            | "insert"
+            | "ins"
+            | "lt"
+            | "bar"
+            | "leader"
+    );
+    if special {
+        return Ok(());
+    }
+    if let Some(digits) = lower.strip_prefix('f') {
+        if let Ok(number) = digits.parse::<u8>() {
+            if (1..=12).contains(&number) {
+                return Ok(());
+            }
+        }
+    }
+    let mut chars = rest.chars();
+    if chars.next().is_some() && chars.next().is_none() {
+        return Ok(());
+    }
+    Err(format!("unknown key name '{rest}'"))
+}
+
+fn key_notation_error(specification: &str) -> Option<String> {
+    let mut rest = specification;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '<' {
+            let after = rest.get(1..).unwrap_or("");
+            if let Some((inner, tail)) = after.split_once('>') {
+                if let Err(reason) = validate_angle_key(inner) {
+                    return Some(reason);
+                }
+                rest = tail;
+            } else {
+                rest = after;
+            }
+        } else {
+            rest = rest.get(ch.len_utf8()..).unwrap_or("");
+        }
+    }
+    None
+}
+
+/// Builder for the 14 global editor options.
+///
+/// All setters are chainable. Defaults match Lugide's built-in defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionsBuilder {
+    number: bool,
+    relativenumber: bool,
+    ignorecase: bool,
+    smartcase: bool,
+    hlsearch: bool,
+    wrapscan: bool,
+    wrap: bool,
+    tabstop: usize,
+    shiftwidth: usize,
+    expandtab: bool,
+    autoindent: bool,
+    scrolloff: usize,
+    showmode: bool,
+    ruler: bool,
+}
+
+impl Default for OptionsBuilder {
+    fn default() -> Self {
+        Self {
+            number: false,
+            relativenumber: false,
+            ignorecase: false,
+            smartcase: false,
+            hlsearch: false,
+            wrapscan: true,
+            wrap: true,
+            tabstop: 8,
+            shiftwidth: 8,
+            expandtab: false,
+            autoindent: false,
+            scrolloff: 0,
+            showmode: true,
+            ruler: true,
+        }
+    }
+}
+
+impl OptionsBuilder {
+    /// Set `number`.
+    pub fn number(&mut self, value: bool) -> &mut Self {
+        self.number = value;
+        self
+    }
+
+    /// Set `relativenumber`.
+    pub fn relativenumber(&mut self, value: bool) -> &mut Self {
+        self.relativenumber = value;
+        self
+    }
+
+    /// Set `ignorecase`.
+    pub fn ignorecase(&mut self, value: bool) -> &mut Self {
+        self.ignorecase = value;
+        self
+    }
+
+    /// Set `smartcase`.
+    pub fn smartcase(&mut self, value: bool) -> &mut Self {
+        self.smartcase = value;
+        self
+    }
+
+    /// Set `hlsearch`.
+    pub fn hlsearch(&mut self, value: bool) -> &mut Self {
+        self.hlsearch = value;
+        self
+    }
+
+    /// Set `wrapscan`.
+    pub fn wrapscan(&mut self, value: bool) -> &mut Self {
+        self.wrapscan = value;
+        self
+    }
+
+    /// Set `wrap`.
+    pub fn wrap(&mut self, value: bool) -> &mut Self {
+        self.wrap = value;
+        self
+    }
+
+    /// Set `tabstop` (must be at least 1).
+    pub fn tabstop(&mut self, value: usize) -> &mut Self {
+        self.tabstop = value;
+        self
+    }
+
+    /// Set `shiftwidth`.
+    pub fn shiftwidth(&mut self, value: usize) -> &mut Self {
+        self.shiftwidth = value;
+        self
+    }
+
+    /// Set `expandtab`.
+    pub fn expandtab(&mut self, value: bool) -> &mut Self {
+        self.expandtab = value;
+        self
+    }
+
+    /// Set `autoindent`.
+    pub fn autoindent(&mut self, value: bool) -> &mut Self {
+        self.autoindent = value;
+        self
+    }
+
+    /// Set `scrolloff`.
+    pub fn scrolloff(&mut self, value: usize) -> &mut Self {
+        self.scrolloff = value;
+        self
+    }
+
+    /// Set `showmode`.
+    pub fn showmode(&mut self, value: bool) -> &mut Self {
+        self.showmode = value;
+        self
+    }
+
+    /// Set `ruler`.
+    pub fn ruler(&mut self, value: bool) -> &mut Self {
+        self.ruler = value;
+        self
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.tabstop == 0 {
+            return Err(ConfigError::invalid_option(
+                "tabstop",
+                "0",
+                "tabstop must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push('{');
+        let mut first = true;
+        push_json_key(output, &mut first, "number");
+        output.push_str(bool_text(self.number));
+        push_json_key(output, &mut first, "relativenumber");
+        output.push_str(bool_text(self.relativenumber));
+        push_json_key(output, &mut first, "ignorecase");
+        output.push_str(bool_text(self.ignorecase));
+        push_json_key(output, &mut first, "smartcase");
+        output.push_str(bool_text(self.smartcase));
+        push_json_key(output, &mut first, "hlsearch");
+        output.push_str(bool_text(self.hlsearch));
+        push_json_key(output, &mut first, "wrapscan");
+        output.push_str(bool_text(self.wrapscan));
+        push_json_key(output, &mut first, "wrap");
+        output.push_str(bool_text(self.wrap));
+        push_json_key(output, &mut first, "tabstop");
+        output.push_str(&self.tabstop.to_string());
+        push_json_key(output, &mut first, "shiftwidth");
+        output.push_str(&self.shiftwidth.to_string());
+        push_json_key(output, &mut first, "expandtab");
+        output.push_str(bool_text(self.expandtab));
+        push_json_key(output, &mut first, "autoindent");
+        output.push_str(bool_text(self.autoindent));
+        push_json_key(output, &mut first, "scrolloff");
+        output.push_str(&self.scrolloff.to_string());
+        push_json_key(output, &mut first, "showmode");
+        output.push_str(bool_text(self.showmode));
+        push_json_key(output, &mut first, "ruler");
+        output.push_str(bool_text(self.ruler));
+        output.push('}');
+    }
+}
+
+/// Builder for option overrides where only explicitly set values are emitted.
+///
+/// Used for buffer-local and window-local defaults.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalOptionsBuilder {
+    number: Option<bool>,
+    relativenumber: Option<bool>,
+    ignorecase: Option<bool>,
+    smartcase: Option<bool>,
+    hlsearch: Option<bool>,
+    wrapscan: Option<bool>,
+    wrap: Option<bool>,
+    tabstop: Option<usize>,
+    shiftwidth: Option<usize>,
+    expandtab: Option<bool>,
+    autoindent: Option<bool>,
+    scrolloff: Option<usize>,
+    showmode: Option<bool>,
+    ruler: Option<bool>,
+}
+
+impl LocalOptionsBuilder {
+    /// Override `number`.
+    pub fn number(&mut self, value: bool) -> &mut Self {
+        self.number = Some(value);
+        self
+    }
+
+    /// Override `relativenumber`.
+    pub fn relativenumber(&mut self, value: bool) -> &mut Self {
+        self.relativenumber = Some(value);
+        self
+    }
+
+    /// Override `ignorecase`.
+    pub fn ignorecase(&mut self, value: bool) -> &mut Self {
+        self.ignorecase = Some(value);
+        self
+    }
+
+    /// Override `smartcase`.
+    pub fn smartcase(&mut self, value: bool) -> &mut Self {
+        self.smartcase = Some(value);
+        self
+    }
+
+    /// Override `hlsearch`.
+    pub fn hlsearch(&mut self, value: bool) -> &mut Self {
+        self.hlsearch = Some(value);
+        self
+    }
+
+    /// Override `wrapscan`.
+    pub fn wrapscan(&mut self, value: bool) -> &mut Self {
+        self.wrapscan = Some(value);
+        self
+    }
+
+    /// Override `wrap`.
+    pub fn wrap(&mut self, value: bool) -> &mut Self {
+        self.wrap = Some(value);
+        self
+    }
+
+    /// Override `tabstop` (must be at least 1).
+    pub fn tabstop(&mut self, value: usize) -> &mut Self {
+        self.tabstop = Some(value);
+        self
+    }
+
+    /// Override `shiftwidth`.
+    pub fn shiftwidth(&mut self, value: usize) -> &mut Self {
+        self.shiftwidth = Some(value);
+        self
+    }
+
+    /// Override `expandtab`.
+    pub fn expandtab(&mut self, value: bool) -> &mut Self {
+        self.expandtab = Some(value);
+        self
+    }
+
+    /// Override `autoindent`.
+    pub fn autoindent(&mut self, value: bool) -> &mut Self {
+        self.autoindent = Some(value);
+        self
+    }
+
+    /// Override `scrolloff`.
+    pub fn scrolloff(&mut self, value: usize) -> &mut Self {
+        self.scrolloff = Some(value);
+        self
+    }
+
+    /// Override `showmode`.
+    pub fn showmode(&mut self, value: bool) -> &mut Self {
+        self.showmode = Some(value);
+        self
+    }
+
+    /// Override `ruler`.
+    pub fn ruler(&mut self, value: bool) -> &mut Self {
+        self.ruler = Some(value);
+        self
+    }
+
+    /// True when no overrides were set.
+    pub fn is_empty(&self) -> bool {
+        self.number.is_none()
+            && self.relativenumber.is_none()
+            && self.ignorecase.is_none()
+            && self.smartcase.is_none()
+            && self.hlsearch.is_none()
+            && self.wrapscan.is_none()
+            && self.wrap.is_none()
+            && self.tabstop.is_none()
+            && self.shiftwidth.is_none()
+            && self.expandtab.is_none()
+            && self.autoindent.is_none()
+            && self.scrolloff.is_none()
+            && self.showmode.is_none()
+            && self.ruler.is_none()
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.tabstop == Some(0) {
+            return Err(ConfigError::invalid_option(
+                "tabstop",
+                "0",
+                "tabstop must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push('{');
+        let mut first = true;
+        if let Some(value) = self.number {
+            push_json_key(output, &mut first, "number");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.relativenumber {
+            push_json_key(output, &mut first, "relativenumber");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.ignorecase {
+            push_json_key(output, &mut first, "ignorecase");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.smartcase {
+            push_json_key(output, &mut first, "smartcase");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.hlsearch {
+            push_json_key(output, &mut first, "hlsearch");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.wrapscan {
+            push_json_key(output, &mut first, "wrapscan");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.wrap {
+            push_json_key(output, &mut first, "wrap");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.tabstop {
+            push_json_key(output, &mut first, "tabstop");
+            output.push_str(&value.to_string());
+        }
+        if let Some(value) = self.shiftwidth {
+            push_json_key(output, &mut first, "shiftwidth");
+            output.push_str(&value.to_string());
+        }
+        if let Some(value) = self.expandtab {
+            push_json_key(output, &mut first, "expandtab");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.autoindent {
+            push_json_key(output, &mut first, "autoindent");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.scrolloff {
+            push_json_key(output, &mut first, "scrolloff");
+            output.push_str(&value.to_string());
+        }
+        if let Some(value) = self.showmode {
+            push_json_key(output, &mut first, "showmode");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.ruler {
+            push_json_key(output, &mut first, "ruler");
+            output.push_str(bool_text(value));
+        }
+        output.push('}');
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MappingEntry {
+    mode: Mode,
+    lhs: String,
+    rhs: String,
+    recursive: bool,
+}
+
+/// Builder for a Lugide configuration snapshot.
+#[derive(Clone, Debug)]
+pub struct ConfigBuilder {
+    leader: String,
+    timeoutlen: u64,
+    extensions_dir: Option<String>,
+    options: OptionsBuilder,
+    buffer_options: LocalOptionsBuilder,
+    window_options: LocalOptionsBuilder,
+    mappings: Vec<MappingEntry>,
+    errors: Vec<ConfigError>,
+}
+
+impl Default for ConfigBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConfigBuilder {
+    /// Create a builder populated with Lugide's default configuration.
+    pub fn new() -> Self {
+        Self {
+            leader: "\\".to_string(),
+            timeoutlen: 1000,
+            extensions_dir: None,
+            options: OptionsBuilder::default(),
+            buffer_options: LocalOptionsBuilder::default(),
+            window_options: LocalOptionsBuilder::default(),
+            mappings: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Return the snapshot API version used by this builder.
+    pub fn api_version() -> u32 {
+        CONFIG_API_VERSION
+    }
+
+    /// Return the snapshot API version used by this builder.
+    pub const fn supported_api_version() -> u32 {
+        CONFIG_API_VERSION
+    }
+
+    /// Set the leader key. The key is serialized as key notation.
+    pub fn leader(&mut self, key: Key) -> &mut Self {
+        self.leader = key.to_notation();
+        self
+    }
+
+    /// Set the mapping timeout in milliseconds.
+    pub fn timeoutlen(&mut self, milliseconds: u64) -> &mut Self {
+        self.timeoutlen = milliseconds;
+        self
+    }
+
+    /// Set the extension workspace path. A leading `~` is expanded by Lugide.
+    pub fn extensions_dir(&mut self, directory: impl Into<String>) -> &mut Self {
+        self.extensions_dir = Some(directory.into());
+        self
+    }
+
+    /// Access the global editor options builder.
+    pub fn options(&mut self) -> &mut OptionsBuilder {
+        &mut self.options
+    }
+
+    /// Access the buffer-local default overrides builder.
+    pub fn buffer_options(&mut self) -> &mut LocalOptionsBuilder {
+        &mut self.buffer_options
+    }
+
+    /// Access the window-local default overrides builder.
+    pub fn window_options(&mut self) -> &mut LocalOptionsBuilder {
+        &mut self.window_options
+    }
+
+    /// Add a recursive mapping for `mode`.
+    pub fn map(&mut self, mode: Mode, lhs: impl Into<KeySequence>, action: Action) -> &mut Self {
+        self.map_keys(mode, lhs, action.to_notation(), true)
+    }
+
+    /// Add a non-recursive mapping for `mode`.
+    pub fn noremap(
+        &mut self,
+        mode: Mode,
+        lhs: impl Into<KeySequence>,
+        action: Action,
+    ) -> &mut Self {
+        self.map_keys(mode, lhs, action.to_notation(), false)
+    }
+
+    /// Add a mapping with an arbitrary key-notation right-hand side.
+    pub fn map_keys(
+        &mut self,
+        mode: Mode,
+        lhs: impl Into<KeySequence>,
+        rhs: impl Into<KeySequence>,
+        recursive: bool,
+    ) -> &mut Self {
+        let lhs = lhs.into().into_string();
+        let rhs = rhs.into().into_string();
+        self.add_mapping(mode, lhs, rhs, recursive);
+        self
+    }
+
+    fn add_mapping(&mut self, mode: Mode, lhs: String, rhs: String, recursive: bool) {
+        let mode_name = mode.as_str().to_string();
+        if lhs.is_empty() {
+            self.errors.push(ConfigError::InvalidMapping {
+                mode: mode_name,
+                lhs,
+                reason: "left-hand side must not be empty".to_string(),
+            });
+            return;
+        }
+        if let Some(reason) = key_notation_error(&lhs) {
+            self.errors.push(ConfigError::InvalidMapping {
+                mode: mode_name,
+                lhs,
+                reason: format!("invalid left-hand side key notation: {reason}"),
+            });
+            return;
+        }
+        if let Some(reason) = key_notation_error(&rhs) {
+            self.errors.push(ConfigError::InvalidMapping {
+                mode: mode_name,
+                lhs,
+                reason: format!("invalid right-hand side key notation '{rhs}': {reason}"),
+            });
+            return;
+        }
+        self.mappings.push(MappingEntry {
+            mode,
+            lhs,
+            rhs,
+            recursive,
+        });
+    }
+
+    /// Validate the accumulated configuration and return any errors.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut errors = Vec::new();
+        for error in self.collect_errors() {
+            flatten_error(&mut errors, error);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(combine_errors(errors))
+        }
+    }
+
+    fn collect_errors(&self) -> Vec<ConfigError> {
+        let mut errors = self.errors.clone();
+        if self.leader.is_empty() {
+            errors.push(ConfigError::InvalidLeader {
+                value: self.leader.clone(),
+                reason: "leader must not be empty".to_string(),
+            });
+        } else if let Some(reason) = key_notation_error(&self.leader) {
+            errors.push(ConfigError::InvalidLeader {
+                value: self.leader.clone(),
+                reason,
+            });
+        }
+        if let Err(error) = self.options.validate() {
+            errors.push(error);
+        }
+        if let Err(error) = self.buffer_options.validate() {
+            errors.push(error);
+        }
+        if let Err(error) = self.window_options.validate() {
+            errors.push(error);
+        }
+        errors
+    }
+
+    fn snapshot_json(&self) -> String {
+        let mut output = String::new();
+        output.push_str("{\"api_version\":");
+        output.push_str(&CONFIG_API_VERSION.to_string());
+        output.push_str(",\"leader\":");
+        push_json_string(&mut output, &self.leader);
+        output.push_str(",\"timeoutlen\":");
+        output.push_str(&self.timeoutlen.to_string());
+        output.push_str(",\"extensions_dir\":");
+        match &self.extensions_dir {
+            Some(directory) => push_json_string(&mut output, directory),
+            None => output.push_str("null"),
+        }
+        output.push_str(",\"options\":");
+        self.options.write_json(&mut output);
+        output.push_str(",\"buffer_options\":");
+        self.buffer_options.write_json(&mut output);
+        output.push_str(",\"window_options\":");
+        self.window_options.write_json(&mut output);
+        output.push_str(",\"mappings\":[");
+        for (index, mapping) in self.mappings.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            output.push_str("{\"mode\":");
+            push_json_string(&mut output, mapping.mode.as_str());
+            output.push_str(",\"lhs\":");
+            push_json_string(&mut output, &mapping.lhs);
+            output.push_str(",\"rhs\":");
+            push_json_string(&mut output, &mapping.rhs);
+            output.push_str(",\"recursive\":");
+            output.push_str(bool_text(mapping.recursive));
+            output.push('}');
+        }
+        output.push_str("]}");
+        output
+    }
+}
+
+impl KeySequence {
+    fn into_string(self) -> String {
+        self.0
+    }
+}
+
+fn bool_text(value: bool) -> &'static str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+fn push_json_key(output: &mut String, first: &mut bool, name: &str) {
+    if !*first {
+        output.push(',');
+    } else {
+        *first = false;
+    }
+    output.push('"');
+    output.push_str(name);
+    output.push_str("\":");
+}
+
+fn push_json_string(output: &mut String, value: &str) {
+    output.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\u{08}' => output.push_str("\\b"),
+            '\u{0c}' => output.push_str("\\f"),
+            ch if (ch as u32) < 0x20 => {
+                let code = ch as u32;
+                output.push_str("\\u00");
+                output.push(hex_digit((code >> 4) & 0xf));
+                output.push(hex_digit(code & 0xf));
+            }
+            ch => output.push(ch),
+        }
+    }
+    output.push('"');
+}
+
+fn hex_digit(value: u32) -> char {
+    match value {
+        0..=9 => (b'0' + value as u8) as char,
+        10..=15 => (b'a' + (value as u8 - 10)) as char,
+        _ => '0',
+    }
+}
+
+fn flatten_error(errors: &mut Vec<ConfigError>, error: ConfigError) {
+    match error {
+        ConfigError::Multiple(inner) => {
+            for item in inner {
+                flatten_error(errors, item);
+            }
+        }
+        other => errors.push(other),
+    }
+}
+
+fn combine_errors(mut errors: Vec<ConfigError>) -> ConfigError {
+    if errors.len() == 1 {
+        errors.remove(0)
+    } else {
+        ConfigError::Multiple(errors)
+    }
+}
+
+/// Run a configuration function, validate the result and write one strict
+/// versioned JSON snapshot to stdout.
+///
+/// Stdout is reserved for the snapshot; diagnostics are returned as an error
+/// so the caller can print them to stderr and exit non-zero.
+pub fn run(
+    configure: fn(&mut ConfigBuilder) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
+    let mut builder = ConfigBuilder::new();
+    let mut errors = Vec::new();
+    if let Err(error) = configure(&mut builder) {
+        flatten_error(&mut errors, error);
+    }
+    if let Err(error) = builder.validate() {
+        flatten_error(&mut errors, error);
+    }
+    if !errors.is_empty() {
+        return Err(combine_errors(errors));
+    }
+    let snapshot = builder.snapshot_json();
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{snapshot}").map_err(|error| ConfigError::Output(error.to_string()))?;
+    stdout
+        .flush()
+        .map_err(|error| ConfigError::Output(error.to_string()))?;
+    Ok(())
+}
+
+/// Common imports for configuration projects.
+pub mod prelude {
+    pub use crate::{
+        api_version, run, Action, ConfigBuilder, ConfigError, Key, KeySequence,
+        LocalOptionsBuilder, Mode, OptionsBuilder, CONFIG_API_VERSION, SUPPORTED_API_VERSION,
+    };
+}

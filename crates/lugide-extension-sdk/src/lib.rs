@@ -3,14 +3,27 @@
 //! Extensions are standalone Rust executables that communicate with the Lugide host over
 //! a versioned JSON-RPC-style protocol on stdin/stdout. This crate hides the IPC details
 //! and exposes a small trait-based API.
+//!
+//! Extensions are trusted local Rust programs, not sandboxed code. The host applies IPC
+//! limits and lifecycle controls, but an extension runs with the same OS permissions as the
+//! editor process.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Protocol versions this SDK can speak. The host advertises its list during initialize;
+/// the SDK checks that `PROTOCOL_VERSION` is present and replies with its chosen version.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[u32] = &[PROTOCOL_VERSION];
+/// Maximum size of a single NDJSON message body, excluding the trailing newline.
+pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+const MAX_BUFFERED_MESSAGES: usize = 256;
+const MALFORMED_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BufferInfo {
@@ -123,6 +136,48 @@ pub trait Extension {
     }
 }
 
+#[derive(Debug)]
+struct LogThrottle {
+    last_logged: Option<Instant>,
+    suppressed: u64,
+}
+
+impl LogThrottle {
+    fn new() -> Self {
+        Self {
+            last_logged: None,
+            suppressed: 0,
+        }
+    }
+
+    fn log(&mut self, message: &str) {
+        let now = Instant::now();
+        let due = self
+            .last_logged
+            .map(|last| now.saturating_duration_since(last) >= MALFORMED_LOG_INTERVAL)
+            .unwrap_or(true);
+        if due {
+            if self.suppressed > 0 {
+                eprintln!(
+                    "lugide extension: {message} ({} similar messages suppressed)",
+                    self.suppressed
+                );
+            } else {
+                eprintln!("lugide extension: {message}");
+            }
+            self.last_logged = Some(now);
+            self.suppressed = 0;
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+    }
+}
+
+enum RawLine {
+    Eof,
+    Line(String),
+}
+
 pub struct Context {
     state: EditorState,
     input: BufReader<io::Stdin>,
@@ -130,6 +185,7 @@ pub struct Context {
     next_request_id: u64,
     buffered: VecDeque<Value>,
     write_error: Option<String>,
+    log_throttle: LogThrottle,
 }
 
 impl Context {
@@ -141,6 +197,7 @@ impl Context {
             next_request_id: 1,
             buffered: VecDeque::new(),
             write_error: None,
+            log_throttle: LogThrottle::new(),
         }
     }
 
@@ -222,24 +279,68 @@ impl Context {
 
     fn write_value(&mut self, value: &Value) -> Result<(), ExtError> {
         let line = serde_json::to_string(value)?;
+        if line.len() > MAX_MESSAGE_BYTES {
+            return Err(ExtError::msg(format!(
+                "outgoing message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+            )));
+        }
         self.output.write_all(line.as_bytes())?;
         self.output.write_all(b"\n")?;
         self.output.flush()?;
         Ok(())
     }
 
+    fn read_raw_line(&mut self) -> Result<RawLine, ExtError> {
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut overflow = false;
+        let mut saw_any = false;
+        loop {
+            let available = self.input.fill_buf()?;
+            if available.is_empty() {
+                if !saw_any {
+                    return Ok(RawLine::Eof);
+                }
+                break;
+            }
+            saw_any = true;
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let segment_len = newline.unwrap_or(available.len());
+            if !overflow {
+                if bytes.len().saturating_add(segment_len) > MAX_MESSAGE_BYTES {
+                    overflow = true;
+                    bytes.clear();
+                } else {
+                    bytes.extend_from_slice(&available[..segment_len]);
+                }
+            }
+            let consume = segment_len + usize::from(newline.is_some());
+            self.input.consume(consume);
+            if newline.is_some() {
+                break;
+            }
+        }
+        if overflow {
+            return Err(ExtError::msg(format!(
+                "message from host exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+            )));
+        }
+        let line = String::from_utf8(bytes)
+            .map_err(|_| ExtError::msg("message from host is not valid UTF-8"))?;
+        Ok(RawLine::Line(line))
+    }
+
     fn read_line(&mut self) -> Result<Option<String>, ExtError> {
         loop {
-            let mut line = String::new();
-            let read = self.input.read_line(&mut line)?;
-            if read == 0 {
-                return Ok(None);
+            match self.read_raw_line()? {
+                RawLine::Eof => return Ok(None),
+                RawLine::Line(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    return Ok(Some(trimmed.to_string()));
+                }
             }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            return Ok(Some(trimmed.to_string()));
         }
     }
 
@@ -268,7 +369,8 @@ impl Context {
             let value: Value = match serde_json::from_str(&raw) {
                 Ok(value) => value,
                 Err(error) => {
-                    eprintln!("lugide extension: ignoring malformed line from host: {error}");
+                    self.log_throttle
+                        .log(&format!("ignoring malformed line from host: {error}"));
                     continue;
                 }
             };
@@ -283,6 +385,11 @@ impl Context {
                     return Err(ExtError::msg(message));
                 }
                 return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if self.buffered.len() >= MAX_BUFFERED_MESSAGES {
+                return Err(ExtError::msg(
+                    "too many buffered host messages while waiting for a response",
+                ));
             }
             self.buffered.push_back(value);
         }
@@ -317,7 +424,8 @@ fn next_inbound(ctx: &mut Context) -> Result<Option<Value>, ExtError> {
         match serde_json::from_str::<Value>(&raw) {
             Ok(value) => return Ok(Some(value)),
             Err(error) => {
-                eprintln!("lugide extension: ignoring malformed line from host: {error}");
+                ctx.log_throttle
+                    .log(&format!("ignoring malformed line from host: {error}"));
             }
         }
     }
@@ -376,14 +484,13 @@ fn process_inbound<E: Extension>(
                 .to_string();
             let data = params.get("data").cloned().unwrap_or(Value::Null);
             if let Err(error) = update_state(ctx, &params) {
-                eprintln!(
-                    "lugide extension: ignoring invalid state in event: {}",
-                    error.0
-                );
+                ctx.log_throttle
+                    .log(&format!("ignoring invalid state in event: {}", error.0));
             }
             let event = Event { name, data };
             if let Err(error) = ext.on_event(ctx, &event) {
-                eprintln!("lugide extension: event handler failed: {}", error.0);
+                ctx.log_throttle
+                    .log(&format!("event handler failed: {}", error.0));
             }
             if let Some(error) = ctx.write_error.take() {
                 return Err(ExtError::msg(error));
@@ -400,6 +507,22 @@ fn process_inbound<E: Extension>(
         }
     }
     Ok(())
+}
+
+fn host_supported_versions(params: &Value) -> Vec<u32> {
+    if let Some(versions) = params.get("protocol_versions").and_then(Value::as_array) {
+        return versions
+            .iter()
+            .filter_map(Value::as_u64)
+            .filter_map(|version| u32::try_from(version).ok())
+            .collect();
+    }
+    params
+        .get("protocol_version")
+        .and_then(Value::as_u64)
+        .and_then(|version| u32::try_from(version).ok())
+        .into_iter()
+        .collect()
 }
 
 /// Run an extension worker: performs the protocol handshake, calls `setup`, then serves
@@ -429,13 +552,21 @@ pub fn run_extension<E: Extension>(mut ext: E) -> Result<(), ExtError> {
         return Err(ExtError::msg(text));
     }
     let params = message.get("params").cloned().unwrap_or(Value::Null);
-    let version = params
-        .get("protocol_version")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if version != u64::from(PROTOCOL_VERSION) {
+    let host_versions = host_supported_versions(&params);
+    if host_versions.is_empty() {
+        let text = "initialize request did not advertise supported protocol versions".to_string();
+        let _ = ctx.write_value(&error_response(&id, &text));
+        eprintln!("lugide extension: {text}");
+        return Err(ExtError::msg(text));
+    }
+    if !host_versions.contains(&PROTOCOL_VERSION) {
+        let listed = host_versions
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         let text = format!(
-            "protocol version mismatch: host requested {version}, extension supports {PROTOCOL_VERSION}"
+            "unsupported protocol version: extension requires {PROTOCOL_VERSION}, host supports [{listed}]"
         );
         let _ = ctx.write_value(&error_response(&id, &text));
         eprintln!("lugide extension: {text}");

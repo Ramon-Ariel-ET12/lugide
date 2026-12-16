@@ -1,4 +1,4 @@
-use crate::buffer::{normalize_path, resolve_path, write_file};
+use crate::buffer::{normalize_path, resolve_path, write_file_checked};
 use crate::editor::{Editor, Pending};
 use crate::help::HELP_TEXT;
 use crate::window::SplitDir;
@@ -179,6 +179,13 @@ impl Editor {
                 Vec::new()
             }
             ExCommand::Unknown { name, bang, args } => {
+                if !bang && args.trim().is_empty() {
+                    match name.as_str() {
+                        "LugideConfigInit" => return vec![EditorAction::ConfigInit],
+                        "LugideMigrateConfig" => return vec![EditorAction::MigrateLegacyConfig],
+                        _ => {}
+                    }
+                }
                 let cmd_name = name.clone();
                 if let Some(info) = self
                     .extension_commands
@@ -458,21 +465,41 @@ impl Editor {
         let same_as_current = current_path
             .as_ref()
             .is_some_and(|p| normalize_path(p) == target_norm);
-        if !same_as_current && target.exists() && !bang {
+        let target_entry_exists = std::fs::symlink_metadata(&target).is_ok();
+        if !same_as_current && target_entry_exists && !bang {
             self.notify(MessageLevel::Error, "E13: File exists (add ! to override)");
             return false;
         }
         let serialized = self.active_buffer().serialized_text();
         let format = self.active_buffer().file_format();
-        match write_file(&target, &serialized, format) {
-            Ok(()) => {
+        let (expected_stamp, expect_absent) = if same_as_current {
+            match self.active_buffer().file_stamp() {
+                Some(stamp) => (Some(stamp), false),
+                None => (None, true),
+            }
+        } else {
+            (None, !target_entry_exists)
+        };
+        match write_file_checked(
+            &target,
+            &serialized,
+            format,
+            expected_stamp.as_ref(),
+            expect_absent,
+            bang,
+        ) {
+            Ok(stamp) => {
                 let bid = self.active_buffer_id();
                 let lines = self.active_buffer().line_count();
                 if let Some(buf) = self.buffer_mut(bid) {
                     if buf.path().is_none() {
                         buf.set_path(Some(target_norm));
+                        buf.set_file_stamp(Some(stamp));
+                        buf.mark_saved();
+                    } else if same_as_current {
+                        buf.set_file_stamp(Some(stamp));
+                        buf.mark_saved();
                     }
-                    buf.mark_saved();
                 }
                 self.emit(EditorEvent::BufferSaved {
                     buffer: bid,

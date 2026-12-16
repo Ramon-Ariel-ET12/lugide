@@ -415,8 +415,18 @@ impl MappingEngine {
                 self.pending_deadline = None;
                 matched_any = true;
                 if mapping.recursive {
+                    // A right-hand side that enters Ex command-line mode (`:...`)
+                    // must keep its command text literal. Expanding those keys in
+                    // the source mode would let Normal-mode mappings (such as a
+                    // leader followed by a letter) corrupt the command line.
+                    let enters_ex = matches!(mode, MapMode::Normal | MapMode::Visual)
+                        && mapping.rhs.first().is_some_and(|key| {
+                            matches!(key.code, KeyCode::Char(':'))
+                                && !key.modifiers.ctrl
+                                && !key.modifiers.alt
+                        });
                     expansions = expansions.saturating_add(1);
-                    if expansions > MAX_EXPANSIONS {
+                    if enters_ex || expansions > MAX_EXPANSIONS {
                         out.extend(mapping.rhs);
                     } else {
                         for rhs_key in mapping.rhs.iter().rev() {

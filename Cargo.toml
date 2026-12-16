@@ -4,6 +4,7 @@ members = [
     "apps/lugide",
     "crates/lugide-input",
     "crates/lugide-config",
+    "crates/lugide-config-sdk",
     "crates/lugide-search",
     "crates/lugide-ex",
     "crates/lugide-core",
