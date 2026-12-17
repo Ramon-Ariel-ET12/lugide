@@ -124,6 +124,18 @@ response; use it only for `register_command`, `register_mapping`, and
 from `setup` returns an error ("extension is still initializing") rather than
 acting on the editor.
 
+### Default UX integration
+
+Extension-registered mappings are real entries in the same mapping registry as
+built-in and user mappings: they appear in which-key hints (with an
+`Extension: <name>` description), `:map`, and `:Keymaps`, and can be overridden
+by user configuration. Extension notifications go through the same bounded
+message history shown by `:messages`.
+
+Future extension search-provider registration is available as the public
+`lugide-finder::SearchProvider` Rust API but is not yet wired through the worker
+RPC protocol.
+
 ### Editor events
 
 `setup` can subscribe to:

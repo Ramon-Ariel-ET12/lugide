@@ -1,6 +1,9 @@
 use crate::{BufferId, Cursor, FileFormat, TerminalId};
+use lugide_fs::{DirectoryModel, FsError};
+use lugide_syntax::{DocumentSyntax, FoldRange, HighlightGroup, LanguageId, SyntaxEdit};
 use ropey::Rope;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -9,6 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Syntax parsing/highlighting is skipped above this source size so very
+/// large files remain responsive without unbounded memory duplication.
+const MAX_SYNTAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 struct Delta {
@@ -208,7 +215,6 @@ pub(crate) enum BufferKind {
     },
 }
 
-#[derive(Clone, Debug)]
 pub struct Buffer {
     pub(crate) id: BufferId,
     pub(crate) kind: BufferKind,
@@ -216,6 +222,48 @@ pub struct Buffer {
     pub(crate) undo: UndoStack,
     pub(crate) edit_serial: u64,
     pub(crate) file_stamp: Option<FileStamp>,
+    pub(crate) transaction_depth: usize,
+    pub(crate) language: LanguageId,
+    pub(crate) syntax: Option<DocumentSyntax>,
+    pub(crate) syntax_source: String,
+    pub(crate) folded: HashSet<usize>,
+    pub(crate) directory: Option<DirectoryModel>,
+}
+
+impl std::fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Buffer")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("language", &self.language)
+            .field("edit_serial", &self.edit_serial)
+            .field("folded", &self.folded)
+            .field("directory", &self.directory.as_ref().map(|d| &d.path))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for Buffer {
+    fn clone(&self) -> Self {
+        let mut cloned = Self {
+            id: self.id,
+            kind: self.kind.clone(),
+            text: self.text.clone(),
+            undo: self.undo.clone(),
+            edit_serial: self.edit_serial,
+            file_stamp: self.file_stamp.clone(),
+            transaction_depth: self.transaction_depth,
+            language: self.language,
+            syntax: None,
+            syntax_source: String::new(),
+            folded: self.folded.clone(),
+            directory: self.directory.clone(),
+        };
+        if self.syntax.is_some() {
+            cloned.rebuild_syntax();
+        }
+        cloned
+    }
 }
 
 impl Buffer {
@@ -228,7 +276,8 @@ impl Buffer {
         empty_terminated_line: bool,
     ) -> Self {
         let file_stamp = path.as_deref().and_then(stamp_for_path);
-        Self {
+        let language = LanguageId::detect(path.as_deref(), &text);
+        let mut buffer = Self {
             id,
             kind: BufferKind::Text {
                 path,
@@ -240,7 +289,38 @@ impl Buffer {
             undo: UndoStack::default(),
             edit_serial: 0,
             file_stamp,
-        }
+            transaction_depth: 0,
+            language,
+            syntax: None,
+            syntax_source: String::new(),
+            folded: HashSet::new(),
+            directory: None,
+        };
+        buffer.rebuild_syntax();
+        buffer
+    }
+
+    pub(crate) fn new_directory(
+        id: BufferId,
+        path: PathBuf,
+        show_hidden: bool,
+    ) -> Result<Self, FsError> {
+        let model = DirectoryModel::load(&path, show_hidden)?;
+        let rendered = model.render_text();
+        let text = rendered.strip_suffix('\n').unwrap_or(&rendered).to_string();
+        let mut buffer = Self::new_text(
+            id,
+            Some(path),
+            text,
+            FileFormat::Lf,
+            !rendered.is_empty(),
+            false,
+        );
+        buffer.language = LanguageId::Plain;
+        buffer.syntax = None;
+        buffer.syntax_source.clear();
+        buffer.directory = Some(model);
+        Ok(buffer)
     }
 
     pub(crate) fn new_terminal(id: BufferId, terminal_id: TerminalId, name: String) -> Self {
@@ -254,6 +334,12 @@ impl Buffer {
             undo: UndoStack::default(),
             edit_serial: 0,
             file_stamp: None,
+            transaction_depth: 0,
+            language: LanguageId::Plain,
+            syntax: None,
+            syntax_source: String::new(),
+            folded: HashSet::new(),
+            directory: None,
         }
     }
 
@@ -270,10 +356,24 @@ impl Buffer {
 
     pub fn display_name(&self) -> String {
         match &self.kind {
-            BufferKind::Text { path: Some(p), .. } => p.display().to_string(),
+            BufferKind::Text { path: Some(p), .. } => {
+                if self.directory.is_some() {
+                    format!("{} [dir]", p.display())
+                } else {
+                    p.display().to_string()
+                }
+            }
             BufferKind::Text { path: None, .. } => "[No Name]".to_string(),
             BufferKind::Terminal { name, .. } => name.clone(),
         }
+    }
+
+    pub fn is_directory(&self) -> bool {
+        self.directory.is_some()
+    }
+
+    pub fn directory_model(&self) -> Option<&DirectoryModel> {
+        self.directory.as_ref()
     }
 
     pub fn is_modified(&self) -> bool {
@@ -281,6 +381,24 @@ impl Buffer {
             BufferKind::Text { .. } => self.undo.modified(),
             BufferKind::Terminal { .. } => false,
         }
+    }
+
+    /// Replace directory buffer text after a reload/apply without losing its
+    /// directory mode.
+    pub(crate) fn reload_directory(&mut self, model: DirectoryModel) -> Result<(), FsError> {
+        let rendered = model.render_text();
+        let text = rendered.strip_suffix('\n').unwrap_or(&rendered).to_string();
+        self.text = Rope::from_str(&text);
+        self.undo = UndoStack::default();
+        self.transaction_depth = 0;
+        self.folded.clear();
+        self.language = LanguageId::Plain;
+        self.syntax = None;
+        self.syntax_source.clear();
+        self.set_eol(!rendered.is_empty());
+        self.directory = Some(model);
+        self.edit_serial = self.edit_serial.wrapping_add(1);
+        Ok(())
     }
 
     pub fn terminal_id(&self) -> Option<TerminalId> {
@@ -340,11 +458,21 @@ impl Buffer {
         } else {
             None
         };
+        let language = if self.is_text() {
+            let text = self.text.to_string();
+            LanguageId::detect(path.as_deref(), &text)
+        } else {
+            self.language
+        };
         if let BufferKind::Text { path: p, .. } = &mut self.kind {
             *p = path;
         }
         if self.is_text() {
             self.file_stamp = stamp;
+            if language != self.language || self.syntax.is_none() {
+                self.language = language;
+                self.rebuild_syntax();
+            }
         }
     }
 
@@ -502,11 +630,53 @@ impl Buffer {
     }
 
     pub(crate) fn begin_group(&mut self) {
-        self.undo.begin();
+        if self.transaction_depth == 0 {
+            self.undo.begin();
+        }
     }
 
     pub(crate) fn end_group(&mut self) {
-        self.undo.end();
+        if self.transaction_depth == 0 {
+            self.undo.end();
+        }
+    }
+
+    /// Begin a composite transaction that suppresses inner `end_group` calls
+    /// (used for one undo group per macro playback).
+    pub(crate) fn begin_transaction(&mut self) {
+        if self.transaction_depth == 0 {
+            self.undo.begin();
+        }
+        self.transaction_depth = self.transaction_depth.saturating_add(1);
+    }
+
+    pub(crate) fn end_transaction(&mut self) {
+        if self.transaction_depth > 0 {
+            self.transaction_depth -= 1;
+            if self.transaction_depth == 0 {
+                self.undo.end();
+            }
+        }
+    }
+
+    /// Rebuild syntax state from the current rope text (load/reload/undo).
+    pub(crate) fn rebuild_syntax(&mut self) {
+        self.folded.clear();
+        if !self.is_text() {
+            self.syntax = None;
+            self.syntax_source.clear();
+            return;
+        }
+        let source = self.text.to_string();
+        if self.language == LanguageId::Plain || source.len() > MAX_SYNTAX_BYTES {
+            self.syntax = None;
+            self.syntax_source.clear();
+            return;
+        }
+        let mut syntax = DocumentSyntax::new(self.language);
+        syntax.parse(&source);
+        self.syntax = Some(syntax);
+        self.syntax_source = source;
     }
 
     /// Replace the char range [start, end) with `new_text`.
@@ -519,6 +689,17 @@ impl Buffer {
         if removed.is_empty() && inserted.is_empty() {
             return;
         }
+        let syntax_update = self.syntax.as_ref().map(|_| {
+            let start_byte = self.text.char_to_byte(start);
+            let old_end_byte = self.text.char_to_byte(end);
+            let edit = SyntaxEdit::from_text_change(
+                &self.syntax_source,
+                start_byte,
+                old_end_byte,
+                inserted.as_ref(),
+            );
+            (edit, start_byte, old_end_byte)
+        });
         let flag_before = self.empty_terminated_flag();
         if start < end {
             self.text.remove(start..end);
@@ -536,10 +717,35 @@ impl Buffer {
         };
         self.set_empty_terminated_flag(flag_after);
         self.edit_serial = self.edit_serial.wrapping_add(1);
+        let inserted_owned = inserted.into_owned();
+        if let Some((edit, start_byte, old_end_byte)) = syntax_update {
+            if start_byte <= self.syntax_source.len()
+                && old_end_byte <= self.syntax_source.len()
+                && self.syntax_source.is_char_boundary(start_byte)
+                && self.syntax_source.is_char_boundary(old_end_byte)
+            {
+                self.syntax_source
+                    .replace_range(start_byte..old_end_byte, &inserted_owned);
+                if self.syntax_source.len() <= MAX_SYNTAX_BYTES {
+                    if let Some(syntax) = self.syntax.as_mut() {
+                        syntax.apply_edit(edit, &self.syntax_source);
+                        let valid: HashSet<usize> =
+                            syntax.folds().iter().map(|fold| fold.start_line).collect();
+                        self.folded.retain(|line| valid.contains(line));
+                    }
+                } else {
+                    self.syntax = None;
+                    self.syntax_source.clear();
+                    self.folded.clear();
+                }
+            } else {
+                self.rebuild_syntax();
+            }
+        }
         self.undo.record(Delta {
             start,
             removed,
-            inserted: inserted.into_owned(),
+            inserted: inserted_owned,
             flag_before,
             flag_after,
         });
@@ -552,6 +758,8 @@ impl Buffer {
             .apply_undo(&mut self.text, &mut flag, count.max(1));
         if done.is_some() {
             self.set_empty_terminated_flag(flag);
+            self.edit_serial = self.edit_serial.wrapping_add(1);
+            self.rebuild_syntax();
         }
         done
     }
@@ -563,6 +771,8 @@ impl Buffer {
             .apply_redo(&mut self.text, &mut flag, count.max(1));
         if done.is_some() {
             self.set_empty_terminated_flag(flag);
+            self.edit_serial = self.edit_serial.wrapping_add(1);
+            self.rebuild_syntax();
         }
         done
     }
@@ -576,6 +786,7 @@ impl Buffer {
         let path = self.path().map(Path::to_path_buf);
         self.text = Rope::from_str(&text);
         self.undo = UndoStack::default();
+        self.transaction_depth = 0;
         self.set_file_format(format);
         self.set_eol(eol);
         if let BufferKind::Text {
@@ -586,10 +797,143 @@ impl Buffer {
             *flag = empty_terminated_line;
         }
         self.file_stamp = path.as_deref().and_then(stamp_for_path);
+        let text_for_detect = self.text.to_string();
+        self.language = LanguageId::detect(path.as_deref(), &text_for_detect);
+        self.rebuild_syntax();
     }
 
     pub(crate) fn is_text(&self) -> bool {
         matches!(self.kind, BufferKind::Text { .. })
+    }
+
+    pub fn language(&self) -> LanguageId {
+        self.language
+    }
+
+    /// Cached syntax highlight spans for one display line as
+    /// `(start_char, end_char, group)` relative to the line content.
+    pub fn syntax_line_spans(&self, line: usize) -> Vec<(usize, usize, HighlightGroup)> {
+        let Some(syntax) = self.syntax.as_ref() else {
+            return Vec::new();
+        };
+        if line >= self.line_count() {
+            return Vec::new();
+        }
+        let Some(range) = syntax.line_byte_range(line) else {
+            return Vec::new();
+        };
+        let line_text = self.line(line).unwrap_or_default();
+        let text_len = line_text.chars().count();
+        let source = &self.syntax_source;
+        if range.start > source.len() || range.end > source.len() {
+            return Vec::new();
+        }
+        let line_start = range.start;
+        let mut out = Vec::new();
+        for span in syntax.highlights_for_line(line) {
+            let start = span.start_byte.max(range.start);
+            let end = span.end_byte.min(range.end);
+            if start >= end {
+                continue;
+            }
+            if !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+                continue;
+            }
+            let rel_start = start - line_start;
+            let rel_end = end - line_start;
+            let chars_before_start = source[line_start..start].chars().count();
+            let chars_before_end = source[line_start..end].chars().count();
+            let c_start = chars_before_start.min(text_len);
+            let c_end = chars_before_end.min(text_len);
+            if c_start < c_end {
+                let _ = (rel_start, rel_end);
+                out.push((c_start, c_end, span.group));
+            }
+        }
+        out
+    }
+
+    pub fn syntax_folds(&self) -> Vec<FoldRange> {
+        self.syntax
+            .as_ref()
+            .map(|syntax| syntax.folds().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Innermost syntax fold containing `line`.
+    pub fn fold_at(&self, line: usize) -> Option<FoldRange> {
+        self.syntax_folds()
+            .into_iter()
+            .filter(|fold| fold.start_line <= line && line <= fold.end_line)
+            .min_by_key(|fold| fold.end_line.saturating_sub(fold.start_line))
+    }
+
+    pub(crate) fn is_folded_start(&self, line: usize) -> bool {
+        self.folded.contains(&line)
+    }
+
+    /// Range of a closed fold starting at `line`, if any.
+    pub fn closed_fold_at(&self, line: usize) -> Option<FoldRange> {
+        if !self.folded.contains(&line) {
+            return None;
+        }
+        self.syntax_folds()
+            .into_iter()
+            .find(|fold| fold.start_line == line)
+    }
+
+    /// If `line` is hidden inside a closed fold, return the enclosing fold.
+    pub(crate) fn hidden_fold_covering(&self, line: usize) -> Option<FoldRange> {
+        self.syntax_folds().into_iter().find(|fold| {
+            self.folded.contains(&fold.start_line)
+                && fold.start_line < line
+                && line <= fold.end_line
+        })
+    }
+
+    pub(crate) fn toggle_fold_at(&mut self, line: usize) -> Option<bool> {
+        if self.folded.contains(&line) {
+            self.folded.remove(&line);
+            return Some(false);
+        }
+        if let Some(fold) = self.fold_at(line) {
+            self.folded.insert(fold.start_line);
+            return Some(true);
+        }
+        None
+    }
+
+    pub(crate) fn close_fold_at(&mut self, line: usize) -> bool {
+        let Some(fold) = self.fold_at(line) else {
+            return false;
+        };
+        self.folded.insert(fold.start_line);
+        true
+    }
+
+    pub(crate) fn open_fold_at(&mut self, line: usize) -> bool {
+        let mut changed = false;
+        if self.folded.remove(&line) {
+            changed = true;
+        }
+        if let Some(fold) = self.fold_at(line) {
+            if self.folded.remove(&fold.start_line) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn open_all_folds(&mut self) {
+        self.folded.clear();
+    }
+
+    pub(crate) fn close_all_folds(&mut self) {
+        self.folded = self
+            .syntax_folds()
+            .into_iter()
+            .map(|f| f.start_line)
+            .collect();
     }
 }
 

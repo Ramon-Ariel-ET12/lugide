@@ -5,21 +5,27 @@ use std::path::PathBuf;
 
 mod buffer;
 mod cmdline;
+mod directory;
 mod editing;
 mod editor;
 mod ex_impl;
 mod extension_impl;
 mod help;
 mod insert;
+pub mod keyhints;
+mod messages;
 mod motions;
+mod multicursor;
 mod normal;
 mod registers;
 mod search_state;
 mod visual;
 mod window;
+mod wrap_nav;
 
 pub use buffer::Buffer;
 pub use editor::Editor;
+pub use messages::{MessageEntry, MessageHistory};
 pub use window::Window;
 
 pub type BufferId = usize;
@@ -131,6 +137,14 @@ pub struct Message {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinderKind {
+    Files,
+    Buffers,
+    Recent,
+    Directories,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowRect {
     pub window: WindowId,
     pub x: u16,
@@ -171,6 +185,21 @@ pub enum EditorAction {
     RebuildExtensions,
     ConfigInit,
     MigrateLegacyConfig,
+    OpenFinder {
+        kind: FinderKind,
+    },
+    ShowKeymaps,
+    ClipboardCopy {
+        register: char,
+        text: String,
+        linewise: bool,
+    },
+    ClipboardPaste {
+        register: char,
+        before: bool,
+        count: usize,
+        visual: Option<VisualSelection>,
+    },
     RunExtensionCommand {
         command: String,
         args: Vec<String>,

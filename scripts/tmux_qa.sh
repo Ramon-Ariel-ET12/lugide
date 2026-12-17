@@ -1,0 +1,1300 @@
+#!/usr/bin/env bash
+# Lugide tmux-driven QA. Isolated server/socket, temp HOME/XDG/workspace only.
+set -u
+set -o pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT" || { echo "FAIL: cannot cd to repository root" >&2; exit 2; }
+
+SOCKET="lugide-qa-e2e"
+SESSION="lugide-qa"
+POLL_SLEEP="0.03"
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+FAILED_NAMES=()
+SERVER_STARTED=0
+CLEANED=0
+QA_ROOT=""
+SESSION_STARTED=0
+
+cleanup() {
+    if [ "${CLEANED:-0}" = "1" ]; then return; fi
+    CLEANED=1
+    if [ "${SERVER_STARTED:-0}" = "1" ]; then
+        tmux -L "$SOCKET" kill-server 2>/dev/null || true
+    fi
+    if [ -n "${QA_ROOT:-}" ] && [ -d "$QA_ROOT" ]; then
+        rm -rf "$QA_ROOT"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+pass() { PASS_COUNT=$((PASS_COUNT + 1)); printf 'PASS: %s%s\n' "$1" "${2:+ - $2}"; }
+skip() { SKIP_COUNT=$((SKIP_COUNT + 1)); printf 'SKIP: %s%s\n' "$1" "${2:+ - $2}"; }
+
+last_screen=""
+screen() {
+    last_screen="$(tmux -L "$SOCKET" capture-pane -p -t "$SESSION" 2>/dev/null || true)"
+    printf '%s' "$last_screen"
+}
+colored_screen() {
+    tmux -L "$SOCKET" capture-pane -e -p -t "$SESSION" 2>/dev/null || true
+}
+
+fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    FAILED_NAMES+=("$1")
+    printf 'FAIL: %s%s\n' "$1" "${2:+ - $2}"
+    if [ "${SERVER_STARTED:-0}" = "1" ] && tmux -L "$SOCKET" has-session -t "$SESSION" 2>/dev/null; then
+        echo "--- diagnostic capture ($SESSION) ---"
+        tmux -L "$SOCKET" capture-pane -p -t "$SESSION" 2>/dev/null | tail -n 45 | sed 's/^/  | /'
+        echo "--- end capture ---"
+    else
+        echo "--- pane/session not available for diagnostic capture ---"
+    fi
+}
+
+wait_screen_all() {
+    local timeout_ms="$1"; shift
+    local tries=$((timeout_ms / 30)); [ "$tries" -lt 1 ] && tries=1
+    local i s ok needle
+    for ((i = 0; i < tries; i++)); do
+        s="$(screen)"
+        ok=1
+        for needle in "$@"; do
+            if [[ "$s" != *"$needle"* ]]; then ok=0; break; fi
+        done
+        if [ "$ok" = "1" ]; then return 0; fi
+        sleep "$POLL_SLEEP"
+    done
+    s="$(screen)"
+    ok=1
+    for needle in "$@"; do
+        if [[ "$s" != *"$needle"* ]]; then ok=0; break; fi
+    done
+    [ "$ok" = "1" ]
+}
+
+wait_screen_absent() {
+    local needle="$1" timeout_ms="$2"
+    local tries=$((timeout_ms / 30)); [ "$tries" -lt 1 ] && tries=1
+    local i s
+    for ((i = 0; i < tries; i++)); do
+        s="$(screen)"
+        if [[ "$s" != *"$needle"* ]]; then return 0; fi
+        sleep "$POLL_SLEEP"
+    done
+    [ "$s" != *"$needle"* ]
+}
+
+wait_screen_regex() {
+    local regex="$1" timeout_ms="$2"
+    local tries=$((timeout_ms / 30)); [ "$tries" -lt 1 ] && tries=1
+    local i s
+    for ((i = 0; i < tries; i++)); do
+        s="$(screen)"
+        if printf '%s' "$s" | grep -Eq -- "$regex"; then return 0; fi
+        sleep "$POLL_SLEEP"
+    done
+    printf '%s' "$s" | grep -Eq -- "$regex"
+}
+
+wait_count_ge() {
+    local needle="$1" min="$2" timeout_ms="$3"
+    local tries=$((timeout_ms / 50)); [ "$tries" -lt 1 ] && tries=1
+    local i s count
+    for ((i = 0; i < tries; i++)); do
+        s="$(screen)"
+        count="$(printf '%s\n' "$s" | grep -Fo -- "$needle" | wc -l | tr -d ' ')"
+        if [ "$count" -ge "$min" ]; then return 0; fi
+        sleep 0.05
+    done
+    return 1
+}
+
+wait_file_exists() {
+    local p="$1" timeout_ms="${2:-4000}"
+    local tries=$((timeout_ms / 30)); [ "$tries" -lt 1 ] && tries=1
+    local i
+    for ((i = 0; i < tries; i++)); do
+        [ -e "$p" ] && return 0
+        sleep "$POLL_SLEEP"
+    done
+    [ -e "$p" ]
+}
+wait_file_absent() {
+    local p="$1" timeout_ms="${2:-4000}"
+    local tries=$((timeout_ms / 30)); [ "$tries" -lt 1 ] && tries=1
+    local i
+    for ((i = 0; i < tries; i++)); do
+        [ ! -e "$p" ] && return 0
+        sleep "$POLL_SLEEP"
+    done
+    [ ! -e "$p" ]
+}
+wait_file_equals() {
+    local p="$1" expected="$2" timeout_ms="${3:-4000}"
+    local tries=$((timeout_ms / 30)); [ "$tries" -lt 1 ] && tries=1
+    local i actual
+    for ((i = 0; i < tries; i++)); do
+        actual="$(cat "$p" 2>/dev/null || true)"
+        [ "$actual" = "$expected" ] && return 0
+        sleep "$POLL_SLEEP"
+    done
+    actual="$(cat "$p" 2>/dev/null || true)"
+    [ "$actual" = "$expected" ]
+}
+wait_file_contains() {
+    local p="$1" needle="$2" timeout_ms="${3:-4000}"
+    local tries=$((timeout_ms / 30)); [ "$tries" -lt 1 ] && tries=1
+    local i
+    for ((i = 0; i < tries; i++)); do
+        grep -Fq -- "$needle" "$p" 2>/dev/null && return 0
+        sleep "$POLL_SLEEP"
+    done
+    grep -Fq -- "$needle" "$p" 2>/dev/null
+}
+
+send_lit() { tmux -L "$SOCKET" send-keys -t "$SESSION" -l "$1" 2>/dev/null; sleep 0.04; }
+send_key() { tmux -L "$SOCKET" send-keys -t "$SESSION" "$@" 2>/dev/null; sleep 0.06; }
+leader()   { send_lit " $1"; }
+ex_cmd()   { send_lit ":$1"; send_key Enter; }
+
+# ---------------------------------------------------------------------------
+# Preconditions: isolated tmux, binary freshness, temp fixtures
+# ---------------------------------------------------------------------------
+for tool in tmux cargo; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "FATAL: required tool not found: $tool" >&2
+        exit 2
+    fi
+done
+
+if tmux -L "$SOCKET" list-sessions >/dev/null 2>&1; then
+    echo "FAIL: isolated tmux server socket '$SOCKET' already has sessions; refusing to kill it" >&2
+    exit 2
+fi
+
+is_fresh_binary() {
+    local bin="$1"
+    [ -x "$bin" ] || return 1
+    [ -z "$(find apps crates Cargo.toml Cargo.lock -type f \
+        \( -name '*.rs' -o -name 'Cargo.toml' \) -newer "$bin" -print -quit 2>/dev/null)" ]
+}
+
+BIN=""
+BIN_REASON=""
+if is_fresh_binary "target/release/lugide"; then
+    BIN="target/release/lugide"; BIN_REASON="fresh release build"
+elif is_fresh_binary "target/debug/lugide"; then
+    BIN="target/debug/lugide"; BIN_REASON="fresh debug build (release is absent or stale)"
+else
+    echo "INFO: no fresh binary newer than all sources; building target/debug/lugide..."
+    if cargo build -p lugide; then
+        if [ -x "target/debug/lugide" ]; then
+            BIN="target/debug/lugide"; BIN_REASON="built debug fallback"
+        fi
+    fi
+fi
+if [ -z "$BIN" ]; then
+    echo "FATAL: no usable lugide binary (cargo build failed)" >&2
+    exit 2
+fi
+BIN_ABS="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+echo "INFO: binary: $BIN_ABS ($BIN_REASON)"
+
+QA_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/lugide-qa.XXXXXX")"
+QA_HOME="$QA_ROOT/home"
+QA_CONFIG="$QA_ROOT/config"
+QA_DATA="$QA_ROOT/data"
+QA_CACHE="$QA_ROOT/cache"
+QA_STATE="$QA_ROOT/state"
+QA_TMP="$QA_ROOT/tmp"
+WORKSPACE="$QA_ROOT/workspace"
+EXIT_FILE="$QA_ROOT/exit_status"
+LAUNCHER="$QA_ROOT/start_lugide.sh"
+mkdir -p "$QA_HOME" "$QA_CONFIG" "$QA_DATA" "$QA_CACHE" "$QA_STATE" "$QA_TMP" \
+         "$WORKSPACE/src" "$WORKSPACE/nested/deep" "$WORKSPACE/space dir"
+
+# Fixtures: 10 languages, nested dirs, hidden file, spaces/Unicode names, wrapping, folds.
+cat > "$WORKSPACE/src/main.rs" <<'EOF'
+fn main() {
+    let value = 1;
+    let folded_secret_marker = value * 2;
+    if folded_secret_marker > 1 {
+        println!("syntax_marker {folded_secret_marker}");
+    }
+}
+let after = 2;
+// comment marker
+EOF
+cat > "$WORKSPACE/notes.md" <<'EOF'
+# Notes
+
+markdown marker
+EOF
+cat > "$WORKSPACE/data.json" <<'EOF'
+{
+  "name": "lugide",
+  "nested": {
+    "value": 42
+  }
+}
+EOF
+cat > "$WORKSPACE/config.toml" <<'EOF'
+title = "lugide"
+
+[section]
+key = "value"
+EOF
+cat > "$WORKSPACE/script.py" <<'EOF'
+def greet(name):
+    message = f"hello {name}"
+    return message
+
+print(greet("world"))
+EOF
+cat > "$WORKSPACE/app.js" <<'EOF'
+function add(a, b) {
+  const total = a + b;
+  return total;
+}
+console.log(add(2, 3));
+EOF
+cat > "$WORKSPACE/page.html" <<'EOF'
+<!doctype html>
+<html>
+<body>
+<h1>Lugide QA</h1>
+</body>
+</html>
+EOF
+cat > "$WORKSPACE/style.css" <<'EOF'
+body {
+  color: red;
+}
+EOF
+cat > "$WORKSPACE/script.sh" <<'EOF'
+#!/bin/sh
+echo "bash marker"
+EOF
+cat > "$WORKSPACE/config.yaml" <<'EOF'
+name: lugide
+nested:
+  value: 1
+EOF
+printf 'finder target marker\n' > "$WORKSPACE/nested/deep/finder_target.txt"
+printf 'deep dir marker\n' > "$WORKSPACE/nested/deep/dir_marker.txt"
+printf 'nested marker\n' > "$WORKSPACE/nested/inside_nested.txt"
+printf 'space dir marker\n' > "$WORKSPACE/space dir/inside.txt"
+printf 'hidden marker\n' > "$WORKSPACE/.hidden_secret.txt"
+printf 'spaces marker\n' > "$WORKSPACE/file with spaces.txt"
+printf 'unicode marker\n' > "$WORKSPACE/unicode_文件.txt"
+printf 'recent target marker\n' > "$WORKSPACE/recent_target.txt"
+printf 'rename me\n' > "$WORKSPACE/a_rename.txt"
+printf 'delete me\n' > "$WORKSPACE/b_delete.txt"
+printf 'move me\n' > "$WORKSPACE/c_move.txt"
+printf 'copy me\n' > "$WORKSPACE/copy_source.txt"
+printf 'clip_alpha\nclip_beta\n' > "$WORKSPACE/clip_target.txt"
+printf 'save seed\n' > "$WORKSPACE/save_target.txt"
+printf 'alpha one\nbeta two\nbeta three\n' > "$WORKSPACE/scratch.txt"
+printf 'second buffer marker\n' > "$WORKSPACE/scratch2.txt"
+printf 'foo bar foo\nfoo baz\n' > "$WORKSPACE/multicursor.txt"
+: > "$WORKSPACE/macro.txt"
+{
+    for _ in $(seq 1 400); do printf '0123456789abcdef'; done
+    printf '\ntail logical line\n'
+} > "$WORKSPACE/long_line.txt"
+
+cat > "$LAUNCHER" <<EOF
+#!/bin/sh
+"$BIN_ABS"
+status=\$?
+printf '%s' "\$status" > "$EXIT_FILE"
+EOF
+chmod +x "$LAUNCHER"
+
+ENV_CMD=(env -u DISPLAY -u WAYLAND_DISPLAY -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY -u TMUX -u XDG_RUNTIME_DIR
+    HOME="$QA_HOME"
+    XDG_CONFIG_HOME="$QA_CONFIG"
+    XDG_DATA_HOME="$QA_DATA"
+    XDG_CACHE_HOME="$QA_CACHE"
+    XDG_STATE_HOME="$QA_STATE"
+    TMPDIR="$QA_TMP"
+    LANG="${QA_LANG:-C.UTF-8}"
+    LC_ALL="${QA_LANG:-C.UTF-8}"
+    TERM=xterm-256color
+    SHELL="${SHELL:-/bin/sh}")
+ORIG_HOME="${HOME:-}"
+if [ -z "${CARGO_HOME:-}" ] && [ -n "$ORIG_HOME" ] && [ -d "$ORIG_HOME/.cargo" ]; then
+    CARGO_HOME="$ORIG_HOME/.cargo"
+fi
+if [ -z "${RUSTUP_HOME:-}" ] && [ -n "$ORIG_HOME" ] && [ -d "$ORIG_HOME/.rustup" ]; then
+    RUSTUP_HOME="$ORIG_HOME/.rustup"
+fi
+[ -n "${CARGO_HOME:-}" ] && ENV_CMD+=("CARGO_HOME=$CARGO_HOME")
+[ -n "${RUSTUP_HOME:-}" ] && ENV_CMD+=("RUSTUP_HOME=$RUSTUP_HOME")
+
+if ! "${ENV_CMD[@]}" tmux -L "$SOCKET" -f /dev/null new-session -d -s "$SESSION" \
+    -x 140 -y 40 -c "$WORKSPACE" "exec '$LAUNCHER'"; then
+    echo "FATAL: could not start isolated tmux session" >&2
+    exit 2
+fi
+SERVER_STARTED=1
+SESSION_STARTED=1
+tmux -L "$SOCKET" set-option -g status off >/dev/null 2>&1 || true
+tmux -L "$SOCKET" set-option -g set-clipboard off >/dev/null 2>&1 || true
+tmux -L "$SOCKET" set-option -g allow-passthrough off >/dev/null 2>&1 || true
+tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+
+pane_size=""
+for _ in $(seq 1 60); do
+    pane_size="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+    [ "$pane_size" = "140x40" ] && break
+    sleep "$POLL_SLEEP"
+done
+
+if [ "$pane_size" = "140x40" ] && wait_screen_all 10000 "[No Name]" "NORMAL" "plain 1:1"; then
+    if [ -d "$QA_CONFIG/lugide" ] && [ -n "$(find "$QA_CONFIG/lugide" -type f 2>/dev/null | head -n 1)" ]; then
+        fail "startup_defaults_no_config" "isolated config dir unexpectedly populated before :LugideConfigInit"
+    else
+        pass "startup_defaults_no_config" "140x40 isolated tmux, default UI, no config files created"
+    fi
+else
+    fail "startup_defaults_no_config" "pane size=$pane_size; expected [No Name], NORMAL, plain 1:1"
+fi
+
+# ---------------------------------------------------------------------------
+# Options: defaults and runtime :set
+# ---------------------------------------------------------------------------
+defaults_ok=1
+bad_opt=""
+for entry in \
+    "number|  number" "relativenumber|  relativenumber" \
+    "ignorecase|  ignorecase" "smartcase|  smartcase" "hlsearch|  hlsearch" \
+    "wrapscan|  wrapscan" "wrap|  wrap" "tabstop|  tabstop=4" \
+    "shiftwidth|  shiftwidth=4" "expandtab|  expandtab" \
+    "autoindent|  autoindent" "scrolloff|  scrolloff=3" \
+    "syntax|  syntax" "foldenable|  foldenable" \
+    "showmatch|  showmatch" "keyhint|  keyhint"; do
+    opt="${entry%%|*}"
+    exp="${entry#*|}"
+    ex_cmd "set ${opt}?"
+    if ! wait_screen_all 2000 "$exp"; then
+        defaults_ok=0; bad_opt="$opt expected [$exp]"; break
+    fi
+done
+if [ "$defaults_ok" = "1" ]; then
+    pass "options_defaults" "all required defaults verified via :set opt?"
+else
+    fail "options_defaults" "$bad_opt"
+fi
+
+runtime_ok=1
+runtime_detail=""
+ex_cmd "set tabstop=7"
+ex_cmd "set tabstop?"
+if wait_screen_all 2000 "  tabstop=7"; then
+    ex_cmd "set nonumber"
+    ex_cmd "set number?"
+    if wait_screen_all 2000 "  nonumber"; then
+        ex_cmd "set number"
+        ex_cmd "set number?"
+        if wait_screen_all 2000 "  number"; then
+            ex_cmd "set tabstop=4"
+            ex_cmd "set tabstop?"
+            if wait_screen_all 2000 "  tabstop=4"; then
+                :
+            else
+                runtime_ok=0; runtime_detail="failed to restore tabstop=4"
+            fi
+        else
+            runtime_ok=0; runtime_detail="failed to restore number=true"
+        fi
+    else
+        runtime_ok=0; runtime_detail="nonumber query did not show  nonumber"
+    fi
+else
+    runtime_ok=0; runtime_detail="tabstop=7 query did not show  tabstop=7"
+fi
+if [ "$runtime_ok" = "1" ]; then
+    pass "options_runtime_set" ":set tabstop=7 and :set nonumber observed, defaults restored"
+else
+    fail "options_runtime_set" "$runtime_detail"
+fi
+
+# ---------------------------------------------------------------------------
+# Syntax highlighting and language detection
+# ---------------------------------------------------------------------------
+ex_cmd "e! src/main.rs"
+if wait_screen_all 5000 " rust 1:1" "fn main" "folded_secret_marker"; then
+    on_line="$(colored_screen | tr -d '\r' | grep -a 'main' | head -n1 || true)"
+    on_colored=0
+    if printf '%s' "$on_line" | grep -qE "$(printf '\033')\[(1;)?(35|38;5;5)m" ; then
+        on_colored=1
+    fi
+    ex_cmd "set nosyntax"
+    ex_cmd "set syntax?"
+    if wait_screen_all 2000 "  nosyntax"; then
+        off_line="$(colored_screen | tr -d '\r' | grep -a 'main' | head -n1 || true)"
+        off_colored=0
+        if printf '%s' "$off_line" | grep -qE "$(printf '\033')\[(1;)?(35|38;5;5)m" ; then
+            off_colored=1
+        fi
+        ex_cmd "set syntax"
+        ex_cmd "set syntax?"
+        if wait_screen_all 2000 "  syntax" && [ "$off_colored" = "0" ]; then
+            if [ "$on_colored" = "1" ]; then
+                pass "syntax_highlighting" "Rust keyword ANSI color present with syntax on, gone with :set nosyntax"
+            else
+                fail "syntax_highlighting" "colored capture did not show keyword color on Rust line"
+            fi
+        else
+            fail "syntax_highlighting" "failed to restore syntax or syntax-off capture still colored (off_colored=$off_colored)"
+        fi
+    else
+        fail "syntax_highlighting" "syntax option query did not show nosyntax after disabling"
+    fi
+else
+    fail "syntax_highlighting" "could not open/display src/main.rs with Rust indicator"
+fi
+
+lang_ok=1
+lang_bad=""
+for entry in \
+    "src/main.rs|rust|fn main" \
+    "app.js|javascript|const total" \
+    "script.py|python|def greet" \
+    "data.json|json|lugide" \
+    "config.toml|toml|title =" \
+    "notes.md|markdown|markdown marker"; do
+    IFS='|' read -r file lang marker <<< "$entry"
+    ex_cmd "e! $file"
+    if ! wait_screen_all 4000 " $lang 1:1" "$marker"; then
+        lang_ok=0; lang_bad="$file expected language '$lang' and marker"; break
+    fi
+done
+if [ "$lang_ok" = "1" ]; then
+    pass "language_detection_required" "Rust, JS, Python, JSON, TOML, Markdown indicators verified"
+else
+    fail "language_detection_required" "$lang_bad"
+fi
+
+extra_ok=1
+extra_bad=""
+for entry in \
+    "script.sh|bash|bash marker" \
+    "page.html|html|Lugide QA" \
+    "style.css|css|color: red" \
+    "config.yaml|yaml|name: lugide"; do
+    IFS='|' read -r file lang marker <<< "$entry"
+    ex_cmd "e! $file"
+    if ! wait_screen_all 4000 " $lang 1:1" "$marker"; then
+        extra_ok=0; extra_bad="$file expected '$lang'"; break
+    fi
+done
+if [ "$extra_ok" = "1" ]; then
+    pass "language_detection_extra" "Bash, HTML, CSS, YAML indicators verified"
+else
+    fail "language_detection_extra" "$extra_bad"
+fi
+
+# ---------------------------------------------------------------------------
+# Folding
+# ---------------------------------------------------------------------------
+ex_cmd "e! src/main.rs"
+if ! wait_screen_all 4000 " rust 1:1" "folded_secret_marker"; then
+    fail "fold_toggle_hide_reveal" "could not reopen Rust fold fixture"
+else
+    send_lit "gg"
+    send_lit "za"
+    if wait_screen_all 3000 "lines folded" && wait_screen_absent "folded_secret_marker" 1000; then
+        send_lit "za"
+        if wait_screen_all 3000 "folded_secret_marker" && wait_screen_absent "lines folded" 1000; then
+            pass "fold_toggle_hide_reveal" "za hid folded lines and placeholder; second za revealed them"
+        else
+            fail "fold_toggle_hide_reveal" "second za did not reveal hidden lines"
+        fi
+    else
+        fail "fold_toggle_hide_reveal" "za did not hide folded lines / show placeholder"
+    fi
+fi
+
+fold_cmds_ok=1
+fold_detail=""
+send_lit "gg"
+send_lit "zc"
+if wait_screen_all 2500 "lines folded" && wait_screen_absent "folded_secret_marker" 1000; then
+    send_lit "zo"
+    if wait_screen_all 2500 "folded_secret_marker" && wait_screen_absent "lines folded" 1000; then
+        send_lit "zM"
+        if wait_screen_all 2500 "lines folded" && wait_screen_absent "folded_secret_marker" 1000; then
+            send_lit "zR"
+            if wait_screen_all 2500 "folded_secret_marker" && wait_screen_absent "lines folded" 1000; then
+                send_lit "gg"
+                send_lit "zj"
+                if wait_screen_all 2000 " rust 4:1"; then
+                    send_lit "zk"
+                    if wait_screen_all 2000 " rust 1:1"; then
+                        :
+                    else
+                        fold_cmds_ok=0; fold_detail="zk did not move back to line 1"
+                    fi
+                else
+                    fold_cmds_ok=0; fold_detail="zj did not jump to next fold start (expected rust 4:1)"
+                fi
+            else
+                fold_cmds_ok=0; fold_detail="zR did not reopen all folds"
+            fi
+        else
+            fold_cmds_ok=0; fold_detail="zM did not close all folds"
+        fi
+    else
+        fold_cmds_ok=0; fold_detail="zo did not open fold"
+    fi
+else
+    fold_cmds_ok=0; fold_detail="zc did not close fold"
+fi
+if [ "$fold_cmds_ok" = "1" ]; then
+    pass "fold_commands_zc_zo_zM_zR_zj_zk" "all fold commands and fold jumps verified"
+else
+    fail "fold_commands_zc_zo_zM_zR_zj_zk" "$fold_detail"
+fi
+
+# ---------------------------------------------------------------------------
+# Leader hints, keymaps overlay, conflict warning
+# ---------------------------------------------------------------------------
+send_lit " "
+if wait_screen_all 500 "<Space>" "+find" "Open directory buffer" "Message history" \
+    "Quit window" "Save file" "Show available keymaps"; then
+    send_lit "f"
+    if wait_screen_all 500 "Find files" "Find open buffers" "Find recent files" "Find directories"; then
+        send_key Escape
+        if wait_screen_absent "Find recent files" 1000; then
+            pass "leader_keyhints_popup_nested" "Space hints and nested f hints from live mappings; Esc cancels"
+        else
+            fail "leader_keyhints_popup_nested" "nested hints did not disappear after Esc"
+        fi
+    else
+        fail "leader_keyhints_popup_nested" "nested f hints missing expected finder descriptions"
+    fi
+else
+    fail "leader_keyhints_popup_nested" "leader Space hints missing expected built-in entries"
+fi
+
+leader "?"
+if wait_screen_all 2500 "Keymaps" "Mode" "<Space>ff" "Find files" "<Space>fb" \
+    "Find open buffers" "<Space>e" "Open directory buffer"; then
+    send_key Escape
+    if wait_screen_absent "Find open buffers" 1500; then
+        pass "keymaps_overlay" "<Leader>? shows registry mappings; Esc closes"
+    else
+        fail "keymaps_overlay" "keymaps overlay did not close"
+    fi
+else
+    fail "keymaps_overlay" "Keymaps overlay missing expected mappings"
+fi
+
+ex_cmd "nnoremap <Space>f :q<CR>"
+if wait_screen_all 2500 "Mapping conflict:" "<Space>f"; then
+    ex_cmd "nunmap <Space>f"
+    ex_cmd "set number?"
+    if wait_screen_all 2000 "  number"; then
+        pass "mapping_conflict_warning" "prefix-shadowing mapping emitted conflict warning; temporary mapping removed"
+    else
+        fail "mapping_conflict_warning" "editor did not respond after conflict mapping removal"
+    fi
+else
+    fail "mapping_conflict_warning" "no Mapping conflict warning for prefix mapping <Space>f"
+    ex_cmd "nunmap <Space>f"
+fi
+
+# ---------------------------------------------------------------------------
+# Directory buffer
+# ---------------------------------------------------------------------------
+ex_cmd "e! notes.md"
+if wait_screen_all 3000 "markdown marker"; then
+    leader "e"
+else
+    leader "e"
+fi
+
+if wait_screen_all 4000 "[dir]" "a_rename.txt" "c_move.txt"; then
+    if wait_screen_absent ".hidden_secret.txt" 1000; then
+        pass "directory_open_hidden_default" "<Leader>e opened root directory buffer; hidden file excluded"
+    else
+        fail "directory_open_hidden_default" "hidden file visible before toggle"
+    fi
+    send_lit "."
+    if wait_screen_all 3000 ".hidden_secret.txt"; then
+        send_lit "."
+        if wait_screen_absent ".hidden_secret.txt" 2000; then
+            pass "directory_hidden_toggle" ". toggled hidden file visible then hidden again"
+        else
+            fail "directory_hidden_toggle" "second . did not hide hidden file"
+        fi
+    else
+        fail "directory_hidden_toggle" "first . did not show hidden file"
+    fi
+
+    # Navigation: dirs are nested/, space dir/, src/ (sorted dirs first).
+    send_lit "gg"
+    send_lit "jj"
+    send_lit "l"
+    if wait_screen_all 3000 "src [dir]" "main.rs"; then
+        send_lit "h"
+        if wait_screen_all 3000 "a_rename.txt" "c_move.txt" "[dir]"; then
+            pass "directory_navigation_l_h" "l entered src/, h returned to parent root"
+        else
+            fail "directory_navigation_l_h" "h did not return to parent root listing"
+        fi
+    else
+        fail "directory_navigation_l_h" "l did not enter src/ directory"
+    fi
+
+    # Open a file with Enter from directory.
+    send_lit "/notes.md"
+    send_key Enter
+    sleep 0.2
+    send_key Enter
+    if wait_screen_all 3000 "markdown marker" && wait_screen_absent "[dir]" 1000; then
+        pass "directory_open_file_enter" "Enter on notes.md opened file"
+    else
+        fail "directory_open_file_enter" "Enter on directory file line did not open notes.md"
+    fi
+    leader "e"
+    wait_screen_all 3000 "[dir]" "a_rename.txt" || true
+
+    # Create via a + :w
+    send_lit "G"
+    send_lit "a"
+    send_lit "created_by_dir.txt"
+    send_key Escape
+    ex_cmd "w"
+    if wait_file_exists "$WORKSPACE/created_by_dir.txt" 5000 && wait_file_equals "$WORKSPACE/created_by_dir.txt" "" 2000; then
+        pass "directory_create" "a + :w created created_by_dir.txt"
+    else
+        fail "directory_create" "created_by_dir.txt was not created"
+    fi
+    # Directory reload after :w; ensure still in dir buffer.
+    wait_screen_all 2000 "created_by_dir.txt" || true
+    if ! grep -q "\[dir\]" <<< "$(screen)"; then
+        fail "directory_create" "not in directory buffer after create apply"
+    fi
+
+    # Rename via A, C-u, type, :w
+    send_lit "/a_rename.txt"
+    send_key Enter
+    sleep 0.2
+    send_lit "A"
+    send_key C-u
+    send_key C-u
+    send_lit "a_renamed.txt"
+    send_key Escape
+    ex_cmd "w"
+    if wait_file_absent "$WORKSPACE/a_rename.txt" 4000 && wait_file_exists "$WORKSPACE/a_renamed.txt" 4000 \
+        && wait_file_contains "$WORKSPACE/a_renamed.txt" "rename me" 2000; then
+        pass "directory_rename" "A/C-u rename applied with :w"
+    else
+        fail "directory_rename" "rename a_rename.txt -> a_renamed.txt failed"
+    fi
+    wait_screen_all 2000 "a_renamed.txt" || true
+
+    # Move via line edit + :w
+    send_lit "/c_move.txt"
+    send_key Enter
+    sleep 0.2
+    send_lit "A"
+    send_key C-u
+    send_key C-u
+    send_lit "nested/deep/c_moved.txt"
+    send_key Escape
+    ex_cmd "w"
+    if wait_file_absent "$WORKSPACE/c_move.txt" 4000 \
+        && wait_file_exists "$WORKSPACE/nested/deep/c_moved.txt" 4000 \
+        && wait_file_contains "$WORKSPACE/nested/deep/c_moved.txt" "move me" 2000; then
+        pass "directory_move" "line edited to nested/deep/c_moved.txt moved with :w"
+    else
+        fail "directory_move" "move c_move.txt -> nested/deep/c_moved.txt failed"
+    fi
+    wait_screen_all 2000 "c_move.txt" >/dev/null 2>&1 || true
+
+    # Delete: d, :w, n, :w, y
+    send_lit "/b_delete.txt"
+    send_key Enter
+    sleep 0.2
+    send_lit "d"
+    ex_cmd "w"
+    if wait_screen_all 2500 "deletion(s)" && [ -f "$WORKSPACE/b_delete.txt" ]; then
+        send_lit "n"
+        if wait_screen_all 2500 "Directory changes cancelled" && [ -f "$WORKSPACE/b_delete.txt" ]; then
+            ex_cmd "w"
+            if wait_screen_all 2500 "deletion(s)"; then
+                send_lit "y"
+                if wait_file_absent "$WORKSPACE/b_delete.txt" 5000; then
+                    pass "directory_delete_confirm_n_y" ":w prompted, n preserved file, y deleted it"
+                else
+                    fail "directory_delete_confirm_n_y" "file not deleted after y confirmation"
+                fi
+            else
+                fail "directory_delete_confirm_n_y" "second :w did not show delete confirmation"
+            fi
+        else
+            fail "directory_delete_confirm_n_y" "n did not cancel or file disappeared"
+        fi
+    else
+        fail "directory_delete_confirm_n_y" ":w did not show delete confirmation or file already missing"
+    fi
+    wait_screen_all 2000 "b_delete.txt" >/dev/null 2>&1 || true
+
+    # DirectoryCopy via C prefill
+    send_lit "/copy_source.txt"
+    send_key Enter
+    sleep 0.2
+    send_lit "C"
+    send_lit "copied_dest.txt"
+    send_key Enter
+    if wait_file_exists "$WORKSPACE/copied_dest.txt" 4000 \
+        && wait_file_contains "$WORKSPACE/copied_dest.txt" "copy me" 2000; then
+        pass "directory_copy" "C prefill :DirectoryCopy copied selected entry"
+    else
+        fail "directory_copy" ":DirectoryCopy did not create copied_dest.txt"
+    fi
+    wait_screen_all 2000 "copied_dest.txt" || true
+
+    # Refresh R with external change
+    printf 'external refresh marker\n' > "$WORKSPACE/external_refresh.txt"
+    send_lit "R"
+    if wait_screen_all 3000 "external_refresh.txt"; then
+        pass "directory_refresh" "R picked up externally-created file"
+    else
+        fail "directory_refresh" "R did not refresh listing"
+    fi
+
+    # Esc closes directory buffer
+    send_key Escape
+    if wait_screen_absent "[dir]" 3000; then
+        pass "directory_close_esc" "Esc closed directory buffer"
+    else
+        fail "directory_close_esc" "Esc did not close directory buffer"
+    fi
+
+    # Explicit :Directory path and q close
+    ex_cmd "Directory nested"
+    if wait_screen_all 3000 "nested [dir]" "inside_nested.txt"; then
+        send_lit "q"
+        if wait_screen_absent "[dir]" 3000; then
+            pass "directory_explicit_path_and_q_close" ":Directory nested opened nested/, q closed"
+        else
+            fail "directory_explicit_path_and_q_close" "q did not close directory buffer"
+        fi
+    else
+        fail "directory_explicit_path_and_q_close" ":Directory nested did not open nested/ listing"
+    fi
+else
+    fail "directory_open_hidden_default" "could not open root directory buffer with <Leader>e"
+    fail "directory_hidden_toggle" "skipped due to directory open failure"
+    fail "directory_navigation_l_h" "skipped due to directory open failure"
+    fail "directory_open_file_enter" "skipped due to directory open failure"
+    fail "directory_create" "skipped due to directory open failure"
+    fail "directory_rename" "skipped due to directory open failure"
+    fail "directory_move" "skipped due to directory open failure"
+    fail "directory_delete_confirm_n_y" "skipped due to directory open failure"
+    fail "directory_copy" "skipped due to directory open failure"
+    fail "directory_refresh" "skipped due to directory open failure"
+    fail "directory_close_esc" "skipped due to directory open failure"
+    fail "directory_explicit_path_and_q_close" "skipped due to directory open failure"
+fi
+
+# ---------------------------------------------------------------------------
+# Fuzzy finder
+# ---------------------------------------------------------------------------
+leader "ff"
+if wait_screen_all 3000 "Find files"; then
+    send_lit "hidden_secret"
+    if wait_screen_all 2500 "No matches"; then
+        send_key Escape
+        wait_screen_absent "Find files" 1500 || true
+        leader "ff"
+        wait_screen_all 2500 "Find files" || true
+        send_lit "finder_target"
+        if wait_screen_all 3000 "finder_target.txt"; then
+            send_key Enter
+            if wait_screen_all 3000 "finder target marker"; then
+                pass "finder_files" "query excluded hidden file; finder_target opened with Enter"
+            else
+                fail "finder_files" "Enter did not open selected file"
+            fi
+        else
+            fail "finder_files" "query finder_target did not show result"
+        fi
+    else
+        fail "finder_files" "hidden file was not excluded or No matches not shown"
+        send_key Escape
+    fi
+else
+    fail "finder_files" "<Leader>ff did not open Find files"
+fi
+
+ex_cmd "e! scratch.txt"
+wait_screen_all 2500 "alpha one" || true
+ex_cmd "e! scratch2.txt"
+wait_screen_all 2500 "second buffer marker" || true
+leader "fb"
+if wait_screen_all 3000 "Find buffers"; then
+    send_lit "scratch.txt"
+    if wait_screen_all 3000 "scratch.txt"; then
+        sleep 0.4
+        send_key Enter
+        if wait_screen_all 3000 "alpha one"; then
+            pass "finder_buffers" "<Leader>fb filtered and switched to scratch.txt"
+        else
+            fail "finder_buffers" "Enter did not switch to scratch.txt buffer"
+        fi
+    else
+        fail "finder_buffers" "scratch.txt not present in buffer finder results"
+    fi
+else
+    fail "finder_buffers" "<Leader>fb did not open Find buffers"
+fi
+
+ex_cmd "e! recent_target.txt"
+wait_screen_all 2500 "recent target marker" || true
+leader "fr"
+if wait_screen_all 3000 "Find recent files"; then
+    send_lit "recent_target"
+    if wait_screen_all 3000 "recent_target.txt"; then
+        send_key Enter
+        if wait_screen_all 3000 "recent target marker"; then
+            pass "finder_recent" "<Leader>fr opened recent_target.txt"
+        else
+            fail "finder_recent" "Enter did not open recent file"
+        fi
+    else
+        fail "finder_recent" "recent target missing from finder results"
+    fi
+else
+    fail "finder_recent" "<Leader>fr did not open Find recent files"
+fi
+
+leader "fd"
+if wait_screen_all 3000 "Find directories"; then
+    send_lit "deep"
+    if wait_screen_all 3000 "nested/deep"; then
+        send_key Enter
+        if wait_screen_all 3000 "dir_marker.txt" "nested/deep [dir]"; then
+            send_key Escape
+            wait_screen_absent "[dir]" 2500 || true
+            pass "finder_directories" "<Leader>fd opened nested/deep as directory buffer"
+        else
+            fail "finder_directories" "Enter did not open nested/deep directory buffer"
+            send_key Escape
+        fi
+    else
+        fail "finder_directories" "query deep did not show nested/deep"
+        send_key Escape
+    fi
+else
+    fail "finder_directories" "<Leader>fd did not open Find directories"
+fi
+
+# ---------------------------------------------------------------------------
+# Macros (verify through filesystem writes on temp macro.txt)
+# ---------------------------------------------------------------------------
+ex_cmd "e! macro.txt"
+wait_screen_all 2500 "plain 1:1" || true
+send_lit "qaiX"
+send_key Escape
+send_lit "q"
+if wait_screen_all 2500 "Recorded @a"; then
+    ex_cmd "w"
+    if wait_file_equals "$WORKSPACE/macro.txt" "X" 3000; then
+        send_lit "@a"
+        ex_cmd "w"
+        if wait_file_equals "$WORKSPACE/macro.txt" "XX" 3000; then
+            send_lit "2@a"
+            ex_cmd "w"
+            if wait_file_equals "$WORKSPACE/macro.txt" "XXXX" 3000; then
+                send_lit "u"
+                ex_cmd "w"
+                if wait_file_equals "$WORKSPACE/macro.txt" "XX" 3000; then
+                    send_lit "@@"
+                    ex_cmd "w"
+                    if wait_file_equals "$WORKSPACE/macro.txt" "XXX" 3000; then
+                        pass "macros_record_play_repeat_undo" "qa..q, @a, 2@a, single-undo playback, @@ verified"
+                    else
+                        fail "macros_record_play_repeat_undo" "@@ did not append third X"
+                    fi
+                else
+                    fail "macros_record_play_repeat_undo" "u did not undo counted macro playback as one group"
+                fi
+            else
+                fail "macros_record_play_repeat_undo" "2@a did not produce XXXX"
+            fi
+        else
+            fail "macros_record_play_repeat_undo" "@a did not produce XX"
+        fi
+    else
+        fail "macros_record_play_repeat_undo" "recorded q a i X Esc q did not write X"
+    fi
+else
+    fail "macros_record_play_repeat_undo" "recording stop did not report Recorded @a"
+fi
+
+# ---------------------------------------------------------------------------
+# Multicursor
+# ---------------------------------------------------------------------------
+ex_cmd "e! multicursor.txt"
+if wait_screen_all 3000 "foo bar foo"; then
+    send_key C-n
+    send_key C-n
+    if wait_screen_all 2500 "2 cursors"; then
+        send_key C-p
+        if wait_screen_all 2500 "1 cursor"; then
+            send_key Escape
+            wait_screen_all 1500 "NORMAL" || true
+            send_key C-n
+            send_key C-n
+            send_lit "i"
+            send_lit "REP"
+            send_key Escape
+            if wait_screen_all 3000 "REP bar REP"; then
+                send_lit "u"
+                if wait_screen_all 3000 "foo bar foo"; then
+                    pass "multicursor_ctrl_n_ctrl_p_replace_undo" "Ctrl-N twice, Ctrl-P remove, replace two occurrences, undo"
+                else
+                    fail "multicursor_ctrl_n_ctrl_p_replace_undo" "undo did not restore original text"
+                fi
+            else
+                fail "multicursor_ctrl_n_ctrl_p_replace_undo" "typing REP did not replace selected occurrences"
+            fi
+        else
+            fail "multicursor_ctrl_n_ctrl_p_replace_undo" "Ctrl-P did not report 1 cursor"
+            send_key Escape
+        fi
+    else
+        fail "multicursor_ctrl_n_ctrl_p_replace_undo" "two Ctrl-N did not report 2 cursors"
+        send_key Escape
+    fi
+else
+    fail "multicursor_ctrl_n_ctrl_p_replace_undo" "could not open multicursor fixture"
+fi
+
+# ---------------------------------------------------------------------------
+# Clipboard (headless OSC 52 only)
+# ---------------------------------------------------------------------------
+ex_cmd "e! clip_target.txt"
+if wait_screen_all 3000 "clip_alpha" "clip_beta"; then
+    send_lit '"+yy'
+    send_lit '"+p'
+    if wait_screen_all 5000 "Clipboard" && wait_screen_all 2000 "OSC 52 paste"; then
+        if wait_screen_all 1500 "clip_alpha" "clip_beta"; then
+            if grep -Fq "clip_alpha" "$WORKSPACE/clip_target.txt" && \
+               [ "$(cat "$WORKSPACE/clip_target.txt" 2>/dev/null)" = $'clip_alpha\nclip_beta' ]; then
+                pass "clipboard_plus_copy_paste_headless" "+yy emitted OSC 52 copy, +p reported unsupported paste, buffer intact"
+            else
+                fail "clipboard_plus_copy_paste_headless" "fixture file changed unexpectedly"
+            fi
+        else
+            fail "clipboard_plus_copy_paste_headless" "buffer text was corrupted by failed paste"
+        fi
+    else
+        fail "clipboard_plus_copy_paste_headless" "expected Clipboard OSC 52 paste notification"
+    fi
+else
+    fail "clipboard_plus_copy_paste_headless" "could not open clip fixture"
+fi
+
+# ---------------------------------------------------------------------------
+# Messages history and clear
+# ---------------------------------------------------------------------------
+leader "m"
+if wait_screen_all 3000 "Messages"; then
+    send_lit "G"
+    wait_screen_all 1500 "Clipboard" || true
+    if printf '%s' "$(screen)" | grep -q "OSC 52"; then
+        send_key Escape
+        if wait_screen_absent "Messages" 1500; then
+            ex_cmd "messages clear"
+            ex_cmd "messages"
+            if wait_screen_all 2500 "Messages" "No messages"; then
+                send_key Escape
+                wait_screen_absent "No messages" 1500 || true
+                pass "messages_history_and_clear" ":Messages overlay showed history; :messages clear emptied it"
+            else
+                fail "messages_history_and_clear" ":messages after clear did not show No messages"
+            fi
+        else
+            fail "messages_history_and_clear" "Messages overlay did not close"
+        fi
+    else
+        fail "messages_history_and_clear" "clipboard error not present in message history"
+        send_key Escape
+    fi
+else
+    fail "messages_history_and_clear" "<Leader>m did not open Messages overlay with expected content"
+    send_key Escape
+fi
+
+# ---------------------------------------------------------------------------
+# Wrapping-aware navigation and resize
+# ---------------------------------------------------------------------------
+ex_cmd "e! long_line.txt"
+if wait_screen_all 4000 "plain 1:1" "long_line.txt"; then
+    send_lit "gg"
+    send_lit "j"
+    if wait_screen_regex 'plain 1:[0-9]{2,}' 2000; then
+        send_lit "k"
+        if wait_screen_all 2000 "plain 1:1"; then
+            send_key C-d
+            if wait_screen_regex 'plain 1:[0-9]{2,}' 2000; then
+                send_key C-u
+                if wait_screen_all 2000 "plain 1:1"; then
+                    pass "wrapping_j_and_ctrl_du" "j/k moved within wrapped logical line; Ctrl-D/U moved visual rows"
+                else
+                    fail "wrapping_j_and_ctrl_du" "Ctrl-U did not return to visual row 0"
+                fi
+            else
+                fail "wrapping_j_and_ctrl_du" "Ctrl-D did not move down visual rows"
+            fi
+        else
+            fail "wrapping_j_and_ctrl_du" "k did not return to visual row 0"
+        fi
+    else
+        fail "wrapping_j_and_ctrl_du" "j did not move within the wrapped logical line"
+    fi
+else
+    fail "wrapping_j_and_ctrl_du" "could not open wrapped long_line fixture"
+fi
+
+tmux -L "$SOCKET" resize-window -t "$SESSION" -x 90 -y 25 >/dev/null 2>&1 || true
+resized_size=""
+for _ in $(seq 1 60); do
+    resized_size="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+    [ "$resized_size" = "90x25" ] && break
+    sleep "$POLL_SLEEP"
+done
+send_lit "gg"
+if [ "$resized_size" = "90x25" ] && wait_screen_all 3000 "plain 1:1" "long_line.txt"; then
+    tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+    restored_size=""
+    for _ in $(seq 1 60); do
+        restored_size="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+        [ "$restored_size" = "140x40" ] && break
+        sleep "$POLL_SLEEP"
+    done
+    if [ "$restored_size" = "140x40" ] && wait_screen_all 3000 "plain 1:1" "NORMAL"; then
+        pass "wrapping_resize" "resize 140x40 -> 90x25 -> 140x40 kept editor alive, redrawn, cursor visible at 1:1"
+    else
+        fail "wrapping_resize" "restore resize failed (size=$restored_size)"
+    fi
+else
+    fail "wrapping_resize" "resize to 90x25 failed (size=$resized_size) or editor did not redraw"
+    tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+fi
+
+# ---------------------------------------------------------------------------
+# Filenames with spaces / Unicode
+# ---------------------------------------------------------------------------
+ex_cmd "e! file with spaces.txt"
+if wait_screen_all 3000 "spaces marker" "file with spaces.txt"; then
+    ex_cmd "e! unicode_文件.txt"
+    if wait_screen_all 3000 "unicode marker" "unicode_文件.txt"; then
+        pass "unicode_and_space_filenames" "opened and displayed space and Unicode filenames"
+    else
+        fail "unicode_and_space_filenames" "Unicode filename/content not displayed"
+    fi
+else
+    fail "unicode_and_space_filenames" "space filename/content not displayed"
+fi
+
+# ---------------------------------------------------------------------------
+# Leader save mapping
+# ---------------------------------------------------------------------------
+ex_cmd "e! save_target.txt"
+if wait_screen_all 3000 "save seed"; then
+    send_lit "gg"
+    send_lit "i"
+    send_lit "SAVED_"
+    send_key Escape
+    wait_screen_all 2000 "SAVED_save seed" || true
+    leader "w"
+    if wait_screen_all 5000 "written" && wait_file_contains "$WORKSPACE/save_target.txt" "SAVED_save seed" 3000; then
+        pass "leader_save" "<Leader>w wrote buffer to disk"
+    else
+        fail "leader_save" "<Leader>w did not write changes"
+    fi
+else
+    fail "leader_save" "could not open save fixture"
+fi
+
+# ---------------------------------------------------------------------------
+# Substitute, undo/redo, insert undo grouping
+# ---------------------------------------------------------------------------
+ex_cmd "e! scratch.txt"
+if wait_screen_all 3000 "alpha one" "beta two"; then
+    ex_cmd "s/alpha/ALPHA/"
+    if wait_screen_all 2500 "ALPHA one"; then
+        send_lit "u"
+        if wait_screen_all 2500 "alpha one" && wait_screen_absent "ALPHA one" 1000; then
+            send_key C-r
+            if wait_screen_all 2500 "ALPHA one"; then
+                send_lit "u"
+                wait_screen_all 2500 "alpha one" || true
+                send_lit "i"
+                send_lit "abc"
+                send_key Escape
+                if wait_screen_all 2000 "abcalpha one"; then
+                    send_lit "u"
+                    if wait_screen_all 2000 "alpha one" && wait_screen_absent "abcalpha one" 1000; then
+                        pass "substitute_undo_redo" ":s, undo/redo, and one-session insert undo verified"
+                    else
+                        fail "substitute_undo_redo" "insert session undo failed"
+                    fi
+                else
+                    fail "substitute_undo_redo" "insert text not applied"
+                fi
+            else
+                fail "substitute_undo_redo" "Ctrl-R redo did not restore ALPHA one"
+            fi
+        else
+            fail "substitute_undo_redo" "undo did not restore alpha one"
+        fi
+    else
+        fail "substitute_undo_redo" ":s did not substitute on current line"
+    fi
+else
+    fail "substitute_undo_redo" "could not open scratch fixture"
+fi
+
+# ---------------------------------------------------------------------------
+# Splits, leader q close window; buffers bnext/bprevious
+# ---------------------------------------------------------------------------
+if wait_screen_all 2000 "alpha one"; then
+    ex_cmd "vs"
+    if wait_count_ge "scratch.txt" 2 2500; then
+        ex_cmd "sp"
+        if wait_count_ge "scratch.txt" 3 2500; then
+            leader "q"
+            if wait_count_ge "scratch.txt" 2 2500; then
+                ex_cmd "only"
+                if wait_count_ge "scratch.txt" 1 2500; then
+                    pass "splits_and_leader_q" ":vs then :sp produced 2/3 windows; <Leader>q closed one; :only restored"
+                else
+                    fail "splits_and_leader_q" ":only did not restore single window"
+                fi
+            else
+                fail "splits_and_leader_q" "<Leader>q did not close one split window"
+            fi
+        else
+            fail "splits_and_leader_q" ":sp did not create third window"
+        fi
+    else
+        fail "splits_and_leader_q" ":vs did not create second window"
+    fi
+else
+    fail "splits_and_leader_q" "scratch not active before split test"
+fi
+
+ex_cmd "bnext"
+if wait_screen_absent "alpha one" 3000; then
+    ex_cmd "bprevious"
+    if wait_screen_all 3000 "alpha one"; then
+        pass "buffers_bnext_bprevious" ":bnext switched to another buffer; :bprevious returned"
+    else
+        fail "buffers_bnext_bprevious" ":bprevious did not return to scratch buffer"
+    fi
+else
+    fail "buffers_bnext_bprevious" ":bnext did not switch away from scratch buffer"
+fi
+
+# ---------------------------------------------------------------------------
+# Terminal pty and Ctrl-\ Ctrl-N escape
+# ---------------------------------------------------------------------------
+if wait_screen_all 2000 "alpha one"; then
+    ex_cmd "terminal echo terminal_probe_ok; sleep 20"
+    if wait_screen_all 5000 "terminal_probe_ok" "TERMINAL"; then
+        send_lit "$(printf '\034')"
+        send_key C-n
+        if wait_screen_all 3000 "NORMAL" && wait_screen_all 1500 "terminal_probe_ok"; then
+            ex_cmd "q"
+            if wait_screen_absent "terminal_probe_ok" 3000 && wait_screen_all 3000 "alpha one"; then
+                pass "terminal_pty_and_escape" "terminal ran command; Ctrl-\\ Ctrl-N returned to Normal; :q closed terminal"
+            else
+                fail "terminal_pty_and_escape" ":q did not close terminal split/kill session"
+            fi
+        else
+            fail "terminal_pty_and_escape" "Ctrl-\\ Ctrl-N did not return to Normal mode"
+        fi
+    else
+        fail "terminal_pty_and_escape" "terminal did not show command output and TERMINAL mode"
+    fi
+else
+    fail "terminal_pty_and_escape" "scratch not active before terminal test"
+fi
+
+# ---------------------------------------------------------------------------
+# Rust configuration init and rebuild (isolated XDG)
+# ---------------------------------------------------------------------------
+ex_cmd "LugideConfigInit"
+if wait_screen_all 6000 "Created Rust configuration project" \
+    && [ -f "$QA_CONFIG/lugide/config/Cargo.toml" ] \
+    && [ -f "$QA_CONFIG/lugide/config/src/main.rs" ] \
+    && [ -f "$QA_CONFIG/lugide/sdk/lugide-config-sdk/Cargo.toml" ] \
+    && [ -f "$QA_CONFIG/lugide/sdk/lugide-config-sdk/src/lib.rs" ] \
+    && grep -q "fn configure" "$QA_CONFIG/lugide/config/src/main.rs" \
+    && grep -q "syntax" "$QA_CONFIG/lugide/sdk/lugide-config-sdk/src/lib.rs" \
+    && grep -qi "action" "$QA_CONFIG/lugide/sdk/lugide-config-sdk/src/lib.rs"; then
+    pass "config_init_starter" ":LugideConfigInit created config project and std-only SDK in isolated XDG"
+else
+    fail "config_init_starter" "starter config project/SDK files missing or unexpected"
+fi
+
+if [ "${QA_SKIP_CONFIG_REBUILD:-0}" = "1" ]; then
+    skip "config_rebuild" "QA_SKIP_CONFIG_REBUILD=1"
+else
+    ex_cmd "LugideRebuild"
+    if wait_screen_all 90000 "configuration applied" \
+        && [ -f "$QA_CACHE/lugide/config-build/config-snapshot.json" ]; then
+        pass "config_rebuild" ":LugideRebuild compiled starter project and committed snapshot"
+    else
+        fail "config_rebuild" "configuration rebuild did not report success (set QA_SKIP_CONFIG_REBUILD=1 to skip)"
+        send_key Escape
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Clean exit :qa!
+# ---------------------------------------------------------------------------
+send_key Escape
+send_key Escape
+ex_cmd "qa!"
+if wait_file_exists "$EXIT_FILE" 6000; then
+    exit_code="$(cat "$EXIT_FILE" 2>/dev/null || true)"
+    session_gone=0
+    for _ in $(seq 1 100); do
+        if ! tmux -L "$SOCKET" has-session -t "$SESSION" 2>/dev/null; then
+            session_gone=1; break
+        fi
+        sleep "$POLL_SLEEP"
+    done
+    if [ "$exit_code" = "0" ] && [ "$session_gone" = "1" ]; then
+        pass "clean_exit_qa" ":qa! exited with status 0 and closed the tmux session"
+    else
+        fail "clean_exit_qa" "exit_code=$exit_code session_gone=$session_gone"
+    fi
+else
+    fail "clean_exit_qa" ":qa! did not terminate the lugide process"
+fi
+
+echo "================================================================"
+printf 'QA summary: %d passed, %d failed, %d skipped\n' "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
+if [ "$FAIL_COUNT" -gt 0 ]; then
+    printf 'Failed checks: %s\n' "${FAILED_NAMES[*]}"
+    exit 1
+fi
+exit 0

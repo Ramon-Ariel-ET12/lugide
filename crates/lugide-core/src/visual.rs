@@ -172,8 +172,26 @@ impl Editor {
             KeyCode::Esc => self.exit_visual(false),
             KeyCode::Left => self.move_motion(&MotionSpec::CharLeft, count.unwrap_or(1)),
             KeyCode::Right => self.move_motion(&MotionSpec::CharRight, count.unwrap_or(1)),
-            KeyCode::Down => self.move_motion(&MotionSpec::LineDown, count.unwrap_or(1)),
-            KeyCode::Up => self.move_motion(&MotionSpec::LineUp, count.unwrap_or(1)),
+            KeyCode::Down => {
+                let count = count.unwrap_or(1);
+                if self.active_options().wrap
+                    && self.active_buffer().is_text()
+                    && self.move_visual_vertical(count as isize)
+                {
+                } else {
+                    self.move_motion(&MotionSpec::LineDown, count);
+                }
+            }
+            KeyCode::Up => {
+                let count = count.unwrap_or(1);
+                if self.active_options().wrap
+                    && self.active_buffer().is_text()
+                    && self.move_visual_vertical(-(count as isize))
+                {
+                } else {
+                    self.move_motion(&MotionSpec::LineUp, count);
+                }
+            }
             KeyCode::Home => self.move_motion(&MotionSpec::LineStart, 1),
             KeyCode::End => self.move_motion(&MotionSpec::LineEnd, 1),
             KeyCode::PageDown => self.visual_page(1),
@@ -181,8 +199,26 @@ impl Editor {
             KeyCode::Char(c) if plain => match c {
                 'h' => self.move_motion(&MotionSpec::CharLeft, count.unwrap_or(1)),
                 'l' => self.move_motion(&MotionSpec::CharRight, count.unwrap_or(1)),
-                'j' => self.move_motion(&MotionSpec::LineDown, count.unwrap_or(1)),
-                'k' => self.move_motion(&MotionSpec::LineUp, count.unwrap_or(1)),
+                'j' => {
+                    let count = count.unwrap_or(1);
+                    if self.active_options().wrap
+                        && self.active_buffer().is_text()
+                        && self.move_visual_vertical(count as isize)
+                    {
+                    } else {
+                        self.move_motion(&MotionSpec::LineDown, count);
+                    }
+                }
+                'k' => {
+                    let count = count.unwrap_or(1);
+                    if self.active_options().wrap
+                        && self.active_buffer().is_text()
+                        && self.move_visual_vertical(-(count as isize))
+                    {
+                    } else {
+                        self.move_motion(&MotionSpec::LineUp, count);
+                    }
+                }
                 '0' => self.move_motion(&MotionSpec::LineStart, 1),
                 '^' => self.move_motion(&MotionSpec::FirstNonBlank, 1),
                 '$' => self.move_motion(&MotionSpec::LineEnd, count.unwrap_or(1)),
@@ -504,10 +540,35 @@ impl Editor {
         };
         let cursor = self.active_cursor();
         let reg = self.input.register.take();
+        if let Some(system @ ('+' | '*')) = reg {
+            let selection = VisualSelection {
+                kind,
+                anchor,
+                cursor,
+            };
+            self.exit_visual(false);
+            self.pending_actions.push(EditorAction::ClipboardPaste {
+                register: system,
+                before: false,
+                count: 1,
+                visual: Some(selection),
+            });
+            return;
+        }
         let Some(content) = self.registers.read(reg) else {
             self.exit_visual(false);
             return;
         };
+        self.visual_paste_content(kind, anchor, cursor, content);
+    }
+
+    pub(crate) fn visual_paste_content(
+        &mut self,
+        kind: VisualKind,
+        anchor: Cursor,
+        cursor: Cursor,
+        content: crate::registers::RegisterContent,
+    ) {
         let Some(range) = self.visual_range(kind, anchor, cursor) else {
             self.exit_visual(false);
             return;

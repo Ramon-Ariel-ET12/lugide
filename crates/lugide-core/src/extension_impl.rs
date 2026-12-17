@@ -5,7 +5,7 @@ use crate::{
     TerminalId, Window, WindowId,
 };
 use lugide_config::OptionValue;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Editor {
     pub fn mode(&self) -> Mode {
@@ -41,6 +41,10 @@ impl Editor {
         self.status.as_ref()
     }
 
+    pub fn message_history(&self) -> &crate::MessageHistory {
+        &self.message_history
+    }
+
     pub fn search_pattern(&self) -> Option<&str> {
         self.search.pattern.as_deref()
     }
@@ -57,6 +61,66 @@ impl Editor {
         &self.cwd
     }
 
+    pub fn recent_files(&self) -> &[PathBuf] {
+        &self.recent_files
+    }
+
+    pub(crate) fn note_recent(&mut self, path: &Path) {
+        let normalized = crate::buffer::normalize_path(path);
+        self.recent_files
+            .retain(|existing| crate::buffer::normalize_path(existing) != normalized);
+        self.recent_files.insert(0, path.to_path_buf());
+        if self.recent_files.len() > 100 {
+            self.recent_files.truncate(100);
+        }
+    }
+
+    /// Open a file or directory in the active window (used by the native finder).
+    pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd.join(path)
+        };
+        if resolved.is_dir() {
+            self.open_directory_in_current(&resolved, false)?;
+            return Ok(());
+        }
+        let normalized = crate::buffer::normalize_path(&resolved);
+        if let Some(existing) = self
+            .buffers
+            .iter()
+            .find(|b| {
+                !b.is_directory()
+                    && b.path()
+                        .is_some_and(|p| crate::buffer::normalize_path(p) == normalized)
+            })
+            .map(Buffer::id)
+        {
+            self.switch_to_buffer(existing);
+            self.note_recent(&resolved);
+            return Ok(());
+        }
+        let id = self.open_path_in_new_buffer(&resolved)?;
+        self.switch_to_buffer(id);
+        self.note_recent(&resolved);
+        Ok(())
+    }
+
+    /// Focus an existing buffer by id (used by the buffer finder).
+    pub fn focus_buffer(&mut self, id: BufferId) -> bool {
+        if self.buffer(id).is_none() {
+            return false;
+        }
+        self.switch_to_buffer(id);
+        if let Some(path) = self.active_buffer().path().map(Path::to_path_buf) {
+            if !self.active_buffer().is_directory() {
+                self.note_recent(&path);
+            }
+        }
+        true
+    }
+
     pub fn notify(&mut self, level: MessageLevel, text: impl Into<String>) {
         let text = text.into();
         let text = if text.contains('\n') {
@@ -64,6 +128,7 @@ impl Editor {
         } else {
             text
         };
+        self.message_history.push(level, text.clone());
         self.status = Some(Message { level, text });
     }
 

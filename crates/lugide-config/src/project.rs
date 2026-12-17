@@ -48,27 +48,12 @@ fn main() {
 }
 
 fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
+    // Lugide already ships with complete defaults. This starter shows small
+    // overrides only; delete or change these lines as needed.
     config.leader(Key::Space);
     config.timeoutlen(1000);
-    config
-        .options()
-        .number(true)
-        .relativenumber(true)
-        .ignorecase(true)
-        .smartcase(true)
-        .hlsearch(true)
-        .wrapscan(true)
-        .wrap(true)
-        .tabstop(4)
-        .shiftwidth(4)
-        .expandtab(true)
-        .autoindent(true)
-        .scrolloff(3)
-        .showmode(true)
-        .ruler(true);
     config.map(Mode::Normal, "<Leader>w", Action::Write);
     config.noremap(Mode::Normal, "<Leader>q", Action::Quit);
-    config.noremap(Mode::Normal, "<Leader>h", Action::Help);
     config.map(Mode::Insert, "jk", Action::keys("<Esc>"));
     Ok(())
 }
@@ -491,7 +476,11 @@ fn render_migrated_source(
     output.push_str(&format!("        .autoindent({})\n", options.autoindent));
     output.push_str(&format!("        .scrolloff({})\n", options.scrolloff));
     output.push_str(&format!("        .showmode({})\n", options.showmode));
-    output.push_str(&format!("        .ruler({});\n", options.ruler));
+    output.push_str(&format!("        .ruler({})\n", options.ruler));
+    output.push_str(&format!("        .syntax({})\n", options.syntax));
+    output.push_str(&format!("        .foldenable({})\n", options.foldenable));
+    output.push_str(&format!("        .showmatch({})\n", options.showmatch));
+    output.push_str(&format!("        .keyhint({});\n", options.keyhint));
 
     for (index, mapping) in legacy.mappings.iter().enumerate() {
         let number = index + 1;

@@ -58,6 +58,23 @@ impl GraphicsSupport {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinderRow {
+    pub title: String,
+    pub subtitle: String,
+    /// Character indices inside `title` to highlight.
+    pub indices: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinderDisplay {
+    pub query: String,
+    pub kind_label: String,
+    pub rows: Vec<FinderRow>,
+    pub selected: usize,
+    pub loading: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Overlay {
     pub title: String,
     pub content: String,
@@ -82,6 +99,8 @@ pub struct RenderState<'a> {
     pub editor: &'a mut Editor,
     pub terminals: &'a TerminalManager,
     pub overlay: Option<&'a Overlay>,
+    pub finder: Option<&'a FinderDisplay>,
+    pub keyhints: Option<&'a lugide_core::keyhints::KeyHintState>,
     pub graphics: GraphicsSupport,
 }
 
@@ -304,6 +323,8 @@ impl Renderer {
             editor,
             terminals,
             overlay,
+            finder,
+            keyhints,
             graphics,
         } = state;
         if !self.active || self.restored {
@@ -340,6 +361,8 @@ impl Renderer {
                         editor_ref,
                         terminals,
                         overlay,
+                        finder,
+                        keyhints,
                         &rects,
                         cell_px,
                         graphics.any(),

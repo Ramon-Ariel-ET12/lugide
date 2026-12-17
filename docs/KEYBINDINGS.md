@@ -1,14 +1,35 @@
 # Keybindings
 
 Notation: `<C-x>` is Ctrl+x, `<A-x>` is Alt/Meta+x, `<S-x>` is Shift+x.
-A leading count repeats most commands (for example `3j`, `2w`, `2dd`).
+A leading count repeats most commands (`3j`, `2w`, `2dd`). `<Leader>` defaults
+to `Space` and is configurable in the Rust configuration project.
+
+## Default leader mappings
+
+These mappings are built into Lugide and appear in which-key hints and `:map`.
+User configuration can override any of them.
+
+| Mapping | Action |
+|---|---|
+| `<Leader>ff` | Native file fuzzy finder |
+| `<Leader>fb` | Open-buffer fuzzy finder |
+| `<Leader>fr` | Recent-files fuzzy finder |
+| `<Leader>fd` | Directories fuzzy finder |
+| `<Leader>e` | Open editable directory buffer |
+| `<Leader>?` | Show all available keymaps |
+| `<Leader>w` | Save current buffer |
+| `<Leader>q` | Close current window / quit if last |
+| `<Leader>m` | Show message history |
+
+Press `<Leader>` alone and pause to open the which-key popup for the real
+mapping registry. Press `<Leader>f` and pause for nested hints. Runtime
+`:map`/`:nmap`/`:unmap` and extension mappings update hints automatically.
 
 ## Modes
 
 | Key | Action |
 |---|---|
-| `Esc` | Return to Normal mode from Insert, Replace, Visual, Command-line |
-| `Ctrl-[` | Same as `Esc` |
+| `Esc` / `Ctrl-[` | Return to Normal mode |
 | `i` / `I` | Insert before cursor / before first non-blank |
 | `a` / `A` | Insert after cursor / at end of line |
 | `o` / `O` | Open new line below / above and enter Insert |
@@ -22,7 +43,8 @@ A leading count repeats most commands (for example `3j`, `2w`, `2dd`).
 
 | Key | Action |
 |---|---|
-| `h` `j` `k` `l`, arrows | Move left/down/up/right |
+| `h` `j` `k` `l`, arrows | Move left / down / up / right |
+| `gj` / `gk` | Move by visual display rows (also works with wrap) |
 | `0` / `^` / `$` | Column 0 / first non-blank / end of line |
 | `w` `W` `b` `B` `e` `E` | Word / WORD motions |
 | `gg` / `G` | First line / last line (with count: line number) |
@@ -31,10 +53,15 @@ A leading count repeats most commands (for example `3j`, `2w`, `2dd`).
 | `;` / `,` | Repeat last character find / in opposite direction |
 | `{` / `}` | Previous / next paragraph boundary |
 | `H` `M` `L` | Top / middle / bottom visible line |
-| `Ctrl-D` / `Ctrl-U` | Move half a window down / up |
+| `Ctrl-D` / `Ctrl-U` | Move half a viewport in visual rows |
+| `PageDown` / `PageUp` | Move one viewport of visual rows |
 | `zz` / `zt` / `zb` | Center / top / bottom cursor line in viewport |
 | `*` / `#` | Search forward / backward for word under cursor |
 | `n` / `N` | Repeat search same / opposite direction |
+
+When `wrap` is on (default), `j`/`k`/arrows move through wrapped visual rows
+and preserve the screen column across tabs, wide Unicode characters, and short
+lines. Toggling the terminal size keeps the cursor visible.
 
 ## Editing
 
@@ -45,14 +72,14 @@ A leading count repeats most commands (for example `3j`, `2w`, `2dd`).
 | `s` / `S` | Substitute character(s) / line(s) and enter Insert |
 | `d` `c` `y` + motion | Delete / change / yank motion |
 | `dd` `cc` `yy` | Linewise delete / change / yank |
-| `D`-style usage | `d$`, `c$`, `y$` work through operator-motion dispatch |
 | `p` / `P` | Put after/before cursor (linewise puts below/above) |
 | `J` | Join lines with a space |
 | `u` / `Ctrl-R` | Undo / redo |
 | `.` | Repeat last Normal/Insert change |
-| `Y` | Yank to end of line (`y$`, Neovim default) |
+| `Y` | Yank to end of line |
 | `"a`..`"z` | Use named register (uppercase appends) |
-| `"0` / `" _` / `""` | Last yank / black hole / unnamed register |
+| `"0` / `"_` / `""` | Last yank / black hole / unnamed register |
+| `"+` / `"*` | System clipboard register |
 
 Text objects work with operators and in Visual mode:
 
@@ -63,22 +90,61 @@ Text objects work with operators and in Visual mode:
 | `i'` / `a'` | Inside single quotes / including quotes |
 | `i(` `a(` `i)` `a)` `ib` `ab` | Parentheses block (also `[]`, `{}`, `<>`) |
 
+## Macros
+
+| Key | Action |
+|---|---|
+| `q{register}` | Start recording in Normal mode; bottom row shows `RECORDING @a` |
+| `q` | Stop recording |
+| `@{register}` | Replay macro through the normal input pipeline |
+| `N@{register}` | Replay N times |
+| `@@` | Replay most recently used macro |
+
+Recursive playback is blocked with `E223`; invalid registers report `E354` or
+`E748`. One macro playback is one undo group.
+
+## Multicursor
+
+| Key | Action |
+|---|---|
+| `Ctrl-N` | Select next occurrence of word under cursor (repeat to add) |
+| `Ctrl-P` | Remove most recently added cursor; one cursor left clears all |
+| `i` / `a` + typing | Replace all selections / insert at every cursor |
+
+In Insert mode, typed text, `<Enter>`, `<Tab>`, `<Backspace>`, and `<Delete>`
+apply simultaneously at all cursors. `Esc` returns to Normal with cursors
+intact; `Esc` again or any unrelated Normal command clears multicursor.
+
+## Folding
+
+Syntax folds come from Tree-sitter nodes and require `foldenable` (default on).
+
+| Key | Action |
+|---|---|
+| `za` | Toggle fold at cursor |
+| `zo` / `zc` | Open / close fold at cursor |
+| `zR` / `zM` | Open all / close all folds |
+| `zj` / `zk` | Jump to next / previous fold start |
+
+Closed folds show a placeholder line (`... N lines folded ...`); hidden lines
+are skipped by vertical motion.
+
 ## Insert and Replace mode
 
-- Printable characters insert text.
-- `Enter`, `Tab`, `Backspace`, `Delete`, arrows, `Home`, `End` edit/move.
+- Printable characters insert text; `Enter` uses smart autoindent (copies
+  indentation and adds one shiftwidth after `{`, `[`, `(`, or `:`).
+- Typing a closing `}`, `)`, or `]` on a whitespace-only line dedents one level.
+- `Tab` inserts spaces when `expandtab` is on (default), `shiftwidth` spaces.
 - `Ctrl-W` deletes previous word; `Ctrl-U` deletes to line start; `Ctrl-R{reg}`
   inserts a register.
-- `Tab` inserts spaces when `expandtab` is on (`shiftwidth` spaces).
-- `autoindent` copies leading whitespace on new lines.
+- `Esc`, `Ctrl-[`, `Ctrl-C` return to Normal.
 - `Backspace` in Replace mode restores overwritten characters where recorded.
-- Repeat counts on `i`/`I`/`a`/`A` repeat the typed text.
 
 ## Visual mode
 
 | Key | Action |
 |---|---|
-| `o` | Swap selection ends (`O` swaps block corners) |
+| `o` / `O` | Swap selection ends (`O` swaps block corners) |
 | `v` / `V` / `Ctrl-V` | Switch/leave character / line / block mode |
 | `d` / `x` | Delete selection |
 | `c` / `s` | Change selection and enter Insert |
@@ -88,6 +154,30 @@ Text objects work with operators and in Visual mode:
 | `~` | Toggle case of selected text |
 | `i`/`a` + object | Select a text object |
 | `:` | Ex command line prefilled with `'<,'>` |
+
+`j`/`k` in Visual mode are wrapping-aware when `wrap` is on.
+
+## Editable directory buffers
+
+Directory buffers override a few Normal-mode keys; ordinary editing and
+motions still work on the listing text.
+
+| Key | Action |
+|---|---|
+| `j` / `k` | Move through entries |
+| `h` | Go to parent directory |
+| `l` / `Enter` | Enter directory or open file |
+| `a` | Create entry (new line in Insert mode) |
+| `d` | Stage deletion of selected entry line |
+| `r` | Rename selected entry (Insert at end of line; Ctrl-U clears) |
+| `C` | Prefill `:DirectoryCopy <destination>` for selected entry |
+| `R` | Refresh listing from disk |
+| `.` | Toggle hidden files |
+| `q` / `Esc` | Close directory buffer |
+
+`:w` validates and applies the listing as one transaction. Deletions require
+`y`/`n` confirmation; `:w!` applies without confirmation. See
+[Directory buffers](DIRECTORY.md).
 
 ## Window keys
 
@@ -109,6 +199,12 @@ Press `Ctrl-W` then:
 `Left`/`Right`/`Home`/`End`, `Backspace`, `Delete`, `Ctrl-W` (delete word),
 `Ctrl-U` (clear), `Up`/`Down` (history), `Enter` (execute), `Esc` (cancel),
 `Ctrl-C` (cancel). `Backspace` on an empty prompt also cancels.
+
+## Finder keys
+
+While the fuzzy finder is open: type to filter, `Up`/`Down` or `Ctrl-P`/
+`Ctrl-N`/`Tab` move, `Enter` opens the selection, `Backspace` edits the query,
+`Ctrl-U` clears, `Esc`/`Ctrl-C` cancels. See [Fuzzy finder](FINDER.md).
 
 ## Terminal mode keys
 

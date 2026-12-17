@@ -83,6 +83,14 @@ pub enum ResizeAmount {
     Reset,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindKind {
+    Files,
+    Buffers,
+    Recent,
+    Directories,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubstituteCommand {
     pub pattern: String,
@@ -156,6 +164,20 @@ pub enum ExCommand {
     Substitute(SubstituteCommand),
     Map(MapCommand),
     ListBuffers,
+    Find {
+        kind: FindKind,
+    },
+    Directory {
+        path: Option<String>,
+        bang: bool,
+    },
+    DirectoryCopy {
+        destination: String,
+    },
+    Messages {
+        clear: bool,
+    },
+    Keymaps,
     Resize {
         vertical: bool,
         amount: ResizeAmount,
@@ -217,6 +239,14 @@ enum CommandKind {
     Substitute,
     Map,
     ListBuffers,
+    FindFiles,
+    FindBuffers,
+    FindRecent,
+    FindDirectories,
+    Directory,
+    DirectoryCopy,
+    Messages,
+    Keymaps,
     Resize,
     Vertical,
 }
@@ -499,6 +529,46 @@ static COMMANDS: &[CommandSpec] = &[
         kind: CommandKind::Map,
     },
     CommandSpec {
+        name: "findfiles",
+        aliases: &["FindFiles"],
+        kind: CommandKind::FindFiles,
+    },
+    CommandSpec {
+        name: "findbuffers",
+        aliases: &["FindBuffers"],
+        kind: CommandKind::FindBuffers,
+    },
+    CommandSpec {
+        name: "findrecent",
+        aliases: &["FindRecent"],
+        kind: CommandKind::FindRecent,
+    },
+    CommandSpec {
+        name: "finddirectories",
+        aliases: &["FindDirectories"],
+        kind: CommandKind::FindDirectories,
+    },
+    CommandSpec {
+        name: "directory",
+        aliases: &["Directory", "dir", "oil", "Oil"],
+        kind: CommandKind::Directory,
+    },
+    CommandSpec {
+        name: "directorycopy",
+        aliases: &["DirectoryCopy", "dircopy"],
+        kind: CommandKind::DirectoryCopy,
+    },
+    CommandSpec {
+        name: "messages",
+        aliases: &["Messages", "msg", "msgs"],
+        kind: CommandKind::Messages,
+    },
+    CommandSpec {
+        name: "keymaps",
+        aliases: &["Keymaps", "whichkey", "WhichKey"],
+        kind: CommandKind::Keymaps,
+    },
+    CommandSpec {
         name: "resize",
         aliases: &["res"],
         kind: CommandKind::Resize,
@@ -701,6 +771,56 @@ pub fn parse(input: &str) -> Result<ExInvocation, ExError> {
         CommandKind::ListBuffers => {
             check_no_args(args, bang, false)?;
             ExCommand::ListBuffers
+        }
+        CommandKind::FindFiles => {
+            check_no_args(args, bang, false)?;
+            ExCommand::Find {
+                kind: FindKind::Files,
+            }
+        }
+        CommandKind::FindBuffers => {
+            check_no_args(args, bang, false)?;
+            ExCommand::Find {
+                kind: FindKind::Buffers,
+            }
+        }
+        CommandKind::FindRecent => {
+            check_no_args(args, bang, false)?;
+            ExCommand::Find {
+                kind: FindKind::Recent,
+            }
+        }
+        CommandKind::FindDirectories => {
+            check_no_args(args, bang, false)?;
+            ExCommand::Find {
+                kind: FindKind::Directories,
+            }
+        }
+        CommandKind::Directory => ExCommand::Directory {
+            path: non_empty_arg(args),
+            bang,
+        },
+        CommandKind::DirectoryCopy => {
+            reject_bang(bang)?;
+            if args.is_empty() {
+                return Err(ExError::ArgumentRequired);
+            }
+            ExCommand::DirectoryCopy {
+                destination: args.to_string(),
+            }
+        }
+        CommandKind::Messages => {
+            reject_bang(bang)?;
+            let clear = match args {
+                "" => false,
+                "clear" => true,
+                other => return Err(ExError::InvalidArgument(other.to_string())),
+            };
+            ExCommand::Messages { clear }
+        }
+        CommandKind::Keymaps => {
+            check_no_args(args, bang, false)?;
+            ExCommand::Keymaps
         }
         CommandKind::Resize => {
             reject_bang(bang)?;

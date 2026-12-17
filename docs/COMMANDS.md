@@ -10,10 +10,10 @@ report an error.
 
 | Command | Description |
 |---|---|
-| `:edit[!] [file]` | Open a file. Without a file name, reload the current file. `!` discards changes. |
-| `:write[!] [file]` | Atomically write the buffer. Without a file name, write to the current path. `!` allows overwriting an existing different path and bypasses read-only/concurrent-change checks when the filesystem permits it. |
-| `:wq[!]` | Write the current file, then close the current window (quit if it is the last window). |
-| `:xit[!]` / `:x[!]` | Write the current file if modified, then close/quit. |
+| `:edit[!] [file|directory]` | Open a file or editable directory buffer. Without an argument, reload the current file/directory. `!` discards changes. |
+| `:write[!] [file]` | Atomically write a text buffer, or apply staged directory-buffer changes. `!` allows overwriting a different path, bypasses read-only/concurrent-change checks, and skips directory deletion confirmation when permitted. |
+| `:wq[!]` | Write/apply current buffer, then close the current window (quit if it is the last window). |
+| `:xit[!]` / `:x[!]` | Write/apply if modified, then close/quit. |
 | `:quit[!]` / `:q[!]` | Close current window, or quit if last. Refuses if a buffer has unsaved changes unless `!`. |
 | `:qall[!]` / `:qa[!]` | Quit all windows. |
 | `:bnext [N]` / `:bn` | Next buffer (or N buffers forward). |
@@ -24,38 +24,55 @@ report an error.
 | `:cd [dir]` | Change working directory (home directory when omitted). |
 
 `:write` refuses to overwrite a different existing file unless `!` is given
-(`E13`). Saving preserves CRLF vs LF line endings and preserves whether the
-file had a trailing newline. Files that are not valid UTF-8 or contain NUL
-bytes are rejected with an error instead of being silently modified.
+(`E13`). Saving preserves CRLF vs LF line endings and trailing-newline state.
+Files that are not valid UTF-8 or contain NUL bytes are rejected.
 
 Saving writes a unique temporary file in the destination directory, fsyncs it,
 preserves existing permissions, and atomically renames it over the target
 (writing through symlinks and cleaning up temporary files on failure). External
-modification since the file was read is detected and refused unless `!` is
-given. Read-only files fail without `!`. Atomicity is per file, not across
-multiple buffers.
+modification since load/save, and creation of a file for a previously absent
+buffer path, are detected and refused unless `!` is given. Read-only files fail
+without `!`. Atomicity is per file, not across multiple buffers.
 
 `:wq`/`:x` on the last window still refuse to exit if other buffers have
 unsaved changes; use `:q!` or save them first.
+
+## Directory buffers and filesystem
+
+| Command | Description |
+|---|---|
+| `:Directory [path]` / `:Oil [path]` / `:dir` | Open or refresh an editable Oil-style directory buffer. Without a path, opens the current file's directory, current directory buffer, or cwd. `:Directory!` refreshes even with unsaved edits. |
+| `:DirectoryCopy <destination>` | Copy the entry under the cursor in a directory buffer to a destination relative to the directory (or absolute). Never overwrites; rejects unsafe symlink traversal. |
+| `:FindFiles` | Open native file fuzzy finder for the current working directory. |
+| `:FindBuffers` | Open finder for loaded non-terminal buffers. |
+| `:FindRecent` | Open finder for recent files. |
+| `:FindDirectories` | Open finder for directories under the current working directory. |
+
+`:write` in a directory buffer validates and transactionally applies staged
+creates, renames, moves, and deletions. Destructive deletions prompt
+`Apply N filesystem change(s) including M deletion(s)? (y/n)`. `y` applies,
+`n`/`Esc` cancels, and the directory buffer text remains unsaved until applied.
+See [Directory buffers](DIRECTORY.md).
 
 ## Windows
 
 | Command | Description |
 |---|---|
-| `:split [file]` / `:sp` | Horizontal split (new window above). Optional file in the new window. |
-| `:vsplit [file]` / `:vs` | Vertical split (new window left). Optional file. |
+| `:split [file]` / `:sp` | Horizontal split (new window above). Optional file/directory in the new window. |
+| `:vsplit [file]` / `:vs` | Vertical split (new window left). Optional file/directory. |
 | `:close[!]` / `:clo` | Close current window; fails on the last window (`E444`). |
 | `:only[!]` / `:on` | Close all other windows (refuses modified buffers unless `!`). |
 | `:resize [N\|+N\|-N]` | Resize current window height. |
 | `:vertical resize [N\|+N\|-N]` | Resize current window width. |
 
-Each window keeps its own cursor, viewport scroll, and local window options.
+Each window keeps its own cursor, viewport scroll, local window options, and
+(folded) folding state is tracked per buffer.
 
-## Editing, undo, and substitution
+## Editing, undo, substitution, and multicursor
 
 Undo (`u`) and redo (`Ctrl-R`) take counts. One Normal command, one Insert
-session from entry to `Esc`, and one `:s` command each form one undo block.
-New edits after undo discard the redo branch.
+session from entry to `Esc`, one `:s` command, and one macro playback each form
+one undo block. New edits after undo discard the redo branch.
 
 Substitution syntax:
 
@@ -65,23 +82,26 @@ Substitution syntax:
 
 - Default range is the current line. `%` is the whole buffer. Ranges may use
   line numbers, `.`, `$`, `a,b`, and `'<,'>` (last Visual selection).
-- Any punctuation character may be used as the delimiter (`/`, `#`, `|`, ...).
-  Escape the delimiter with `\`.
+- Any punctuation character may be used as delimiter (`/`, `#`, `|`, ...).
 - Flags: `g` (all matches per line), `i` (ignore case), `c` (confirm each
   match with `y`, `n`, `a`, `q`, `l`; `Esc` aborts).
-- Replacement escapes: `&` and `\0` (whole match), `\1`..`\9` groups, `\&`,
-  `\\`, `\r` (line break), `\t` (tab).
-- An empty pattern reuses the last search pattern.
+- Replacement escapes: `&` and `\0`, `\1`..`\9` groups, `\&`, `\\`, `\r`, `\t`.
+- Empty pattern reuses the last search pattern.
 - The whole command is one undo block, including confirmed substitutions.
 
-Examples:
+Multicursor uses Normal `Ctrl-N`/`Ctrl-P`; see [Keybindings](KEYBINDINGS.md).
+Macros use Normal `q{reg}`, `q`, `@{reg}`, `N@{reg}`, `@@`; see
+[Macros](MACROS.md).
 
-```text
-:s/foo/bar/g
-:%s/foo/bar/g
-:1,3s/old/new/gi
-:%s/foo/bar/gc
-```
+## Messages and notifications
+
+| Command | Description |
+|---|---|
+| `:messages` | Open bounded in-memory notification/message history with timestamps/severity. |
+| `:messages clear` | Clear message history and status row. |
+| `:Keymaps` / `:whichkey` / `:WhichKey` | Open a list of all active mappings with descriptions/RHS. |
+
+See [Keymap hints and messages](KEYMAP_HINTS.md).
 
 ## Options
 
@@ -98,8 +118,11 @@ Examples:
 :setglobal ...      global scope only
 ```
 
-See [Configuration](docs/CONFIGURATION.md) for option names, scopes, and
-defaults.
+Options include `number`, `relativenumber`, `ignorecase`, `smartcase`,
+`hlsearch`, `wrapscan`, `wrap`, `tabstop`, `shiftwidth`, `expandtab`,
+`autoindent`, `scrolloff`, `showmode`, `ruler`, `syntax`, `foldenable`,
+`showmatch`, and `keyhint`. See [Configuration](CONFIGURATION.md) for defaults
+and scopes.
 
 ## Mappings
 
@@ -116,12 +139,13 @@ defaults.
 - `:noremap` variants do not remap their right-hand side; plain `:map`
   variants do (with a recursion depth guard).
 - `:map` with no arguments opens a list of mappings; `:unmap` removes one;
-  `:mapclear` clears mappings.
+  `:mapclear` clears mappings. Adding a mapping that duplicates or shadows an
+  existing prefix emits a warning notification.
 - Multi-key mapping prefixes wait up to `timeoutlen` (milliseconds) before the
-  unmatched keys are processed normally.
+  unmatched keys are processed normally; pending prefixes show which-key hints.
 - Key notation: `<Esc>`, `<CR>`, `<Space>`, `<Tab>`, `<BS>`, `<Del>`, arrows,
   `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<F1>`..`<F12>`, `<C-x>`,
-  `<S-x>`, `<A-x>`/`<M-x>`, `<Leader>`, `<lt>`, `<Bar>`, `<Nop>` not supported.
+  `<S-x>`, `<A-x>`/`<M-x>`, `<Leader>`, `<lt>`, `<Bar>`.
 - `<expr>`, `<silent>`, `<buffer>`, and `<script>` mapping attributes are not
   implemented.
 
@@ -131,17 +155,17 @@ defaults.
 |---|---|
 | `:terminal [command]` | Open an integrated PTY terminal in a horizontal split. Default runs `$SHELL`; a command string is run with `$SHELL -c`. |
 | `:!command` | Run a shell command asynchronously. When finished, output, stderr, and exit status appear in a dismissible scrollable overlay. |
-| `:sh` | Suspend the editor UI, start an interactive `$SHELL`, and return to the editor when it exits. |
-| `:nohlsearch` / `:noh` | Clear search highlighting until the next search (without changing `hlsearch`). |
+| `:sh` | Suspend the editor UI, start an interactive `$SHELL`, and return when it exits. |
+| `:nohlsearch` / `:noh` | Clear search highlighting until the next search. |
 | `:help [topic]` | Open the built-in help overlay. |
 
 ## Configuration and extensions
 
 | Command | Description |
 |---|---|
-| `:LugideRebuild` | Unified asynchronous rebuild: compile and validate the Rust configuration project, compile the extension workspace, initialize candidate workers, then apply the new configuration and extensions transactionally. Any failure preserves the previously active configuration and workers. |
+| `:LugideRebuild` | Unified asynchronous rebuild: compile/validate Rust configuration, compile extension workspace, initialize candidate workers, then apply both transactionally. Any failure preserves the previous configuration/workers. |
 | `:LugideConfigInit` | Create a starter Rust configuration project under `$XDG_CONFIG_HOME/lugide/config/` without overwriting existing files. |
-| `:LugideMigrateConfig` | Convert a legacy `config.toml` into an equivalent Rust configuration project. The TOML file is left untouched; run `:LugideRebuild` afterwards. |
+| `:LugideMigrateConfig` | Convert a legacy `config.toml` into an equivalent Rust configuration project. TOML is left untouched; run `:LugideRebuild` afterwards. |
 
 Configuration is a native Rust project (see [Configuration](CONFIGURATION.md));
 TOML is not read as active configuration.
@@ -152,7 +176,8 @@ example `:LugideExampleWordCount`). Unknown names produce
 
 ## Status and error messages
 
-Errors and notifications appear in the bottom message row, prefixed with
-Vim-style error codes where applicable (`E37`, `E444`, `E486`, `E492`, `E518`,
-and so on). Press `Esc` to cancel an incomplete Normal-mode sequence; an
-invalid prefix does not leave the editor stuck.
+Errors and notifications appear in the bottom message row and are stored in
+`:messages` history, prefixed with Vim-style error codes where applicable
+(`E37`, `E354`, `E444`, `E486`, `E492`, `E518`, `E223`, ...). Press `Esc` to
+cancel an incomplete Normal-mode sequence; an invalid prefix does not leave the
+editor stuck.

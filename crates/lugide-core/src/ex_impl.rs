@@ -5,8 +5,8 @@ use crate::window::SplitDir;
 use crate::{Buffer, BufferId, Cursor, EditorAction, EditorEvent, FileFormat, MessageLevel, Mode};
 use lugide_config::{canonical_option_name, expand_tilde, is_boolean_option, OptionValue};
 use lugide_ex::{
-    BufferTarget, ExCommand, ExInvocation, LineAddr, MapActionKind, MapCommand, MapTarget,
-    RangeSpec, ResizeAmount, SetCommand, SetItem, SubstituteCommand,
+    BufferTarget, ExCommand, ExInvocation, FindKind, LineAddr, MapActionKind, MapCommand,
+    MapTarget, RangeSpec, ResizeAmount, SetCommand, SetItem, SubstituteCommand,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +174,32 @@ impl Editor {
                 self.cmd_list_buffers();
                 Vec::new()
             }
+            ExCommand::Find { kind } => {
+                let kind = match kind {
+                    FindKind::Files => crate::FinderKind::Files,
+                    FindKind::Buffers => crate::FinderKind::Buffers,
+                    FindKind::Recent => crate::FinderKind::Recent,
+                    FindKind::Directories => crate::FinderKind::Directories,
+                };
+                vec![EditorAction::OpenFinder { kind }]
+            }
+            ExCommand::Directory { path, bang } => {
+                if let Err(err) = self.cmd_directory(path, bang) {
+                    self.notify(MessageLevel::Error, err);
+                }
+                Vec::new()
+            }
+            ExCommand::DirectoryCopy { destination } => {
+                if let Err(err) = self.cmd_directory_copy(&destination) {
+                    self.notify(MessageLevel::Error, err);
+                }
+                Vec::new()
+            }
+            ExCommand::Messages { clear } => {
+                self.cmd_messages(clear);
+                Vec::new()
+            }
+            ExCommand::Keymaps => vec![EditorAction::ShowKeymaps],
             ExCommand::Resize { vertical, amount } => {
                 self.cmd_resize(vertical, amount);
                 Vec::new()
@@ -246,6 +272,9 @@ impl Editor {
     }
 
     fn cmd_edit(&mut self, path: Option<String>, bang: bool) -> Result<(), String> {
+        if path.is_none() && self.active_buffer().is_directory() {
+            return self.reload_directory_buffer(false, bang);
+        }
         let Some(raw) = path else {
             let Some(current_path) = self.active_buffer().path().map(|p| p.to_path_buf()) else {
                 return Err("E32: No file name".to_string());
@@ -276,6 +305,44 @@ impl Editor {
         };
         let resolved = resolve_path(&self.cwd, &raw);
         let normalized = normalize_path(&resolved);
+        if resolved.is_dir() {
+            if self.active_buffer().is_directory()
+                && self
+                    .active_buffer()
+                    .path()
+                    .is_some_and(|p| normalize_path(p) == normalized)
+            {
+                return self.reload_directory_buffer(false, bang);
+            }
+            if let Some(existing) = self
+                .buffers
+                .iter()
+                .find(|b| {
+                    b.is_directory() && b.path().is_some_and(|p| normalize_path(p) == normalized)
+                })
+                .map(|b| b.id())
+            {
+                self.switch_to_buffer(existing);
+                return Ok(());
+            }
+            if self.active_buffer().is_modified() && !bang {
+                return Err("E37: No write since last change (add ! to override)".to_string());
+            }
+            self.open_directory_in_current(&resolved, false)?;
+            let count = self
+                .active_buffer()
+                .directory_model()
+                .map(|model| model.entries.len())
+                .unwrap_or(0);
+            self.notify(
+                MessageLevel::Info,
+                format!("\"{}\" [Directory] {count} entries", resolved.display()),
+            );
+            return Ok(());
+        }
+        if resolved.is_file() {
+            self.note_recent(&resolved);
+        }
         if self
             .active_buffer()
             .path()
@@ -414,7 +481,7 @@ impl Editor {
         }
     }
 
-    fn reset_active_window_view(&mut self) {
+    pub(crate) fn reset_active_window_view(&mut self) {
         if let Some(w) = self.window_mut(self.active_window) {
             w.cursor = Cursor { line: 0, col: 0 };
             w.top_line = 0;
@@ -443,6 +510,9 @@ impl Editor {
     }
 
     fn cmd_write(&mut self, path: Option<String>, bang: bool) -> bool {
+        if self.active_buffer().is_directory() {
+            return self.write_directory_buffer(path, bang);
+        }
         if !self.active_buffer().is_text() {
             self.notify(
                 MessageLevel::Error,
@@ -501,6 +571,9 @@ impl Editor {
                         buf.mark_saved();
                     }
                 }
+                if target.is_file() {
+                    self.note_recent(&target);
+                }
                 self.emit(EditorEvent::BufferSaved {
                     buffer: bid,
                     path: Some(target.clone()),
@@ -553,6 +626,7 @@ impl Editor {
         if self.buffer(bid).is_none() {
             return;
         }
+        self.multicursor_clear();
         let is_term = self.buffer(bid).is_some_and(|b| b.terminal_id().is_some());
         if let Some(w) = self.window_mut(self.active_window) {
             w.buffer = bid;
@@ -604,6 +678,20 @@ impl Editor {
             ));
         }
         self.notify(MessageLevel::Info, parts.join(" | "));
+    }
+
+    fn cmd_messages(&mut self, clear: bool) {
+        if clear {
+            self.message_history.clear();
+            self.status = None;
+            self.clear_status();
+            return;
+        }
+        let content = self.message_history.format_for_display();
+        self.pending_actions.push(EditorAction::OpenPager {
+            title: "Messages".to_string(),
+            content,
+        });
     }
 
     fn cmd_cd(&mut self, path: Option<String>) {

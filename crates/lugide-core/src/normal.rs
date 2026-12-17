@@ -92,6 +92,20 @@ impl Editor {
                 }
             }
         }
+        if self.active_buffer().is_directory() {
+            if let Some(actions) = self.handle_directory_normal_key(key) {
+                return actions;
+            }
+        }
+        if self.input.pending == Pending::None && self.input.operator.is_none() {
+            let multicursor_key =
+                key.modifiers.ctrl && matches!(key.code, KeyCode::Char('n' | 'N' | 'p' | 'P'));
+            if self.multicursor.active() || multicursor_key {
+                if let Some(actions) = self.handle_multicursor_normal_key(key) {
+                    return actions;
+                }
+            }
+        }
         match self.input.pending {
             Pending::Register => {
                 if let KeyCode::Char(c) = key.code {
@@ -116,6 +130,14 @@ impl Editor {
                 } else if matches!(key.code, KeyCode::Char('J')) {
                     let count = self.input.count.take().unwrap_or(2);
                     self.join_lines_no_space(count);
+                } else if matches!(key.code, KeyCode::Char('j' | 'k')) {
+                    let count = self.input.count.take().unwrap_or(1) as isize;
+                    let delta = if matches!(key.code, KeyCode::Char('j')) {
+                        count
+                    } else {
+                        -count
+                    };
+                    self.move_visual_vertical(delta);
                 } else {
                     self.input.count = None;
                 }
@@ -129,6 +151,8 @@ impl Editor {
                     .window(self.active_window)
                     .map(|w| w.view_height)
                     .unwrap_or(22);
+                let fold_enabled = self.active_options().foldenable;
+                let mut move_to: Option<usize> = None;
                 match key.code {
                     KeyCode::Char('z') => {
                         if let Some(w) = self.window_mut(self.active_window) {
@@ -145,7 +169,64 @@ impl Editor {
                             w.top_line = cursor.line.saturating_sub(height.saturating_sub(1));
                         }
                     }
+                    KeyCode::Char('a') if fold_enabled => {
+                        if let Some(fold) = self.active_buffer().fold_at(cursor.line) {
+                            let was_closed = self.active_buffer().is_folded_start(fold.start_line);
+                            self.active_buffer_mut().toggle_fold_at(cursor.line);
+                            if !was_closed && cursor.line > fold.start_line {
+                                move_to = Some(fold.start_line);
+                            }
+                        }
+                    }
+                    KeyCode::Char('o') if fold_enabled => {
+                        self.active_buffer_mut().open_fold_at(cursor.line);
+                    }
+                    KeyCode::Char('c') if fold_enabled => {
+                        if let Some(fold) = self.active_buffer().fold_at(cursor.line) {
+                            self.active_buffer_mut().close_fold_at(cursor.line);
+                            move_to = Some(fold.start_line);
+                        }
+                    }
+                    KeyCode::Char('R') if fold_enabled => {
+                        self.active_buffer_mut().open_all_folds();
+                    }
+                    KeyCode::Char('M') if fold_enabled => {
+                        self.active_buffer_mut().close_all_folds();
+                        if let Some(fold) = self.active_buffer().hidden_fold_covering(cursor.line) {
+                            move_to = Some(fold.start_line);
+                        }
+                    }
+                    KeyCode::Char('j') if fold_enabled => {
+                        if let Some(next) = self
+                            .active_buffer()
+                            .syntax_folds()
+                            .into_iter()
+                            .map(|fold| fold.start_line)
+                            .find(|start| *start > cursor.line)
+                        {
+                            move_to = Some(next);
+                        }
+                    }
+                    KeyCode::Char('k') if fold_enabled => {
+                        if let Some(prev) = self
+                            .active_buffer()
+                            .syntax_folds()
+                            .into_iter()
+                            .map(|fold| fold.start_line)
+                            .filter(|start| *start < cursor.line)
+                            .max()
+                        {
+                            move_to = Some(prev);
+                        }
+                    }
                     _ => {}
+                }
+                if let Some(line) = move_to {
+                    if let Some(w) = self.window_mut(self.active_window) {
+                        w.cursor = Cursor { line, col: 0 };
+                        w.desired_col = None;
+                    }
+                    self.ensure_cursor_visible(self.active_window);
                 }
                 return actions;
             }
@@ -212,6 +293,30 @@ impl Editor {
                 self.input.pending = Pending::None;
                 self.handle_window_command(key, &mut actions);
                 self.input.count = None;
+                return actions;
+            }
+            Pending::MacroRecord => {
+                self.input.pending = Pending::None;
+                self.input.count = None;
+                if let KeyCode::Char(register) = key.code {
+                    if !key.modifiers.ctrl && !key.modifiers.alt {
+                        self.start_macro_recording(register);
+                    }
+                } else {
+                    self.notify(MessageLevel::Error, "E354: Invalid register name");
+                }
+                return actions;
+            }
+            Pending::MacroReplay => {
+                self.input.pending = Pending::None;
+                let count = self.input.count.take().unwrap_or(1);
+                if let KeyCode::Char(register) = key.code {
+                    if !key.modifiers.ctrl && !key.modifiers.alt {
+                        self.play_macro(register, count, &mut actions);
+                    }
+                } else {
+                    self.notify(MessageLevel::Error, "E354: Invalid register name");
+                }
                 return actions;
             }
             Pending::InsertRegister | Pending::TerminalEscape | Pending::None => {}
@@ -509,6 +614,14 @@ impl Editor {
                     '.' => {
                         self.repeat_last_change(count, &mut actions);
                     }
+                    'q' => {
+                        self.input.count = None;
+                        self.input.pending = Pending::MacroRecord;
+                    }
+                    '@' => {
+                        self.input.pending = Pending::MacroReplay;
+                        self.input.count = count;
+                    }
                     'v' => self.enter_visual(VisualKind::Char),
                     'V' => self.enter_visual(VisualKind::Line),
                     ':' => self.enter_cmdline(CmdlineKind::Ex, ""),
@@ -537,7 +650,7 @@ impl Editor {
         !key.modifiers.ctrl && !key.modifiers.alt
     }
 
-    fn clear_normal_state(&mut self) {
+    pub(crate) fn clear_normal_state(&mut self) {
         self.input.pending = Pending::None;
         self.input.count = None;
         self.input.register = None;
@@ -764,7 +877,90 @@ impl Editor {
         self.ensure_cursor_visible(self.active_window);
     }
 
+    pub(crate) fn visual_content_width(&self, window_id: WindowId) -> usize {
+        let Some(w) = self.window(window_id) else {
+            return 80;
+        };
+        let opts = self.effective_options(window_id);
+        let line_count = self
+            .buffer(w.buffer_id())
+            .map(|b| b.line_count())
+            .unwrap_or(1);
+        let gutter = if opts.number || opts.relativenumber {
+            crate::editor::digits_for_count(line_count) + 1
+        } else {
+            0
+        };
+        w.view_width.saturating_sub(gutter).max(1)
+    }
+
+    pub(crate) fn move_visual_vertical(&mut self, delta_rows: isize) -> bool {
+        if !self.active_buffer().is_text() {
+            return false;
+        }
+        let opts = self.active_options();
+        let width = if opts.wrap {
+            self.visual_content_width(self.active_window)
+        } else {
+            // Disable wrapping by using an effectively unlimited width.
+            usize::MAX / 4
+        };
+        let lines: Vec<String> = (0..self.active_buffer().line_count())
+            .map(|line| self.active_buffer().line(line).unwrap_or_default())
+            .collect();
+        let cursor = self.active_cursor();
+        let desired_x = self.window(self.active_window).and_then(|w| w.desired_col);
+        let insert = matches!(self.mode, Mode::Insert | Mode::Replace);
+        let (mut line, mut col, x) = crate::wrap_nav::move_vertical(
+            &lines,
+            cursor.line,
+            cursor.col,
+            delta_rows,
+            desired_x,
+            width,
+            opts.tabstop,
+            insert,
+        );
+        if opts.foldenable {
+            if let Some(fold) = self.active_buffer().hidden_fold_covering(line) {
+                if delta_rows >= 0 {
+                    line = fold.end_line.saturating_add(1);
+                    col = 0;
+                } else {
+                    line = fold.start_line;
+                    col = 0;
+                }
+            }
+        }
+        let bid = self.active_buffer_id();
+        let target = self
+            .buffer(bid)
+            .map(|b| {
+                let c = Cursor { line, col };
+                if insert {
+                    b.clamp_insert(c)
+                } else {
+                    b.clamp_normal(c)
+                }
+            })
+            .unwrap_or(Cursor { line, col });
+        if let Some(w) = self.window_mut(self.active_window) {
+            w.cursor = target;
+            w.desired_col = Some(x);
+        }
+        self.ensure_cursor_visible(self.active_window);
+        true
+    }
+
     fn move_vertical(&mut self, direction: isize, count: isize) {
+        let opts = self.active_options();
+        if opts.wrap && self.active_buffer().is_text() {
+            let rows = count
+                .max(1)
+                .saturating_mul(if direction >= 0 { 1 } else { -1 });
+            self.move_visual_vertical(rows);
+            return;
+        }
         let bid = self.active_buffer_id();
         let cursor = self.active_cursor();
         let desired = self
@@ -779,6 +975,20 @@ impl Editor {
             (cursor.line + (count.max(1) as usize)).min(last)
         } else {
             cursor.line.saturating_sub(count.max(1) as usize)
+        };
+        let target_line = if self.active_options().foldenable {
+            let buf = self.active_buffer();
+            if let Some(fold) = buf.hidden_fold_covering(target_line) {
+                if direction >= 0 {
+                    fold.end_line.saturating_add(1).min(last)
+                } else {
+                    fold.start_line
+                }
+            } else {
+                target_line
+            }
+        } else {
+            target_line
         };
         let max_col = self
             .buffer(bid)
@@ -911,6 +1121,10 @@ impl Editor {
             .map(|w| w.view_height)
             .unwrap_or(22);
         let half = (height / 2).max(1);
+        if self.active_options().wrap && self.active_buffer().is_text() {
+            self.move_visual_vertical(direction.saturating_mul(half as isize));
+            return;
+        }
         let bid = self.active_buffer_id();
         let last = self
             .buffer(bid)
@@ -954,6 +1168,10 @@ impl Editor {
             .unwrap_or(22)
             .max(1);
         let step = height.saturating_sub(1).max(1);
+        if self.active_options().wrap && self.active_buffer().is_text() {
+            self.move_visual_vertical(direction.saturating_mul(step as isize));
+            return;
+        }
         let bid = self.active_buffer_id();
         let last = self
             .buffer(bid)

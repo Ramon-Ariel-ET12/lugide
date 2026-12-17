@@ -72,25 +72,33 @@ pub struct Options {
     pub scrolloff: usize,
     pub showmode: bool,
     pub ruler: bool,
+    pub syntax: bool,
+    pub foldenable: bool,
+    pub showmatch: bool,
+    pub keyhint: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
-            number: false,
-            relativenumber: false,
-            ignorecase: false,
-            smartcase: false,
-            hlsearch: false,
+            number: true,
+            relativenumber: true,
+            ignorecase: true,
+            smartcase: true,
+            hlsearch: true,
             wrapscan: true,
             wrap: true,
-            tabstop: 8,
-            shiftwidth: 8,
-            expandtab: false,
-            autoindent: false,
-            scrolloff: 0,
+            tabstop: 4,
+            shiftwidth: 4,
+            expandtab: true,
+            autoindent: true,
+            scrolloff: 3,
             showmode: true,
             ruler: true,
+            syntax: true,
+            foldenable: true,
+            showmatch: true,
+            keyhint: true,
         }
     }
 }
@@ -112,6 +120,10 @@ pub fn canonical_option_name(name: &str) -> Option<&'static str> {
         "scrolloff" | "so" => Some("scrolloff"),
         "showmode" | "smd" => Some("showmode"),
         "ruler" | "ru" => Some("ruler"),
+        "syntax" | "syn" => Some("syntax"),
+        "foldenable" | "fen" => Some("foldenable"),
+        "showmatch" | "sm" => Some("showmatch"),
+        "keyhint" => Some("keyhint"),
         _ => None,
     }
 }
@@ -132,6 +144,10 @@ pub fn is_boolean_option(name: &str) -> Option<bool> {
             | "autoindent"
             | "showmode"
             | "ruler"
+            | "syntax"
+            | "foldenable"
+            | "showmatch"
+            | "keyhint"
     ))
 }
 
@@ -152,6 +168,10 @@ impl Options {
             "scrolloff",
             "showmode",
             "ruler",
+            "syntax",
+            "foldenable",
+            "showmatch",
+            "keyhint",
         ]
     }
 
@@ -172,6 +192,10 @@ impl Options {
             "scrolloff" => OptionValue::Int(self.scrolloff),
             "showmode" => OptionValue::Bool(self.showmode),
             "ruler" => OptionValue::Bool(self.ruler),
+            "syntax" => OptionValue::Bool(self.syntax),
+            "foldenable" => OptionValue::Bool(self.foldenable),
+            "showmatch" => OptionValue::Bool(self.showmatch),
+            "keyhint" => OptionValue::Bool(self.keyhint),
             _ => return None,
         })
     }
@@ -194,6 +218,10 @@ impl Options {
             ("scrolloff", OptionValue::Int(v)) => self.scrolloff = v,
             ("showmode", OptionValue::Bool(v)) => self.showmode = v,
             ("ruler", OptionValue::Bool(v)) => self.ruler = v,
+            ("syntax", OptionValue::Bool(v)) => self.syntax = v,
+            ("foldenable", OptionValue::Bool(v)) => self.foldenable = v,
+            ("showmatch", OptionValue::Bool(v)) => self.showmatch = v,
+            ("keyhint", OptionValue::Bool(v)) => self.keyhint = v,
             _ => {
                 return Err(ConfigError::InvalidOptionValue {
                     name: canonical.to_string(),
@@ -238,6 +266,14 @@ pub struct OptionsOverrides {
     pub showmode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ruler: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foldenable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub showmatch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyhint: Option<bool>,
 }
 
 impl OptionsOverrides {
@@ -257,6 +293,10 @@ impl OptionsOverrides {
             && self.scrolloff.is_none()
             && self.showmode.is_none()
             && self.ruler.is_none()
+            && self.syntax.is_none()
+            && self.foldenable.is_none()
+            && self.showmatch.is_none()
+            && self.keyhint.is_none()
     }
 
     /// Apply every set override to `options`.
@@ -302,6 +342,18 @@ impl OptionsOverrides {
         }
         if let Some(value) = self.ruler {
             options.ruler = value;
+        }
+        if let Some(value) = self.syntax {
+            options.syntax = value;
+        }
+        if let Some(value) = self.foldenable {
+            options.foldenable = value;
+        }
+        if let Some(value) = self.showmatch {
+            options.showmatch = value;
+        }
+        if let Some(value) = self.keyhint {
+            options.keyhint = value;
         }
     }
 
@@ -349,6 +401,18 @@ impl OptionsOverrides {
         }
         if let Some(value) = self.ruler {
             pairs.push(("ruler".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.syntax {
+            pairs.push(("syntax".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.foldenable {
+            pairs.push(("foldenable".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.showmatch {
+            pairs.push(("showmatch".to_string(), OptionValue::Bool(value)));
+        }
+        if let Some(value) = self.keyhint {
+            pairs.push(("keyhint".to_string(), OptionValue::Bool(value)));
         }
         pairs
     }
@@ -413,7 +477,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            leader: "\\".to_string(),
+            leader: "<Space>".to_string(),
             timeoutlen: 1000,
             extensions_dir: None,
             mappings: Vec::new(),
@@ -572,6 +636,14 @@ struct SnapshotOptions {
     scrolloff: usize,
     showmode: bool,
     ruler: bool,
+    #[serde(default = "default_true")]
+    syntax: bool,
+    #[serde(default = "default_true")]
+    foldenable: bool,
+    #[serde(default = "default_true")]
+    showmatch: bool,
+    #[serde(default = "default_true")]
+    keyhint: bool,
 }
 
 impl From<SnapshotOptions> for Options {
@@ -591,6 +663,10 @@ impl From<SnapshotOptions> for Options {
             scrolloff: value.scrolloff,
             showmode: value.showmode,
             ruler: value.ruler,
+            syntax: value.syntax,
+            foldenable: value.foldenable,
+            showmatch: value.showmatch,
+            keyhint: value.keyhint,
         }
     }
 }
@@ -756,5 +832,81 @@ pub fn load_startup() -> LoadedConfig {
             notices,
             source: ConfigSource::Defaults,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_has_productive_editor_defaults() {
+        let config = Config::default();
+        assert_eq!(config.leader, "<Space>");
+        assert!(config.options.number);
+        assert!(config.options.relativenumber);
+        assert!(config.options.ignorecase);
+        assert!(config.options.smartcase);
+        assert!(config.options.hlsearch);
+        assert!(config.options.autoindent);
+        assert!(config.options.expandtab);
+        assert_eq!(config.options.tabstop, 4);
+        assert_eq!(config.options.shiftwidth, 4);
+        assert_eq!(config.options.scrolloff, 3);
+        assert!(config.options.syntax);
+        assert!(config.options.foldenable);
+        assert!(config.options.showmatch);
+        assert!(config.options.keyhint);
+    }
+
+    #[test]
+    fn option_canonical_names_and_overrides_cover_new_options() {
+        for name in ["syntax", "foldenable", "showmatch", "keyhint"] {
+            assert_eq!(canonical_option_name(name), Some(name));
+            assert_eq!(is_boolean_option(name), Some(true));
+        }
+        assert_eq!(canonical_option_name("fen"), Some("foldenable"));
+        assert_eq!(canonical_option_name("sm"), Some("showmatch"));
+        let mut opts = Options::default();
+        let overrides = OptionsOverrides {
+            syntax: Some(false),
+            foldenable: Some(false),
+            showmatch: Some(false),
+            keyhint: Some(false),
+            tabstop: Some(2),
+            ..OptionsOverrides::default()
+        };
+        overrides.apply_to(&mut opts);
+        assert!(!opts.syntax);
+        assert!(!opts.foldenable);
+        assert!(!opts.showmatch);
+        assert!(!opts.keyhint);
+        assert_eq!(opts.tabstop, 2);
+        assert_eq!(overrides.to_pairs().len(), 5);
+    }
+
+    #[test]
+    fn snapshot_accepts_new_and_legacy_missing_boolean_fields() {
+        let json = r#"{
+            "api_version":1,
+            "leader":"<Space>",
+            "timeoutlen":800,
+            "extensions_dir":null,
+            "options":{
+                "number":true,"relativenumber":false,"ignorecase":true,"smartcase":true,
+                "hlsearch":true,"wrapscan":true,"wrap":true,"tabstop":4,"shiftwidth":4,
+                "expandtab":true,"autoindent":true,"scrolloff":2,"showmode":true,"ruler":true
+            },
+            "buffer_options":{},
+            "window_options":{},
+            "mappings":[{"mode":"normal","lhs":"<Leader>w","rhs":":w<CR>","recursive":false}]
+        }"#;
+        let config = parse_snapshot_bytes(json.as_bytes()).expect("legacy snapshot");
+        assert!(config.options.syntax);
+        assert!(config.options.foldenable);
+        assert!(config.options.showmatch);
+        assert!(config.options.keyhint);
+        assert_eq!(config.timeoutlen, 800);
+        assert_eq!(config.mappings.len(), 1);
     }
 }

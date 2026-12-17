@@ -46,6 +46,8 @@ pub(crate) enum Pending {
     Window,
     TerminalEscape,
     InsertRegister,
+    MacroRecord,
+    MacroReplay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +140,9 @@ pub struct Editor {
     pub(crate) cmd_history_index: Option<usize>,
     pub(crate) cmd_draft: String,
     pub(crate) status: Option<Message>,
+    pub(crate) message_history: crate::MessageHistory,
     pub(crate) confirm: Option<ConfirmState>,
+    pub(crate) dir_confirm: Option<lugide_fs::FsPlan>,
     pub(crate) input: InputState,
     pub(crate) extension_commands: Vec<ExtensionCommandInfo>,
     pub(crate) events: Vec<EditorEvent>,
@@ -148,6 +152,14 @@ pub struct Editor {
     pub(crate) last_change_keys: Option<Vec<KeyEvent>>,
     pub(crate) replaying: bool,
     pub(crate) pending_block_change: Option<BlockChange>,
+    pub(crate) pending_actions: Vec<EditorAction>,
+    pub(crate) macros: HashMap<char, Vec<KeyEvent>>,
+    pub(crate) recording_macro: Option<char>,
+    pub(crate) recording_keys: Vec<KeyEvent>,
+    pub(crate) last_macro: Option<char>,
+    pub(crate) macro_stack: Vec<char>,
+    pub(crate) multicursor: crate::multicursor::MultiCursorState,
+    pub(crate) recent_files: Vec<PathBuf>,
 }
 
 impl Editor {
@@ -174,7 +186,9 @@ impl Editor {
             cmd_history_index: None,
             cmd_draft: String::new(),
             status: None,
+            message_history: crate::MessageHistory::default(),
             confirm: None,
+            dir_confirm: None,
             input: InputState::default(),
             extension_commands: Vec::new(),
             events: Vec::new(),
@@ -184,6 +198,14 @@ impl Editor {
             last_change_keys: None,
             replaying: false,
             pending_block_change: None,
+            pending_actions: Vec::new(),
+            macros: HashMap::new(),
+            recording_macro: None,
+            recording_keys: Vec::new(),
+            last_macro: None,
+            macro_stack: Vec::new(),
+            multicursor: crate::multicursor::MultiCursorState::default(),
+            recent_files: Vec::new(),
         };
         let bid = editor.next_buffer_id;
         editor.next_buffer_id += 1;
@@ -224,19 +246,25 @@ impl Editor {
     }
 
     pub(crate) fn open_path_in_new_buffer(&mut self, path: &Path) -> Result<BufferId, String> {
+        if path.is_dir() {
+            return self.open_directory_in_new_buffer(path, false);
+        }
         let normalized = normalize_path(path);
         if let Some(existing) = self
             .buffers
             .iter()
             .find(|b| b.path().is_some_and(|p| normalize_path(p) == normalized))
+            .map(Buffer::id)
         {
-            return Ok(existing.id());
+            self.note_recent(path);
+            return Ok(existing);
         }
         match load_file(path) {
             Ok((text, format, eol)) => {
                 let empty_terminated = text.is_empty() && eol;
                 let id =
                     self.create_text_buffer(Some(normalized), text, format, eol, empty_terminated);
+                self.note_recent(path);
                 self.emit(EditorEvent::BufferOpened {
                     buffer: id,
                     path: Some(path.to_path_buf()),
@@ -251,6 +279,7 @@ impl Editor {
                     true,
                     false,
                 );
+                self.note_recent(path);
                 self.emit(EditorEvent::BufferOpened {
                     buffer: id,
                     path: Some(path.to_path_buf()),
@@ -275,6 +304,21 @@ impl Editor {
             };
             if !first_done && initial_id.is_some() && self.windows.len() == 1 {
                 let normalized = normalize_path(&p);
+                if p.is_dir() {
+                    if let Some(id) = initial_id {
+                        if let Ok(buffer) = Buffer::new_directory(id, normalized.clone(), false) {
+                            if let Some(buf) = self.buffers.first_mut() {
+                                *buf = buffer;
+                            }
+                            self.emit(EditorEvent::BufferOpened {
+                                buffer: id,
+                                path: Some(p.clone()),
+                            });
+                            first_done = true;
+                            continue;
+                        }
+                    }
+                }
                 match load_file(&p) {
                     Ok((text, format, eol)) => {
                         let empty_terminated = text.is_empty() && eol;
@@ -341,6 +385,16 @@ impl Editor {
             }
         }
         self.clamp_all_cursors();
+        for raw in paths {
+            let p = if raw.is_absolute() {
+                raw.clone()
+            } else {
+                self.cwd.join(raw)
+            };
+            if p.is_file() {
+                self.note_recent(&p);
+            }
+        }
     }
 
     pub(crate) fn emit(&mut self, event: EditorEvent) {
@@ -403,7 +457,9 @@ impl Editor {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<EditorAction> {
-        self.handle_key_internal(key, false)
+        let mut actions = self.handle_key_internal(key, false);
+        actions.append(&mut self.pending_actions);
+        actions
     }
 
     pub(crate) fn handle_key_internal(
@@ -411,6 +467,32 @@ impl Editor {
         key: KeyEvent,
         replaying: bool,
     ) -> Vec<EditorAction> {
+        // Stop macro recording with a plain `q` in a clean Normal state.
+        // The stop key itself is not forwarded to Normal dispatch or recorded.
+        if !replaying
+            && self.mode == Mode::Normal
+            && self.state_clean()
+            && self.confirm.is_none()
+            && self.recording_macro.is_some()
+            && matches!(key.code, KeyCode::Char('q'))
+            && key.modifiers == Default::default()
+        {
+            self.stop_macro_recording();
+            return Vec::new();
+        }
+        if !replaying {
+            if let Some(register) = self.recording_macro {
+                self.recording_keys.push(key);
+                if self.recording_keys.len() > MAX_MACRO_KEYS {
+                    self.recording_keys.truncate(MAX_MACRO_KEYS);
+                    self.stop_macro_recording();
+                    self.notify(
+                        MessageLevel::Warning,
+                        format!("Macro @{register} reached the {MAX_MACRO_KEYS}-key limit"),
+                    );
+                }
+            }
+        }
         let in_repeat_blocked_mode = matches!(self.mode, Mode::CommandLine | Mode::Terminal);
         if !replaying {
             if in_repeat_blocked_mode {
@@ -432,7 +514,8 @@ impl Editor {
         }
         let before_cursor = self.active_cursor();
         let before_serial = self.active_buffer().edit_serial;
-        let actions = self.dispatch_key(key);
+        let mut actions = self.dispatch_key(key);
+        actions.append(&mut self.pending_actions);
         let after_serial = self.active_buffer().edit_serial;
         if after_serial != before_serial {
             let bid = self.active_buffer_id();
@@ -463,6 +546,116 @@ impl Editor {
         actions
     }
 
+    fn stop_macro_recording(&mut self) {
+        let Some(register) = self.recording_macro.take() else {
+            return;
+        };
+        let keys = std::mem::take(&mut self.recording_keys);
+        let count = keys.len();
+        self.macros.insert(register, keys);
+        self.notify(
+            MessageLevel::Info,
+            format!("Recorded @{register} ({count} keys)"),
+        );
+    }
+
+    /// Register currently being recorded, for UI feedback.
+    pub fn macro_recording(&self) -> Option<char> {
+        self.recording_macro
+    }
+
+    /// Access recorded macro registers (for tests and configuration inspection).
+    pub fn macro_keys(&self, register: char) -> Option<&[KeyEvent]> {
+        self.macros
+            .get(&register.to_ascii_lowercase())
+            .map(Vec::as_slice)
+    }
+
+    pub(crate) fn start_macro_recording(&mut self, register: char) {
+        if !register.is_ascii_alphabetic() {
+            self.notify(
+                MessageLevel::Error,
+                format!("E354: Invalid register name: '{register}'"),
+            );
+            return;
+        }
+        let register = register.to_ascii_lowercase();
+        self.recording_macro = Some(register);
+        self.recording_keys.clear();
+    }
+
+    pub(crate) fn play_macro(
+        &mut self,
+        register: char,
+        count: usize,
+        actions: &mut Vec<EditorAction>,
+    ) {
+        let register = if register == '@' {
+            match self.last_macro {
+                Some(last) => last,
+                None => {
+                    self.notify(MessageLevel::Error, "E748: No previously used register");
+                    return;
+                }
+            }
+        } else {
+            let lower = register.to_ascii_lowercase();
+            if !register.is_ascii_alphabetic() {
+                self.notify(
+                    MessageLevel::Error,
+                    format!("E354: Invalid register name: '{register}'"),
+                );
+                return;
+            }
+            if !self.macros.contains_key(&lower) {
+                self.notify(
+                    MessageLevel::Error,
+                    format!("E748: No previously used register: {register}"),
+                );
+                return;
+            }
+            lower
+        };
+        if self.macro_stack.contains(&register) {
+            self.notify(
+                MessageLevel::Error,
+                format!("E223: Recursive macro invocation: @{register}"),
+            );
+            return;
+        }
+        if self.macro_stack.len() >= MAX_MACRO_DEPTH {
+            self.notify(MessageLevel::Error, "E223: Macro recursion limit reached");
+            return;
+        }
+        let Some(keys) = self.macros.get(&register).cloned() else {
+            return;
+        };
+        self.last_macro = Some(register);
+        self.macro_stack.push(register);
+        // Changes made during one playback form one undo group per buffer.
+        let buffer_count = self.buffers.len();
+        for buffer in self.buffers.iter_mut().take(buffer_count) {
+            buffer.begin_transaction();
+        }
+        let repeat = count.max(1);
+        'replay: for _ in 0..repeat {
+            for key in &keys {
+                let produced = self.handle_key_internal(*key, true);
+                actions.extend(produced);
+                if self.quit_requested {
+                    break 'replay;
+                }
+            }
+        }
+        for idx in (0..buffer_count).rev() {
+            if idx < self.buffers.len() {
+                self.buffers[idx].end_transaction();
+            }
+        }
+        self.macro_stack.pop();
+        self.ensure_cursor_visible(self.active_window);
+    }
+
     fn state_clean(&self) -> bool {
         self.mode == Mode::Normal
             && self.input.pending == Pending::None
@@ -474,6 +667,9 @@ impl Editor {
     }
 
     fn dispatch_key(&mut self, key: KeyEvent) -> Vec<EditorAction> {
+        if self.dir_confirm.is_some() {
+            return self.handle_dir_confirm_key(key);
+        }
         if self.confirm.is_some() {
             return self.handle_confirm_key(key);
         }
@@ -755,6 +951,49 @@ impl Editor {
             let w = &self.windows[widx];
             (w.cursor, w.top_line, w.left_col)
         };
+        if opts.wrap {
+            let lines: Vec<String> =
+                (0..self.buffer(buffer_id).map(|b| b.line_count()).unwrap_or(0))
+                    .map(|line| {
+                        self.buffer(buffer_id)
+                            .and_then(|b| b.line(line))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+            let gutter = if opts.number || opts.relativenumber {
+                digits_for_count(lines.len()) + 1
+            } else {
+                0
+            };
+            let wrap_width = width.saturating_sub(gutter).max(1);
+            let cursor = self
+                .buffer(buffer_id)
+                .map(|buf| {
+                    if matches!(self.mode, Mode::Insert | Mode::Replace) {
+                        buf.clamp_insert(cursor)
+                    } else {
+                        buf.clamp_normal(cursor)
+                    }
+                })
+                .unwrap_or(cursor);
+            let new_top = crate::wrap_nav::ensure_visible_top(
+                &lines,
+                top,
+                cursor.line,
+                cursor.col,
+                wrap_width,
+                height,
+                opts.tabstop,
+                true,
+                opts.scrolloff,
+            );
+            if let Some(w) = self.windows.get_mut(widx) {
+                w.top_line = new_top;
+                w.left_col = 0;
+                w.cursor = cursor;
+            }
+            return;
+        }
         let (line_count, line_len, cursor_display_col) = {
             let Some(buf) = self.buffer(buffer_id) else {
                 return;
@@ -1072,6 +1311,16 @@ impl Editor {
     }
 }
 
+pub(crate) fn digits_for_count(n: usize) -> usize {
+    let mut n = n.max(1);
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
 pub(crate) fn cursor_display_column(buffer: &Buffer, cursor: Cursor, tabstop: usize) -> usize {
     let chars = buffer.line_chars(cursor.line);
     let mut col = 0usize;
@@ -1101,6 +1350,9 @@ pub(crate) fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .map(|(i, _)| i)
         .unwrap_or(s.len())
 }
+
+pub(crate) const MAX_MACRO_KEYS: usize = 10_000;
+pub(crate) const MAX_MACRO_DEPTH: usize = 32;
 
 fn is_dot_repeat_sequence(keys: &[KeyEvent]) -> bool {
     let mut idx = 0;

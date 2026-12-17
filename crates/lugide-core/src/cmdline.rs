@@ -730,8 +730,11 @@ impl Editor {
         self.ensure_cursor_visible(self.active_window);
     }
 
-    pub fn confirm_prompt(&self) -> Option<&str> {
-        self.confirm.as_ref().map(|c| c.prompt.as_str())
+    pub fn confirm_prompt(&self) -> Option<String> {
+        if let Some(prompt) = self.dir_confirm_prompt() {
+            return Some(prompt);
+        }
+        self.confirm.as_ref().map(|c| c.prompt.clone())
     }
 }
 

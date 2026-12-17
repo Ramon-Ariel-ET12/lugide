@@ -228,6 +228,10 @@ pub struct Mapping {
     pub lhs: Vec<KeyEvent>,
     pub rhs: Vec<KeyEvent>,
     pub recursive: bool,
+    /// Human-readable description used by keymap hints and `:map` listings.
+    pub description: Option<String>,
+    /// True for application-provided default mappings (overridable by user config).
+    pub builtin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +300,18 @@ impl MappingEngine {
         rhs: Vec<KeyEvent>,
         recursive: bool,
     ) -> Result<(), InputError> {
+        self.set_mapping_with_description(mode, lhs, rhs, recursive, None)
+    }
+
+    /// Insert or replace a mapping with an optional human description.
+    pub fn set_mapping_with_description(
+        &mut self,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: Option<String>,
+    ) -> Result<(), InputError> {
         if lhs.is_empty() {
             return Err(InputError::InvalidMapping(
                 "empty left-hand side".to_string(),
@@ -306,6 +322,42 @@ impl MappingEngine {
             lhs,
             rhs,
             recursive,
+            description,
+            builtin: false,
+        };
+        let existing = self
+            .mappings
+            .iter()
+            .position(|m| m.mode == mapping.mode && m.lhs == mapping.lhs);
+        match existing {
+            Some(index) => self.mappings[index] = mapping,
+            None => self.mappings.push(mapping),
+        }
+        Ok(())
+    }
+
+    /// Insert or replace an application-provided default mapping with a description.
+    /// User mappings added later overwrite defaults with the same mode and lhs.
+    pub fn set_builtin_mapping(
+        &mut self,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: impl Into<String>,
+    ) -> Result<(), InputError> {
+        if lhs.is_empty() {
+            return Err(InputError::InvalidMapping(
+                "empty left-hand side".to_string(),
+            ));
+        }
+        let mapping = Mapping {
+            mode,
+            lhs,
+            rhs,
+            recursive,
+            description: Some(description.into()),
+            builtin: true,
         };
         let existing = self
             .mappings
@@ -492,6 +544,16 @@ impl MappingEngine {
         } else {
             Vec::new()
         }
+    }
+
+    /// Keys currently buffered as a pending mapping prefix.
+    pub fn pending_keys(&self) -> &[KeyEvent] {
+        &self.pending
+    }
+
+    /// Mode associated with the pending mapping prefix, if any.
+    pub fn pending_mode(&self) -> Option<MapMode> {
+        self.pending_mode
     }
 
     /// If a pending mapping prefix is waiting for timeout, return its deadline.

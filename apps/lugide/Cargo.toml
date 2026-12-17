@@ -18,4 +18,6 @@ lugide-terminal.workspace = true
 lugide-tui.workspace = true
 lugide-extension-sdk.workspace = true
 lugide-extension-host.workspace = true
+lugide-finder.workspace = true
+lugide-clipboard.workspace = true
 serde_json.workspace = true

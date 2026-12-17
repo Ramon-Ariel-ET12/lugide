@@ -5,3 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Official matcher engine from the nucleo project (helix-editor/nucleo).
+nucleo-matcher = "0.3"
+ignore = "0.4"

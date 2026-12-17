@@ -1,112 +1,113 @@
 # Lugide
 
-Lugide is a personal, Rust-native modal text editor inspired by the documented
-user-facing behavior of Neovim. It provides a familiar keyboard-driven editing
-experience without embedding Lua, Vimscript, TOML, or any other user-facing
-scripting/configuration language. Configuration and extensions are both written
-in Rust.
+Lugide is a Rust-native modal text editor that is productive immediately after
+installation. It combines familiar Vim/Neovim editing with a complete built-in
+experience: syntax highlighting and folding, editable directory buffers, a
+native fuzzy finder, macros, system clipboard integration, which-key hints,
+message history, wrapping-aware navigation, and multicursor editing. No
+configuration file or extension is required.
 
-Lugide works out of the box: no configuration project or extension is required.
-When you launch Lugide inside a terminal, that terminal is the host terminal;
-Lugide forwards supported graphics protocols to it and never selects or launches
-a terminal emulator itself.
+Lugide is a text editor first. Development features belong in optional Rust
+extensions. Configuration and extensions are written in Rust; no Lua,
+Vimscript, TOML, YAML, or JSON is used as user-facing configuration.
+
+Lugide uses the terminal it is launched in. It never selects, launches, or
+configures a terminal emulator; integrated terminal graphics are forwarded only
+to a verified host terminal.
 
 ## Features
 
-- Modal editing: Normal, Insert, Replace, Visual (character, line, block),
-  Command-line, and Terminal modes.
-- Motions, operators, text objects, counts, registers, undo/redo, and repeat.
-- Search and substitution with configurable case/wrap/highlight behavior.
-- Multiple buffers and split windows (horizontal and vertical).
-- Ex-inspired command line with file, buffer, window, option, mapping, config,
-  and shell commands.
-- Atomic per-file saving with metadata and symlink handling.
-- Integrated PTY terminal with scrollback, ANSI/256/truecolor rendering,
-  bounded input/output queues, pixel geometry propagation, and host-terminal
-  graphics forwarding (Kitty Graphics Protocol / iTerm2 inline images).
-- Persistent configuration as a small Rust project compiled with Cargo through
-  the `lugide-config-sdk` crate; `:LugideRebuild` rebuilds configuration and
-  extensions transactionally in the background.
-- Rust-only extension SDK and supervised worker-process IPC with bounded
-  framing, queues, and resource limits.
+- **Editing**: Normal, Insert, Replace, Visual (character/line/block),
+  Command-line, and Terminal modes; motions, operators, text objects, counts,
+  registers, undo/redo, repeat, search, and substitution.
+- **Syntax and folding**: bundled Tree-sitter grammars for Rust, JavaScript,
+  TypeScript/TSX, Python, C, C++, Go, JSON, TOML, Markdown, Bash, HTML, CSS,
+  and YAML, with automatic detection, incremental updates, highlighting, and
+  syntax folds (`za`, `zo`, `zc`, `zR`, `zM`, `zj`, `zk`).
+- **Editable directory buffers**: Oil.nvim-inspired buffers. Edit the listing
+  like text and commit creates, renames, moves, copies, and confirmed
+  transaction-safe deletes with `:w`.
+- **Native fuzzy finder**: nucleo-based asynchronous finder for files, open
+  buffers, recent files, and directories, with ignore-file awareness,
+  cancellation, and match highlighting.
+- **Macros**: `q{reg}` record, `q` stop, `@{reg}` replay, `N@{reg}` repeat,
+  `@@` repeat last; recursive playback is rejected safely.
+- **Clipboard**: `"+`/`"*` registers use native clipboard APIs when available
+  and OSC 52 copy fallback for SSH/remote terminals, with explicit errors when
+  paste is unavailable.
+- **Discoverability**: Space is the default leader. Press it to see which-key
+  hints generated from the real mapping registry; `<Leader>?` lists all maps.
+- **Notifications**: bounded in-memory history with coalesced duplicates and
+  protected errors, viewable and clearable with `:messages`.
+- **Wrapping-aware navigation**: Unicode- and tab-aware visual-line movement
+  for `j`/`k`/`gj`/`gk`, half-page and page scrolling, insert-mode arrows, and
+  terminal resize handling.
+- **Multicursor**: `Ctrl-N` selects successive occurrences, `Ctrl-P` removes
+  the last, and simultaneous Insert edits are transactional with one undo
+  group.
+- **Buffers/windows/terminal**: splits, buffer management, atomic file saving,
+  integrated PTY terminal with scrollback, bounded queues, pixel geometry, and
+  host-terminal graphics forwarding.
+- **Rust configuration and extensions**: native Cargo configuration project,
+  transactional `:LugideRebuild`, and supervised extension worker processes.
 
-## Build and install
+## Build and run
 
-Requirements: Rust toolchain (stable, 1.85+) and Cargo.
+Requirements: Rust toolchain and Cargo.
 
 ```bash
-# debug build
-cargo build
-
-# release build
 cargo build --release
-
-# optional: install the binary on your PATH
+./target/release/lugide [FILE...]
+# or install:
 install -Dm755 target/release/lugide ~/.local/bin/lugide
-```
-
-Run:
-
-```bash
-cargo run --release -- [FILE...]
-# or
-target/release/lugide [FILE...]
 ```
 
 Command-line options:
 
 ```text
 lugide [OPTIONS] [FILE...]
-
--h, --help       Show help
--V, --version    Show version
+  -h, --help       Show help
+  -V, --version    Show version
 ```
+
+Passing a directory opens an editable directory buffer.
+
+## First launch
+
+No setup is required. Lugide starts with:
+
+- line numbers and relative line numbers,
+- Tree-sitter highlighting and syntax folds,
+- smart-case incremental-friendly search highlighting,
+- 4-space smart indentation with autoindent,
+- a statusline with mode, buffer, language, and cursor position,
+- Space leader mappings for files, buffers, recent files, directories,
+  directory buffers, keymaps, saving, quitting, and messages,
+- which-key hints after pressing the leader.
+
+To customize, create a minimal Rust configuration project from inside Lugide:
+
+```text
+:LugideConfigInit
+```
+
+Edit `$XDG_CONFIG_HOME/lugide/config/src/main.rs`, then run `:LugideRebuild` or
+restart. Users only override what they want; the complete baseline remains
+built into the application. See [Configuration](docs/CONFIGURATION.md).
 
 ## Documentation
 
 - [Keybindings](docs/KEYBINDINGS.md)
 - [Commands](docs/COMMANDS.md)
 - [Configuration](docs/CONFIGURATION.md)
+- [Tree-sitter languages and folding](docs/LANGUAGES.md)
+- [Directory buffers](docs/DIRECTORY.md)
+- [Fuzzy finder](docs/FINDER.md)
+- [Macros](docs/MACROS.md)
+- [Clipboard](docs/CLIPBOARD.md)
+- [Keymap hints and messages](docs/KEYMAP_HINTS.md)
 - [Integrated terminal and graphics](docs/TERMINAL.md)
 - [Rust extensions](docs/EXTENSIONS.md)
-- [Known limitations and differences from Neovim](docs/LIMITATIONS.md)
+- [Known limitations](docs/LIMITATIONS.md)
 
 Inside the editor, `:help` opens a concise built-in reference.
-
-## Quick start
-
-```text
-i             enter Insert mode
-Esc           return to Normal mode
-:w            save atomically
-:q            quit (refuses if there are unsaved changes)
-:q!           quit without saving
-:terminal     open an interactive shell in a split
-Ctrl-\ Ctrl-N return from Terminal mode to Normal mode
-:LugideConfigInit      create a starter Rust configuration project
-:LugideRebuild         rebuild and apply configuration and extensions
-```
-
-## Configuration
-
-Lugide reads a native Rust configuration project at
-`$XDG_CONFIG_HOME/lugide/config/` (fallback `~/.config/lugide/config/`). Create
-one with `:LugideConfigInit` (or convert an old `config.toml` with
-`:LugideMigrateConfig`), edit `src/main.rs`, then run `:LugideRebuild` or restart
-Lugide. See [Configuration](docs/CONFIGURATION.md).
-
-TOML is no longer read as active configuration. Existing `config.toml` files
-are left untouched and can be converted once with `:LugideMigrateConfig`.
-
-## Extensions
-
-Extensions are Rust crates compiled into standalone executables in a Cargo
-workspace at `$XDG_CONFIG_HOME/lugide/extensions`. A minimal example lives in
-[`examples/extensions/lugide-example`](examples/extensions/lugide-example).
-See [Rust extensions](docs/EXTENSIONS.md) for the SDK API and rebuild behavior.
-
-## Status
-
-Lugide aims to reproduce a practical vanilla editing experience, not complete
-Neovim compatibility. See [Known limitations](docs/LIMITATIONS.md) for the
-implemented scope and intentional differences.

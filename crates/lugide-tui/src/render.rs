@@ -1,8 +1,10 @@
-use crate::{Overlay, PlacementSpec};
+use crate::{FinderDisplay, Overlay, PlacementSpec};
 use lugide_config::Options;
 use lugide_core::{
-    Buffer, BufferId, Cursor, Editor, MessageLevel, Mode, VisualKind, VisualSelection, WindowRect,
+    keyhints::KeyHintState, Buffer, BufferId, Cursor, Editor, MessageLevel, Mode, VisualKind,
+    VisualSelection, WindowRect,
 };
+use lugide_syntax::HighlightGroup;
 use lugide_terminal::{TermCell, TermColor, TerminalManager, TerminalSnapshot};
 use ratatui::buffer::Buffer as RenderBuffer;
 use ratatui::layout::Rect;
@@ -24,11 +26,14 @@ pub(crate) fn content_height(rect_height: u16) -> u16 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_frame(
     frame: &mut Frame<'_>,
     editor: &Editor,
     terminals: &TerminalManager,
     overlay: Option<&Overlay>,
+    finder: Option<&FinderDisplay>,
+    keyhints: Option<&KeyHintState>,
     rects: &[WindowRect],
     cell_px: Option<(u32, u32)>,
     graphics_any: bool,
@@ -46,7 +51,15 @@ pub(crate) fn render_frame(
             render_overlay(buf, area, ov);
             (None, Vec::new())
         } else {
-            render_editor(buf, area, editor, terminals, rects, cell_px, graphics_any)
+            let (mut cursor, placements) =
+                render_editor(buf, area, editor, terminals, rects, cell_px, graphics_any);
+            if let Some(finder) = finder {
+                render_finder(buf, area, finder);
+                cursor = None;
+            } else if let Some(hints) = keyhints {
+                render_key_hints(buf, area, hints);
+            }
+            (cursor, placements)
         }
     };
     let max_x = area.right().saturating_sub(1);
@@ -454,6 +467,16 @@ fn render_text(
     let visual_style = Style::default().fg(Color::White).bg(Color::Blue);
     let search_style = Style::default().fg(Color::Black).bg(Color::Yellow);
     let base_style = Style::default();
+    let multi_selections = editor.multicursor_selections();
+    let multi_cursors = editor.multicursor_cursors();
+    let multi_primary = editor.current_window().cursor();
+    let match_brackets = if opts.showmatch && is_active && mode != Mode::CommandLine {
+        matching_bracket_pair(buffer, cursor_pos)
+    } else {
+        None
+    };
+    let syntax_enabled = opts.syntax;
+    let folds_enabled = opts.foldenable;
     let mut row_cursor: u16 = 0;
     let mut cursor_line_start: Option<u16> = None;
     let mut line_idx = top_line;
@@ -465,6 +488,16 @@ fn render_text(
         }
         let line = buffer.line(current_line).unwrap_or_default();
         let search = editor.search_highlight(buffer_id, current_line);
+        let syntax_spans = if syntax_enabled {
+            buffer.syntax_line_spans(current_line)
+        } else {
+            Vec::new()
+        };
+        let closed_fold = if folds_enabled {
+            buffer.closed_fold_at(current_line)
+        } else {
+            None
+        };
 
         if show_gutter && gutter_cells > 0 {
             let num = if opts.number && opts.relativenumber {
@@ -509,10 +542,44 @@ fn render_text(
                 false
             };
             let hit_search = search.iter().any(|&(s, e)| s < char_end && e > char_start);
-            if selected {
+            let hit_match = match_brackets.is_some_and(|(a, b)| {
+                (a.line == current_line && char_start <= a.col && a.col < char_end)
+                    || (b.line == current_line && char_start <= b.col && b.col < char_end)
+            });
+            let syntax_group = syntax_spans
+                .iter()
+                .find(|(s, e, _)| *s < char_end && *e > char_start)
+                .map(|(_, _, group)| *group);
+            let multi_selected = multi_selections.iter().any(|(start, end)| {
+                if current_line < start.line || current_line > end.line {
+                    return false;
+                }
+                let after_start = current_line > start.line || char_start >= start.col;
+                let before_end = current_line < end.line || char_start <= end.col;
+                after_start && before_end
+            });
+            let multi_cursor = multi_cursors.len() > 1
+                && multi_cursors.iter().any(|cursor| {
+                    cursor != &multi_primary
+                        && cursor.line == current_line
+                        && cursor.col >= char_start
+                        && cursor.col < char_end
+                });
+            if selected || multi_selected {
                 visual_style
             } else if hit_search {
                 search_style
+            } else if hit_match {
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else if multi_cursor {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else if let Some(group) = syntax_group {
+                syntax_style(group)
             } else {
                 base_style
             }
@@ -625,10 +692,27 @@ fn render_text(
             row_cursor = row_cursor.saturating_add(1);
         }
 
+        if let Some(fold) = closed_fold {
+            let hidden = fold.end_line.saturating_sub(fold.start_line);
+            if row_cursor < content.height {
+                let y = content.y.saturating_add(row_cursor);
+                let placeholder = format!(" ... {hidden:>3} lines folded ...");
+                let style = Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM);
+                write_str(buf, text_x, y, text_w, &placeholder, style);
+                row_cursor = row_cursor.saturating_add(1);
+            }
+        }
+
         if row_cursor >= content.height {
             break;
         }
-        line_idx = line_idx.saturating_add(1);
+        if let Some(fold) = closed_fold {
+            line_idx = fold.end_line.saturating_add(1);
+        } else {
+            line_idx = line_idx.saturating_add(1);
+        }
     }
 
     if is_active && mode != Mode::CommandLine {
@@ -728,9 +812,30 @@ fn draw_status_line(
         } else {
             " [Terminal] ".to_string()
         }
+    } else if let Some(model) = buffer.directory_model() {
+        let metadata = model.entries.get(cursor_pos.line).map(|entry| {
+            let kind = if entry.kind.is_dir() {
+                "dir"
+            } else if entry.kind.is_symlink() {
+                "link"
+            } else {
+                "file"
+            };
+            let ro = if entry.readonly { " ro" } else { "" };
+            if entry.kind.is_dir() {
+                format!("{kind}{ro}")
+            } else {
+                format!("{kind} {}B{ro}", entry.size)
+            }
+        });
+        match metadata {
+            Some(meta) => format!(" [dir] {meta} "),
+            None => " [dir] ".to_string(),
+        }
     } else if opts.ruler {
         format!(
-            " {}:{} ",
+            " {} {}:{} ",
+            buffer.language().name(),
             cursor_pos.line.saturating_add(1),
             cursor_pos.col.saturating_add(1)
         )
@@ -819,12 +924,16 @@ fn draw_bottom(
     if let Some(prompt) = editor.confirm_prompt() {
         let style = Style::default().fg(Color::Yellow);
         fill_row(buf, area, y, x, area.width, style);
-        write_str(buf, x, y, width, prompt, style);
+        write_str(buf, x, y, width, &prompt, style);
         if width > 0 {
-            let pw = UnicodeWidthStr::width(prompt);
+            let pw = UnicodeWidthStr::width(prompt.as_str());
             let cx = x.saturating_add(pw.min(width - 1) as u16);
             *cursor = Some((cx.min(area.right().saturating_sub(1)), y));
         }
+    } else if let Some(record) = editor.macro_recording() {
+        let style = Style::default().fg(Color::Black).bg(Color::Red);
+        fill_row(buf, area, y, x, area.width, style);
+        write_str(buf, x, y, width, &format!(" RECORDING @{record} "), style);
     } else if let Some(msg) = editor.status_message() {
         let style = match msg.level {
             MessageLevel::Error => Style::default().fg(Color::Red),
@@ -879,6 +988,388 @@ fn render_overlay(buf: &mut RenderBuffer, area: Rect, overlay: &Overlay) {
                 }
             }
         }
+    }
+}
+
+fn fill_rect(buf: &mut RenderBuffer, area: Rect, rect: Rect, style: Style) {
+    let x0 = rect.x.max(area.x);
+    let y0 = rect.y.max(area.y);
+    let x1 = rect.x.saturating_add(rect.width).min(area.right());
+    let y1 = rect.y.saturating_add(rect.height).min(area.bottom());
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.reset();
+                cell.set_symbol(" ");
+                cell.set_style(style);
+            }
+        }
+    }
+}
+
+fn paint_border(buf: &mut RenderBuffer, area: Rect, rect: Rect, style: Style) {
+    if rect.width < 2 || rect.height < 2 {
+        return;
+    }
+    let left = rect.x;
+    let right = rect.x + rect.width - 1;
+    let top = rect.y;
+    let bottom = rect.y + rect.height - 1;
+    let put = |buf: &mut RenderBuffer, x: u16, y: u16, symbol: &str| {
+        if x >= area.left() && x < area.right() && y >= area.top() && y < area.bottom() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.reset();
+                cell.set_symbol(symbol);
+                cell.set_style(style);
+            }
+        }
+    };
+    put(buf, left, top, "┌");
+    put(buf, right, top, "┐");
+    put(buf, left, bottom, "└");
+    put(buf, right, bottom, "┘");
+    for x in (left + 1)..right {
+        put(buf, x, top, "─");
+        put(buf, x, bottom, "─");
+    }
+    for y in (top + 1)..bottom {
+        put(buf, left, y, "│");
+        put(buf, right, y, "│");
+    }
+}
+
+fn render_finder(buf: &mut RenderBuffer, area: Rect, finder: &FinderDisplay) {
+    if area.width < 8 || area.height < 5 {
+        return;
+    }
+    let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
+    let height = area.height.saturating_sub(4).clamp(6, 22).min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let bg = Style::default().fg(Color::White).bg(Color::Rgb(24, 26, 38));
+    let accent = Style::default()
+        .fg(Color::Yellow)
+        .bg(Color::Rgb(24, 26, 38))
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::Gray).bg(Color::Rgb(24, 26, 38));
+    fill_rect(buf, area, popup, bg);
+    paint_border(
+        buf,
+        area,
+        popup,
+        Style::default().fg(Color::Cyan).bg(Color::Rgb(24, 26, 38)),
+    );
+    let inner_x = popup.x.saturating_add(2);
+    let inner_w = popup.width.saturating_sub(4) as usize;
+    let title = if finder.loading {
+        format!(" Find {} (searching…) ", finder.kind_label)
+    } else {
+        format!(" Find {} ", finder.kind_label)
+    };
+    write_str(buf, popup.x + 2, popup.y, inner_w, &title, accent);
+    let input_y = popup.y.saturating_add(1);
+    fill_row(
+        buf,
+        area,
+        input_y,
+        popup.x + 1,
+        popup.width.saturating_sub(2),
+        bg,
+    );
+    write_str(buf, inner_x, input_y, inner_w, "> ", accent);
+    if inner_w > 2 {
+        write_str(buf, inner_x + 2, input_y, inner_w - 2, &finder.query, bg);
+        // Reverse cursor cell.
+        let qwidth = UnicodeWidthStr::width(finder.query.as_str());
+        let cx = inner_x
+            .saturating_add(2)
+            .saturating_add(qwidth.min(inner_w.saturating_sub(3)) as u16);
+        if let Some(cell) = buf.cell_mut((cx, input_y)) {
+            cell.set_style(Style::default().fg(Color::Black).bg(Color::White));
+        }
+    }
+    let sep_y = popup.y.saturating_add(2);
+    fill_row(
+        buf,
+        area,
+        sep_y,
+        popup.x + 1,
+        popup.width.saturating_sub(2),
+        bg,
+    );
+    let sep: String = "─".repeat(inner_w);
+    write_str(buf, inner_x, sep_y, inner_w, &sep, dim);
+
+    let list_top = popup.y.saturating_add(3);
+    let list_bottom = popup.y + popup.height.saturating_sub(2);
+    let visible_rows = list_bottom.saturating_sub(list_top) as usize;
+    if visible_rows == 0 {
+        return;
+    }
+    if finder.rows.is_empty() {
+        let text = if finder.loading {
+            "Searching…"
+        } else {
+            "No matches"
+        };
+        write_str(buf, inner_x, list_top, inner_w, text, dim);
+    } else {
+        let selected = finder.selected.min(finder.rows.len().saturating_sub(1));
+        let start = selected.saturating_sub(visible_rows.saturating_sub(1));
+        for (offset, row) in finder
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_rows)
+        {
+            let y = list_top.saturating_add((offset - start) as u16);
+            let is_selected = offset == selected;
+            if is_selected {
+                fill_row(
+                    buf,
+                    area,
+                    y,
+                    popup.x + 1,
+                    popup.width.saturating_sub(2),
+                    Style::default().fg(Color::Black).bg(Color::Blue),
+                );
+            }
+            let base = if is_selected {
+                Style::default().fg(Color::Black).bg(Color::Blue)
+            } else {
+                bg
+            };
+            let matched = if is_selected {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .bg(Color::Blue)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                accent
+            };
+            let mut x = inner_x;
+            let right = inner_x.saturating_add(inner_w as u16);
+            let mut char_idx = 0u32;
+            let subtitle_width = UnicodeWidthStr::width(row.subtitle.as_str());
+            let title_budget = inner_w.saturating_sub(subtitle_width.saturating_add(2));
+            let mut title_used = 0usize;
+            for ch in row.title.chars() {
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if w == 0 {
+                    char_idx += 1;
+                    continue;
+                }
+                if title_used + w > title_budget || x + w as u16 > right {
+                    break;
+                }
+                let style = if row.indices.contains(&char_idx) {
+                    matched
+                } else {
+                    base
+                };
+                let mut s = [0u8; 4];
+                write_str(buf, x, y, w, ch.encode_utf8(&mut s), style);
+                x = x.saturating_add(w as u16);
+                title_used += w;
+                char_idx += 1;
+            }
+            if !row.subtitle.is_empty() && x + 2 < right {
+                x = x.saturating_add(2);
+                let remaining = right.saturating_sub(x) as usize;
+                write_str(buf, x, y, remaining, &row.subtitle, dim);
+            }
+        }
+    }
+    let footer_y = popup.y + popup.height.saturating_sub(1);
+    let footer = " Enter open · ↑/↓ select · Esc cancel ";
+    write_str(buf, inner_x, footer_y, inner_w, footer, dim);
+}
+
+fn render_key_hints(buf: &mut RenderBuffer, area: Rect, hints: &KeyHintState) {
+    if area.width < 12 || area.height < 5 || hints.entries.is_empty() {
+        return;
+    }
+    let max_entries = hints.entries.len().min(12);
+    let key_width = hints
+        .entries
+        .iter()
+        .take(max_entries)
+        .map(|entry| UnicodeWidthStr::width(entry.next_key.as_str()))
+        .max()
+        .unwrap_or(1)
+        + 2;
+    let desc_width = hints
+        .entries
+        .iter()
+        .take(max_entries)
+        .map(|entry| UnicodeWidthStr::width(entry.description.as_str()))
+        .max()
+        .unwrap_or(6)
+        + 2;
+    let needed_width = (key_width + desc_width + 4).min(area.width as usize - 2) as u16;
+    let needed_height = (max_entries + 3).min(area.height as usize - 1) as u16;
+    let width = needed_width.max(16).min(area.width);
+    let height = needed_height.max(4).min(area.height);
+    let x = area.right().saturating_sub(width + 1).max(area.x);
+    let y = area.bottom().saturating_sub(height + 1).max(area.y);
+    let popup = Rect::new(x, y, width, height);
+    let bg = Style::default().fg(Color::White).bg(Color::Rgb(30, 32, 48));
+    fill_rect(buf, area, popup, bg);
+    paint_border(
+        buf,
+        area,
+        popup,
+        Style::default()
+            .fg(Color::DarkGray)
+            .bg(Color::Rgb(30, 32, 48)),
+    );
+    let inner_x = popup.x.saturating_add(2);
+    let inner_w = popup.width.saturating_sub(4) as usize;
+    let title = format!(" {} ", hints.prefix);
+    write_str(
+        buf,
+        popup.x + 2,
+        popup.y,
+        inner_w,
+        &title,
+        Style::default()
+            .fg(Color::Yellow)
+            .bg(Color::Rgb(30, 32, 48))
+            .add_modifier(Modifier::BOLD),
+    );
+    let rows = height.saturating_sub(3) as usize;
+    for (idx, entry) in hints.entries.iter().take(rows).enumerate() {
+        let y = popup.y.saturating_add(1 + idx as u16);
+        let key = format!("{:<width$}", entry.next_key, width = key_width - 2);
+        write_str(
+            buf,
+            inner_x,
+            y,
+            inner_w,
+            &key,
+            Style::default()
+                .fg(Color::Yellow)
+                .bg(Color::Rgb(30, 32, 48))
+                .add_modifier(Modifier::BOLD),
+        );
+        let desc_x = inner_x.saturating_add(key_width as u16);
+        let remaining = inner_w.saturating_sub(key_width);
+        write_str(buf, desc_x, y, remaining, &entry.description, bg);
+    }
+    if hints.entries.len() > rows && rows > 0 {
+        let more = format!("… {} more", hints.entries.len() - rows);
+        let y = popup.y + height.saturating_sub(2);
+        write_str(
+            buf,
+            inner_x,
+            y,
+            inner_w,
+            &more,
+            Style::default().fg(Color::Gray).bg(Color::Rgb(30, 32, 48)),
+        );
+    }
+}
+
+fn matching_bracket_pair(buffer: &Buffer, cursor: Cursor) -> Option<(Cursor, Cursor)> {
+    let line = buffer.line(cursor.line)?;
+    let chars: Vec<char> = line.chars().collect();
+    let ch = *chars.get(cursor.col)?;
+    let (open, close, forward) = match ch {
+        '(' => ('(', ')', true),
+        '[' => ('[', ']', true),
+        '{' => ('{', '}', true),
+        ')' => ('(', ')', false),
+        ']' => ('[', ']', false),
+        '}' => ('{', '}', false),
+        _ => return None,
+    };
+    let line_count = buffer.line_count();
+    if forward {
+        let mut depth = 0usize;
+        for line_idx in cursor.line..line_count {
+            let text = buffer.line(line_idx).unwrap_or_default();
+            let start_col = if line_idx == cursor.line {
+                cursor.col
+            } else {
+                0
+            };
+            for (col, c) in text.chars().enumerate().skip(start_col) {
+                if c == open {
+                    depth += 1;
+                } else if c == close {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((
+                            cursor,
+                            Cursor {
+                                line: line_idx,
+                                col,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    } else {
+        let mut depth = 0usize;
+        for line_idx in (0..=cursor.line).rev() {
+            let text = buffer.line(line_idx).unwrap_or_default();
+            let chars: Vec<char> = text.chars().collect();
+            let end_col = if line_idx == cursor.line {
+                (cursor.col + 1).min(chars.len())
+            } else {
+                chars.len()
+            };
+            for col in (0..end_col).rev() {
+                let c = chars[col];
+                if c == close {
+                    depth += 1;
+                } else if c == open {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((
+                            cursor,
+                            Cursor {
+                                line: line_idx,
+                                col,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn syntax_style(group: HighlightGroup) -> Style {
+    match group {
+        HighlightGroup::Keyword => Style::default()
+            .fg(Color::Magenta)
+            .add_modifier(Modifier::BOLD),
+        HighlightGroup::Function => Style::default().fg(Color::Yellow),
+        HighlightGroup::Type => Style::default().fg(Color::Cyan),
+        HighlightGroup::String => Style::default().fg(Color::Green),
+        HighlightGroup::Number => Style::default().fg(Color::LightMagenta),
+        HighlightGroup::Comment => Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC),
+        HighlightGroup::Constant => Style::default().fg(Color::LightYellow),
+        HighlightGroup::Variable => Style::default().fg(Color::Reset),
+        HighlightGroup::Operator => Style::default().fg(Color::LightRed),
+        HighlightGroup::Punctuation => Style::default().fg(Color::Gray),
+        HighlightGroup::Property => Style::default().fg(Color::LightCyan),
+        HighlightGroup::Tag => Style::default().fg(Color::Red),
+        HighlightGroup::Attribute => Style::default().fg(Color::Yellow),
+        HighlightGroup::Escape => Style::default()
+            .fg(Color::LightCyan)
+            .add_modifier(Modifier::BOLD),
+        HighlightGroup::Error => Style::default().fg(Color::Red),
     }
 }
 
@@ -1060,5 +1551,109 @@ fn fill_row(buf: &mut RenderBuffer, area: Rect, y: u16, x: u16, width: u16, styl
             cell.set_symbol(" ");
             cell.set_style(style);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FinderRow;
+    use lugide_core::keyhints::KeyHintEntry;
+    use lugide_input::MapMode;
+    use ratatui::buffer::Buffer as RenderBuffer;
+
+    fn buffer_text(buffer: &RenderBuffer) -> String {
+        let area = buffer.area;
+        let mut out = String::new();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    out.push_str(cell.symbol());
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn key_hint_popup_renders_entries_and_clips_in_narrow_areas() {
+        let hints = KeyHintState {
+            mode: MapMode::Normal,
+            prefix: "<Space>".to_string(),
+            entries: vec![
+                KeyHintEntry {
+                    next_key: "?".to_string(),
+                    remaining: "?".to_string(),
+                    description: "Show available keymaps".to_string(),
+                    group: false,
+                },
+                KeyHintEntry {
+                    next_key: "f".to_string(),
+                    remaining: "f".to_string(),
+                    description: "+find".to_string(),
+                    group: true,
+                },
+            ],
+        };
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = RenderBuffer::empty(area);
+        render_key_hints(&mut buffer, area, &hints);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("<Space>"));
+        assert!(text.contains("Show available keymaps"));
+        assert!(text.contains("+find"));
+
+        let tiny = Rect::new(0, 0, 8, 4);
+        let mut small = RenderBuffer::empty(tiny);
+        render_key_hints(&mut small, tiny, &hints);
+        let _ = buffer_text(&small);
+    }
+
+    #[test]
+    fn finder_popup_renders_query_rows_and_handles_empty_results() {
+        let display = FinderDisplay {
+            query: "oth".to_string(),
+            kind_label: "files".to_string(),
+            rows: vec![FinderRow {
+                title: "other.txt".to_string(),
+                subtitle: "/tmp/other.txt".to_string(),
+                indices: vec![0, 1, 2],
+            }],
+            selected: 0,
+            loading: false,
+        };
+        let area = Rect::new(0, 0, 90, 26);
+        let mut buffer = RenderBuffer::empty(area);
+        render_finder(&mut buffer, area, &display);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("Find files"));
+        assert!(text.contains("> oth"));
+        assert!(text.contains("other.txt"));
+
+        let empty = FinderDisplay {
+            query: String::new(),
+            kind_label: "buffers".to_string(),
+            rows: Vec::new(),
+            selected: 0,
+            loading: false,
+        };
+        let mut small = RenderBuffer::empty(Rect::new(0, 0, 40, 10));
+        render_finder(&mut small, Rect::new(0, 0, 40, 10), &empty);
+        assert!(buffer_text(&small).contains("No matches"));
+    }
+
+    #[test]
+    fn matching_bracket_pair_finds_nested_pairs() {
+        let path =
+            std::env::temp_dir().join(format!("lugide-render-test-{}.txt", std::process::id()));
+        std::fs::write(&path, "(a [b])").unwrap();
+        let mut editor = Editor::new(Options::default(), std::env::temp_dir());
+        editor.open_files(std::slice::from_ref(&path));
+        let pair = matching_bracket_pair(editor.current_buffer(), Cursor { line: 0, col: 0 })
+            .expect("matching bracket pair");
+        assert_eq!(pair.0, Cursor { line: 0, col: 0 });
+        assert_eq!(pair.1, Cursor { line: 0, col: 6 });
+        let _ = std::fs::remove_file(path);
     }
 }

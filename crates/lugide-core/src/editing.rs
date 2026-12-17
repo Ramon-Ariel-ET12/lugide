@@ -51,10 +51,10 @@ impl Editor {
                 let _ = line_count;
                 match op {
                     Operator::Yank => {
-                        self.registers.record(register, text, true, true);
+                        self.record_register(register, text, true, true);
                     }
                     Operator::Delete | Operator::Change => {
-                        self.registers.record(register, text, true, false);
+                        self.record_register(register, text, true, false);
                         let old_cursor = self.active_cursor();
                         let buf = self.active_buffer_mut();
                         if op == Operator::Delete {
@@ -101,12 +101,12 @@ impl Editor {
                 match op {
                     Operator::Yank => {
                         if !text.is_empty() {
-                            self.registers.record(register, text, false, true);
+                            self.record_register(register, text, false, true);
                         }
                     }
                     Operator::Delete | Operator::Change => {
                         if !text.is_empty() {
-                            self.registers.record(register, text, false, false);
+                            self.record_register(register, text, false, false);
                         }
                         let buf = self.active_buffer_mut();
                         if start < end {
@@ -153,12 +153,12 @@ impl Editor {
                 match op {
                     Operator::Yank => {
                         if !text.is_empty() {
-                            self.registers.record(register, text, false, true);
+                            self.record_register(register, text, false, true);
                         }
                     }
                     Operator::Delete | Operator::Change => {
                         if !text.is_empty() {
-                            self.registers.record(register, text, false, false);
+                            self.record_register(register, text, false, false);
                         }
                         let buf = self.active_buffer_mut();
                         for line in sl..=el {
@@ -210,15 +210,59 @@ impl Editor {
         self.ensure_cursor_visible(self.active_window);
     }
 
+    pub(crate) fn record_register(
+        &mut self,
+        register: Option<char>,
+        text: String,
+        linewise: bool,
+        is_yank: bool,
+    ) {
+        self.registers
+            .record(register, text.clone(), linewise, is_yank);
+        if let Some(reg @ ('+' | '*')) = register {
+            let clipboard_text = if linewise && !text.ends_with('\n') {
+                format!("{text}\n")
+            } else {
+                text
+            };
+            self.pending_actions.push(EditorAction::ClipboardCopy {
+                register: reg,
+                text: clipboard_text,
+                linewise,
+            });
+        }
+    }
+
     pub(crate) fn paste(&mut self, before: bool, count: usize, _actions: &mut Vec<EditorAction>) {
         if !self.active_buffer().is_text() {
             self.notify(MessageLevel::Error, "E382: Cannot put in a terminal buffer");
             return;
         }
         let reg = self.input.register.take();
+        if let Some(system @ ('+' | '*')) = reg {
+            self.pending_actions.push(EditorAction::ClipboardPaste {
+                register: system,
+                before,
+                count: count.max(1),
+                visual: None,
+            });
+            return;
+        }
         let Some(content) = self.registers.read(reg) else {
             return;
         };
+        self.paste_content(before, count, content);
+    }
+
+    pub(crate) fn paste_content(
+        &mut self,
+        before: bool,
+        count: usize,
+        content: crate::registers::RegisterContent,
+    ) {
+        if !self.active_buffer().is_text() {
+            return;
+        }
         let count = count.max(1);
         let bid = self.active_buffer_id();
         let cursor = self.active_cursor();
@@ -307,6 +351,41 @@ impl Editor {
         self.ensure_cursor_visible(self.active_window);
     }
 
+    /// Apply text fetched asynchronously from the system clipboard.
+    pub fn apply_clipboard_paste(
+        &mut self,
+        register: char,
+        before: bool,
+        count: usize,
+        visual: Option<crate::VisualSelection>,
+        text: String,
+    ) {
+        if !self.active_buffer().is_text() {
+            self.notify(
+                MessageLevel::Error,
+                "E382: Cannot paste into a terminal buffer",
+            );
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let (linewise, content_text) = if let Some(stripped) = normalized.strip_suffix('\n') {
+            (true, stripped.to_string())
+        } else {
+            (false, normalized)
+        };
+        self.registers
+            .record(Some(register), content_text.clone(), linewise, false);
+        let content = crate::registers::RegisterContent {
+            text: content_text,
+            linewise,
+        };
+        if let Some(selection) = visual {
+            self.visual_paste_content(selection.kind, selection.anchor, selection.cursor, content);
+        } else {
+            self.paste_content(before, count, content);
+        }
+    }
+
     pub(crate) fn join_lines(&mut self, count: usize, with_space: bool) {
         let bid = self.active_buffer_id();
         let cursor = self.active_cursor();
@@ -387,7 +466,7 @@ impl Editor {
             buf.edit_range(start_off, end_off, "");
             buf.end_group();
         }
-        self.registers.record(reg, text, false, false);
+        self.record_register(reg, text, false, false);
         let c = {
             let buf = self.active_buffer();
             buf.clamp_normal(buf.cursor_at_offset(start_off))
@@ -422,7 +501,7 @@ impl Editor {
             buf.edit_range(start_off, end_off, "");
             buf.end_group();
         }
-        self.registers.record(reg, text, false, false);
+        self.record_register(reg, text, false, false);
         let c = {
             let buf = self.active_buffer();
             let len = buf.line_len(cursor.line);

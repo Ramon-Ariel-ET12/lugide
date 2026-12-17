@@ -1,14 +1,22 @@
+use lugide_clipboard::{ClipboardEvent, ClipboardManager};
 use lugide_config::{Config, ConfigRebuildResult};
 use lugide_core::{
-    Editor, EditorAction, EditorEvent, ExtensionActionRequest, ExtensionCommandInfo, Mode,
-    TerminalId,
+    Editor, EditorAction, EditorEvent, ExtensionActionRequest, ExtensionCommandInfo, FinderKind,
+    Mode, TerminalId, VisualSelection,
 };
 use lugide_extension_host::{ExtensionHost, ExtensionRegistration, HostEvent, HostRequest};
 use lugide_extension_sdk::{BufferInfo, EditorActionRequest, EditorState, Event, LogLevel};
+use lugide_finder::{
+    DirectoryProvider, FileProvider, FinderItem, FinderKind as FinderKindLib, FinderSession,
+    SearchProvider, StaticProvider,
+};
 use lugide_input::{format_keys, KeyCode, KeyEvent, MapMode, MappingEngine, Resolution};
 use lugide_terminal::{TerminalGeometry, TerminalManager, TerminalSpawnOptions};
-use lugide_tui::{GraphicsSupport, Overlay, RenderState, Renderer, TuiError, TuiEvent};
+use lugide_tui::{
+    FinderDisplay, FinderRow, GraphicsSupport, Overlay, RenderState, Renderer, TuiError, TuiEvent,
+};
 use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -36,10 +44,171 @@ struct ShellJob {
     rx: Receiver<String>,
 }
 
+struct FinderUi {
+    kind_label: &'static str,
+    session: FinderSession,
+    query: String,
+    selected: usize,
+}
+
+impl FinderUi {
+    fn new(kind: FinderKind, editor: &Editor) -> Self {
+        let cwd = editor.cwd().to_path_buf();
+        let (label, provider): (&'static str, Box<dyn SearchProvider>) = match kind {
+            FinderKind::Files => (
+                "files",
+                Box::new(
+                    FileProvider::new(cwd)
+                        .hidden(false)
+                        .respect_gitignore(true)
+                        .max_items(50_000),
+                ),
+            ),
+            FinderKind::Directories => (
+                "directories",
+                Box::new(
+                    DirectoryProvider::new(cwd)
+                        .hidden(false)
+                        .respect_gitignore(true)
+                        .max_items(20_000),
+                ),
+            ),
+            FinderKind::Buffers => {
+                let items: Vec<FinderItem> = editor
+                    .buffers()
+                    .iter()
+                    .filter(|buffer| buffer.terminal_id().is_none())
+                    .map(|buffer| {
+                        FinderItem::new(
+                            format!("buffer:{}", buffer.id()),
+                            buffer.display_name(),
+                            format!("buffer {}", buffer.id()),
+                            buffer.path().map(|path| path.to_path_buf()),
+                            FinderKindLib::Buffers,
+                        )
+                    })
+                    .collect();
+                (
+                    "buffers",
+                    Box::new(StaticProvider::for_kind(FinderKindLib::Buffers, items)),
+                )
+            }
+            FinderKind::Recent => {
+                let items: Vec<FinderItem> = editor
+                    .recent_files()
+                    .iter()
+                    .map(|path| {
+                        FinderItem::new(
+                            path.to_string_lossy(),
+                            path.display().to_string(),
+                            "recent file".to_string(),
+                            Some(path.clone()),
+                            FinderKindLib::Recent,
+                        )
+                    })
+                    .collect();
+                (
+                    "recent files",
+                    Box::new(StaticProvider::for_kind(FinderKindLib::Recent, items)),
+                )
+            }
+        };
+        Self {
+            kind_label: label,
+            session: FinderSession::new(provider),
+            query: String::new(),
+            selected: 0,
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        let changed = self.session.poll();
+        let len = self.session.results().len();
+        if len == 0 {
+            if self.selected != 0 {
+                self.selected = 0;
+                return true;
+            }
+        } else if self.selected >= len {
+            self.selected = len - 1;
+            return true;
+        }
+        changed
+    }
+
+    fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.selected = 0;
+        self.session.set_query(&self.query);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let len = self.session.results().len();
+        if len == 0 {
+            self.selected = 0;
+            return;
+        }
+        let current = self.selected.min(len - 1) as isize;
+        let next = (current + delta).rem_euclid(len as isize) as usize;
+        self.selected = next;
+    }
+
+    fn selected_item(&self) -> Option<FinderItem> {
+        self.session
+            .results()
+            .get(self.selected)
+            .map(|found| found.item.clone())
+    }
+
+    fn display(&self) -> FinderDisplay {
+        let rows = self
+            .session
+            .results()
+            .iter()
+            .map(|found| {
+                let subtitle = if found.item.subtitle.is_empty() {
+                    found
+                        .item
+                        .path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default()
+                } else {
+                    found.item.subtitle.clone()
+                };
+                FinderRow {
+                    title: found.item.title.clone(),
+                    subtitle,
+                    indices: found.indices.clone(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let selected = self.selected.min(rows.len().saturating_sub(1));
+        FinderDisplay {
+            query: self.query.clone(),
+            kind_label: self.kind_label.to_string(),
+            rows,
+            selected,
+            loading: self.session.is_loading(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingClipboardPaste {
+    register: char,
+    before: bool,
+    count: usize,
+    visual: Option<VisualSelection>,
+}
+
 struct App {
     editor: Editor,
     mappings: MappingEngine,
     terminals: TerminalManager,
+    clipboard: ClipboardManager,
+    pending_clipboard_pastes: HashMap<u64, PendingClipboardPaste>,
+    finder: Option<FinderUi>,
     host: ExtensionHost,
     overlay: Option<Overlay>,
     pending_pagers: VecDeque<Overlay>,
@@ -108,6 +277,7 @@ fn main() {
         .set_graphics_capabilities(graphics.terminal_capabilities());
     let result = run_loop(&mut app, &mut renderer, graphics);
 
+    app.clipboard.shutdown();
     app.host.shutdown();
     app.terminals.close_all();
     let _ = renderer.restore();
@@ -167,16 +337,39 @@ fn run_loop(
                     renderer.cell_pixel_size(),
                 );
             }
+            let finder_display = app.finder.as_ref().map(FinderUi::display);
+            let keyhints = if finder_display.is_none()
+                && app.overlay.is_none()
+                && app
+                    .editor
+                    .effective_options(app.editor.active_window_id())
+                    .keyhint
+                && !app.mappings.pending_keys().is_empty()
+            {
+                lugide_core::keyhints::compute_key_hints(
+                    app.mapping_mode(),
+                    app.mappings.pending_keys(),
+                    app.mappings.mappings(),
+                )
+            } else {
+                None
+            };
             let state = RenderState {
                 editor: &mut app.editor,
                 terminals: &app.terminals,
                 overlay: app.overlay.as_ref(),
+                finder: finder_display.as_ref(),
+                keyhints: keyhints.as_ref(),
                 graphics,
             };
             renderer.draw(state)?;
             dirty = false;
         }
-        let timeout = if app.terminals.has_pending() {
+        let finder_loading = app
+            .finder
+            .as_ref()
+            .is_some_and(|finder| finder.session.is_loading());
+        let timeout = if app.terminals.has_pending() || finder_loading {
             Duration::from_millis(5)
         } else {
             Duration::from_millis(30)
@@ -228,6 +421,9 @@ impl App {
             editor,
             mappings,
             terminals: TerminalManager::new(),
+            clipboard: ClipboardManager::detect(),
+            pending_clipboard_pastes: HashMap::new(),
+            finder: None,
             host,
             overlay: None,
             pending_pagers: VecDeque::new(),
@@ -546,6 +742,79 @@ impl App {
         }
     }
 
+    fn handle_finder_key(&mut self, key: KeyEvent) -> bool {
+        let Some(ui) = self.finder.as_mut() else {
+            return false;
+        };
+        let ctrl = key.modifiers.ctrl && !key.modifiers.alt;
+        if ctrl && matches!(key.code, KeyCode::Char('c' | '[')) {
+            self.finder = None;
+            return true;
+        }
+        if matches!(key.code, KeyCode::Esc) {
+            self.finder = None;
+            return true;
+        }
+        if ctrl {
+            match key.code {
+                KeyCode::Char('p') => {
+                    ui.move_selection(-1);
+                    return true;
+                }
+                KeyCode::Char('n') => {
+                    ui.move_selection(1);
+                    return true;
+                }
+                KeyCode::Char('u') => {
+                    ui.set_query(String::new());
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+        match key.code {
+            KeyCode::Enter => {
+                let item = ui.selected_item();
+                self.finder = None;
+                if let Some(item) = item {
+                    if item.kind == FinderKindLib::Buffers {
+                        if let Some(id) = item
+                            .id
+                            .strip_prefix("buffer:")
+                            .and_then(|raw| raw.parse::<usize>().ok())
+                        {
+                            if !self.editor.focus_buffer(id) {
+                                self.editor.notify(
+                                    lugide_core::MessageLevel::Error,
+                                    "Buffer no longer exists",
+                                );
+                            }
+                        }
+                    } else if let Some(path) = item.path {
+                        if let Err(err) = self.editor.open_path(&path) {
+                            self.editor.notify(lugide_core::MessageLevel::Error, err);
+                        }
+                    }
+                    self.drain_editor_events();
+                }
+            }
+            KeyCode::Up => ui.move_selection(-1),
+            KeyCode::Down | KeyCode::Tab => ui.move_selection(1),
+            KeyCode::Backspace => {
+                let mut query = ui.query.clone();
+                query.pop();
+                ui.set_query(query);
+            }
+            KeyCode::Char(ch) if !key.modifiers.alt => {
+                let mut query = ui.query.clone();
+                query.push(ch);
+                ui.set_query(query);
+            }
+            _ => {}
+        }
+        true
+    }
+
     fn mapping_mode(&self) -> MapMode {
         match self.editor.mode() {
             Mode::Normal => MapMode::Normal,
@@ -557,6 +826,9 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if self.finder.is_some() {
+            return self.handle_finder_key(key);
+        }
         if self.overlay.is_some() {
             self.handle_overlay_key(key);
             return true;
@@ -836,12 +1108,27 @@ impl App {
                             continue;
                         }
                     };
-                    if let Err(err) = self
-                        .mappings
-                        .set_mapping(map_mode, lhs_keys, rhs_keys, recursive)
+                    if let Err(err) =
+                        self.mappings
+                            .set_mapping(map_mode, lhs_keys.clone(), rhs_keys, recursive)
                     {
                         self.editor
                             .notify(lugide_core::MessageLevel::Error, err.to_string());
+                    } else {
+                        let lhs_display = format_keys(&lhs_keys);
+                        let conflicts =
+                            lugide_core::keyhints::find_mapping_conflicts(self.mappings.mappings());
+                        if let Some(conflict) = conflicts.into_iter().find(|conflict| {
+                            conflict.first == lhs_display || conflict.second == lhs_display
+                        }) {
+                            self.editor.notify(
+                                lugide_core::MessageLevel::Warning,
+                                format!(
+                                    "Mapping conflict: {} and {} ({})",
+                                    conflict.first, conflict.second, conflict.reason
+                                ),
+                            );
+                        }
                     }
                 }
                 EditorAction::RemoveMapping { mode, lhs } => {
@@ -866,14 +1153,82 @@ impl App {
                     }
                     None => self.mappings.clear_mappings(None),
                 },
+                EditorAction::OpenFinder { kind } => {
+                    self.finder = Some(FinderUi::new(kind, &self.editor));
+                }
+                EditorAction::ShowKeymaps => {
+                    let mut lines = Vec::new();
+                    let mut all: Vec<_> = self.mappings.mappings().to_vec();
+                    all.sort_by(|a, b| {
+                        map_mode_char(a.mode)
+                            .cmp(&map_mode_char(b.mode))
+                            .then_with(|| format_keys(&a.lhs).cmp(&format_keys(&b.lhs)))
+                    });
+                    for m in &all {
+                        let desc = m.description.clone().unwrap_or_else(|| format_keys(&m.rhs));
+                        lines.push(format!(
+                            "{}  {:<16} {}",
+                            map_mode_char(m.mode),
+                            format_keys(&m.lhs),
+                            desc
+                        ));
+                    }
+                    if lines.is_empty() {
+                        lines.push("No mappings defined.".to_string());
+                    }
+                    let overlay = Overlay::new(
+                        "Keymaps",
+                        format!("Mode  Keys             Description\n\n{}", lines.join("\n")),
+                    );
+                    if self.overlay.is_some() || !self.pending_pagers.is_empty() {
+                        self.pending_pagers.push_back(overlay);
+                    } else {
+                        self.overlay = Some(overlay);
+                    }
+                }
+                EditorAction::ClipboardCopy {
+                    register: _,
+                    text,
+                    linewise: _,
+                } => {
+                    if let Err(err) = self.clipboard.copy_async(text) {
+                        self.editor.notify(
+                            lugide_core::MessageLevel::Error,
+                            format!("Clipboard: {err}"),
+                        );
+                    }
+                }
+                EditorAction::ClipboardPaste {
+                    register,
+                    before,
+                    count,
+                    visual,
+                } => match self.clipboard.paste_async() {
+                    Ok(id) => {
+                        self.pending_clipboard_pastes.insert(
+                            id,
+                            PendingClipboardPaste {
+                                register,
+                                before,
+                                count,
+                                visual,
+                            },
+                        );
+                    }
+                    Err(err) => self.editor.notify(
+                        lugide_core::MessageLevel::Error,
+                        format!("Clipboard: {err}"),
+                    ),
+                },
                 EditorAction::ListMappings => {
                     let mut lines = Vec::new();
                     for m in self.mappings.mappings() {
+                        let rhs = m.description.clone().unwrap_or_else(|| format_keys(&m.rhs));
                         lines.push(format!(
                             "{}  {}   {}",
                             map_mode_char(m.mode),
                             format_keys(&m.lhs),
-                            format_keys(&m.rhs)
+                            rhs
                         ));
                     }
                     if lines.is_empty() {
@@ -892,6 +1247,53 @@ impl App {
 
     fn poll_background(&mut self) -> bool {
         let mut dirty = false;
+
+        if let Some(finder) = self.finder.as_mut() {
+            if finder.poll() {
+                dirty = true;
+            }
+        }
+
+        let clipboard_events = self.clipboard.poll();
+        if !clipboard_events.is_empty() {
+            dirty = true;
+        }
+        for event in clipboard_events {
+            match event {
+                ClipboardEvent::Osc52 { sequence, .. } => {
+                    let mut stdout = std::io::stdout();
+                    let _ = stdout.write_all(sequence.as_bytes());
+                    let _ = stdout.flush();
+                }
+                ClipboardEvent::CopyFinished {
+                    result: Err(err), ..
+                } => {
+                    self.editor.notify(
+                        lugide_core::MessageLevel::Error,
+                        format!("Clipboard: {err}"),
+                    );
+                }
+                ClipboardEvent::CopyFinished { result: Ok(()), .. } => {}
+                ClipboardEvent::PasteFinished { id, result, .. } => {
+                    let Some(pending) = self.pending_clipboard_pastes.remove(&id) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(text) => self.editor.apply_clipboard_paste(
+                            pending.register,
+                            pending.before,
+                            pending.count,
+                            pending.visual,
+                            text,
+                        ),
+                        Err(err) => self.editor.notify(
+                            lugide_core::MessageLevel::Error,
+                            format!("Clipboard: {err}"),
+                        ),
+                    }
+                }
+            }
+        }
 
         if self.poll_config_build() {
             dirty = true;
@@ -1224,10 +1626,13 @@ impl App {
                         continue;
                     }
                 };
-                if let Err(err) = self
-                    .mappings
-                    .set_mapping(mode, lhs.clone(), rhs, m.recursive)
-                {
+                if let Err(err) = self.mappings.set_mapping_with_description(
+                    mode,
+                    lhs.clone(),
+                    rhs,
+                    m.recursive,
+                    Some(format!("Extension: {}", reg.extension)),
+                ) {
                     self.editor.notify(
                         lugide_core::MessageLevel::Error,
                         format!("Extension '{}': {err}", reg.extension),
@@ -1431,6 +1836,76 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
         leader_keys.first().copied().unwrap_or(KeyEvent::char('\\')),
     ));
     let mut errors = Vec::new();
+
+    // Built-in LazyVim-inspired defaults. These are real mappings in the
+    // registry, shown by which-key hints and overridable by user config.
+    let builtin: &[(MapMode, &str, &str, &str)] = &[
+        (
+            MapMode::Normal,
+            "<Leader>ff",
+            ":FindFiles<CR>",
+            "Find files",
+        ),
+        (
+            MapMode::Normal,
+            "<Leader>fb",
+            ":FindBuffers<CR>",
+            "Find open buffers",
+        ),
+        (
+            MapMode::Normal,
+            "<Leader>fr",
+            ":FindRecent<CR>",
+            "Find recent files",
+        ),
+        (
+            MapMode::Normal,
+            "<Leader>fd",
+            ":FindDirectories<CR>",
+            "Find directories",
+        ),
+        (
+            MapMode::Normal,
+            "<Leader>e",
+            ":Directory<CR>",
+            "Open directory buffer",
+        ),
+        (
+            MapMode::Normal,
+            "<Leader>?",
+            ":Keymaps<CR>",
+            "Show available keymaps",
+        ),
+        (MapMode::Normal, "<Leader>w", ":w<CR>", "Save file"),
+        (MapMode::Normal, "<Leader>q", ":q<CR>", "Quit window"),
+        (
+            MapMode::Normal,
+            "<Leader>m",
+            ":Messages<CR>",
+            "Message history",
+        ),
+    ];
+    for (mode, lhs_spec, rhs_spec, description) in builtin {
+        let lhs = match mappings.parse_keys(lhs_spec) {
+            Ok(k) if !k.is_empty() => k,
+            Ok(_) => continue,
+            Err(err) => {
+                errors.push(format!("Invalid built-in mapping lhs '{lhs_spec}': {err}"));
+                continue;
+            }
+        };
+        let rhs = match mappings.parse_keys(rhs_spec) {
+            Ok(k) => k,
+            Err(err) => {
+                errors.push(format!("Invalid built-in mapping rhs '{rhs_spec}': {err}"));
+                continue;
+            }
+        };
+        if let Err(err) = mappings.set_builtin_mapping(*mode, lhs, rhs, false, *description) {
+            errors.push(err.to_string());
+        }
+    }
+
     for m in &config.mappings {
         let Some(mode) = parse_map_mode(&m.mode) else {
             errors.push(format!("Invalid mapping mode: {}", m.mode));
@@ -1454,7 +1929,18 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
                 continue;
             }
         };
-        if let Err(err) = mappings.set_mapping(mode, lhs, rhs, m.is_recursive()) {
+        let preserved_description = mappings
+            .mappings()
+            .iter()
+            .find(|existing| existing.mode == mode && existing.lhs == lhs && existing.rhs == rhs)
+            .and_then(|existing| existing.description.clone());
+        if let Err(err) = mappings.set_mapping_with_description(
+            mode,
+            lhs,
+            rhs,
+            m.is_recursive(),
+            preserved_description,
+        ) {
             errors.push(err.to_string());
         }
     }
@@ -1480,5 +1966,75 @@ fn map_mode_char(mode: MapMode) -> char {
         MapMode::Cmdline => 'c',
         MapMode::Insert => 'i',
         MapMode::Terminal => 't',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lugide_config::MappingConfig;
+
+    #[test]
+    fn default_leader_mappings_and_keyhints_come_from_registry() {
+        let config = Config::default();
+        let (mut engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+        let now = Instant::now();
+        let result = engine.resolve(MapMode::Normal, KeyEvent::char(' '), now);
+        assert_eq!(result, Resolution::Pending);
+        let hints = lugide_core::keyhints::compute_key_hints(
+            MapMode::Normal,
+            engine.pending_keys(),
+            engine.mappings(),
+        )
+        .expect("leader hints");
+        for expected in ["?", "f", "e", "w", "q", "m"] {
+            assert!(
+                hints.entries.iter().any(|entry| entry.next_key == expected),
+                "missing keyhint {expected}: {:?}",
+                hints.entries
+            );
+        }
+        let f_group = hints
+            .entries
+            .iter()
+            .find(|entry| entry.next_key == "f")
+            .unwrap();
+        assert!(f_group.group);
+        assert_eq!(f_group.description, "+find");
+
+        let result = engine.resolve(MapMode::Normal, KeyEvent::char('f'), now);
+        assert_eq!(result, Resolution::Pending);
+        let nested = lugide_core::keyhints::compute_key_hints(
+            MapMode::Normal,
+            engine.pending_keys(),
+            engine.mappings(),
+        )
+        .unwrap();
+        assert!(nested
+            .entries
+            .iter()
+            .any(|entry| entry.description == "Find files"));
+    }
+
+    #[test]
+    fn user_mapping_overrides_builtin_with_same_lhs() {
+        let mut config = Config::default();
+        config.mappings.push(MappingConfig {
+            mode: "normal".to_string(),
+            lhs: "<Leader>ff".to_string(),
+            rhs: ":echo custom<CR>".to_string(),
+            recursive: false,
+            noremap: None,
+        });
+        let (engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty());
+        let mapping = engine
+            .mappings()
+            .iter()
+            .find(|m| m.mode == MapMode::Normal && format_keys(&m.lhs) == "<Space>ff")
+            .expect("overridden mapping");
+        assert_eq!(format_keys(&mapping.rhs), ":echo<Space>custom<CR>");
+        assert!(!mapping.builtin);
     }
 }

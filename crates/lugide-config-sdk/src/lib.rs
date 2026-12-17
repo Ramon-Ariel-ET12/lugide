@@ -308,6 +308,20 @@ pub enum Action {
     Rebuild,
     /// Open help.
     Help,
+    /// Open the native file fuzzy finder.
+    FindFiles,
+    /// Open the native buffer fuzzy finder.
+    FindBuffers,
+    /// Open the native recent-files fuzzy finder.
+    FindRecent,
+    /// Open the native directories fuzzy finder.
+    FindDirectories,
+    /// Open an editable directory buffer for the current directory.
+    OpenDirectory,
+    /// Show message history.
+    Messages,
+    /// Show available keymaps.
+    Keymaps,
     /// Run an Ex command (a leading `:` is supplied automatically).
     Command(String),
     /// Emit an arbitrary key sequence.
@@ -336,6 +350,13 @@ impl Action {
             Action::OpenTerminal => ":terminal<CR>".to_string(),
             Action::Rebuild => ":LugideRebuild<CR>".to_string(),
             Action::Help => ":help<CR>".to_string(),
+            Action::FindFiles => ":FindFiles<CR>".to_string(),
+            Action::FindBuffers => ":FindBuffers<CR>".to_string(),
+            Action::FindRecent => ":FindRecent<CR>".to_string(),
+            Action::FindDirectories => ":FindDirectories<CR>".to_string(),
+            Action::OpenDirectory => ":Directory<CR>".to_string(),
+            Action::Messages => ":Messages<CR>".to_string(),
+            Action::Keymaps => ":Keymaps<CR>".to_string(),
             Action::Command(command) => format!(":<C-u>{command}<CR>"),
             Action::Keys(sequence) => sequence.as_str().to_string(),
         }
@@ -555,25 +576,33 @@ pub struct OptionsBuilder {
     scrolloff: usize,
     showmode: bool,
     ruler: bool,
+    syntax: bool,
+    foldenable: bool,
+    showmatch: bool,
+    keyhint: bool,
 }
 
 impl Default for OptionsBuilder {
     fn default() -> Self {
         Self {
-            number: false,
-            relativenumber: false,
-            ignorecase: false,
-            smartcase: false,
-            hlsearch: false,
+            number: true,
+            relativenumber: true,
+            ignorecase: true,
+            smartcase: true,
+            hlsearch: true,
             wrapscan: true,
             wrap: true,
-            tabstop: 8,
-            shiftwidth: 8,
-            expandtab: false,
-            autoindent: false,
-            scrolloff: 0,
+            tabstop: 4,
+            shiftwidth: 4,
+            expandtab: true,
+            autoindent: true,
+            scrolloff: 3,
             showmode: true,
             ruler: true,
+            syntax: true,
+            foldenable: true,
+            showmatch: true,
+            keyhint: true,
         }
     }
 }
@@ -663,6 +692,30 @@ impl OptionsBuilder {
         self
     }
 
+    /// Set `syntax` (Tree-sitter syntax highlighting).
+    pub fn syntax(&mut self, value: bool) -> &mut Self {
+        self.syntax = value;
+        self
+    }
+
+    /// Set `foldenable` (syntax-based folding).
+    pub fn foldenable(&mut self, value: bool) -> &mut Self {
+        self.foldenable = value;
+        self
+    }
+
+    /// Set `showmatch` (matching bracket highlight).
+    pub fn showmatch(&mut self, value: bool) -> &mut Self {
+        self.showmatch = value;
+        self
+    }
+
+    /// Set `keyhint` (which-key style mapping hints).
+    pub fn keyhint(&mut self, value: bool) -> &mut Self {
+        self.keyhint = value;
+        self
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if self.tabstop == 0 {
             return Err(ConfigError::invalid_option(
@@ -705,6 +758,14 @@ impl OptionsBuilder {
         output.push_str(bool_text(self.showmode));
         push_json_key(output, &mut first, "ruler");
         output.push_str(bool_text(self.ruler));
+        push_json_key(output, &mut first, "syntax");
+        output.push_str(bool_text(self.syntax));
+        push_json_key(output, &mut first, "foldenable");
+        output.push_str(bool_text(self.foldenable));
+        push_json_key(output, &mut first, "showmatch");
+        output.push_str(bool_text(self.showmatch));
+        push_json_key(output, &mut first, "keyhint");
+        output.push_str(bool_text(self.keyhint));
         output.push('}');
     }
 }
@@ -728,6 +789,10 @@ pub struct LocalOptionsBuilder {
     scrolloff: Option<usize>,
     showmode: Option<bool>,
     ruler: Option<bool>,
+    syntax: Option<bool>,
+    foldenable: Option<bool>,
+    showmatch: Option<bool>,
+    keyhint: Option<bool>,
 }
 
 impl LocalOptionsBuilder {
@@ -815,6 +880,30 @@ impl LocalOptionsBuilder {
         self
     }
 
+    /// Override `syntax`.
+    pub fn syntax(&mut self, value: bool) -> &mut Self {
+        self.syntax = Some(value);
+        self
+    }
+
+    /// Override `foldenable`.
+    pub fn foldenable(&mut self, value: bool) -> &mut Self {
+        self.foldenable = Some(value);
+        self
+    }
+
+    /// Override `showmatch`.
+    pub fn showmatch(&mut self, value: bool) -> &mut Self {
+        self.showmatch = Some(value);
+        self
+    }
+
+    /// Override `keyhint`.
+    pub fn keyhint(&mut self, value: bool) -> &mut Self {
+        self.keyhint = Some(value);
+        self
+    }
+
     /// True when no overrides were set.
     pub fn is_empty(&self) -> bool {
         self.number.is_none()
@@ -831,6 +920,10 @@ impl LocalOptionsBuilder {
             && self.scrolloff.is_none()
             && self.showmode.is_none()
             && self.ruler.is_none()
+            && self.syntax.is_none()
+            && self.foldenable.is_none()
+            && self.showmatch.is_none()
+            && self.keyhint.is_none()
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -903,6 +996,22 @@ impl LocalOptionsBuilder {
             push_json_key(output, &mut first, "ruler");
             output.push_str(bool_text(value));
         }
+        if let Some(value) = self.syntax {
+            push_json_key(output, &mut first, "syntax");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.foldenable {
+            push_json_key(output, &mut first, "foldenable");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.showmatch {
+            push_json_key(output, &mut first, "showmatch");
+            output.push_str(bool_text(value));
+        }
+        if let Some(value) = self.keyhint {
+            push_json_key(output, &mut first, "keyhint");
+            output.push_str(bool_text(value));
+        }
         output.push('}');
     }
 }
@@ -938,7 +1047,7 @@ impl ConfigBuilder {
     /// Create a builder populated with Lugide's default configuration.
     pub fn new() -> Self {
         Self {
-            leader: "\\".to_string(),
+            leader: "<Space>".to_string(),
             timeoutlen: 1000,
             extensions_dir: None,
             options: OptionsBuilder::default(),
@@ -1241,4 +1350,58 @@ pub mod prelude {
         api_version, run, Action, ConfigBuilder, ConfigError, Key, KeySequence,
         LocalOptionsBuilder, Mode, OptionsBuilder, CONFIG_API_VERSION, SUPPORTED_API_VERSION,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_emit_complete_productive_snapshot() {
+        let mut builder = ConfigBuilder::new();
+        builder.map(Mode::Normal, "<Leader>w", Action::Write);
+        assert!(builder.validate().is_ok());
+        let snapshot = builder.snapshot_json();
+        assert!(snapshot.contains("\"leader\":\"<Space>\""));
+        assert!(snapshot.contains("\"number\":true"));
+        assert!(snapshot.contains("\"relativenumber\":true"));
+        assert!(snapshot.contains("\"tabstop\":4"));
+        assert!(snapshot.contains("\"syntax\":true"));
+        assert!(snapshot.contains("\"foldenable\":true"));
+        assert!(snapshot.contains("\"showmatch\":true"));
+        assert!(snapshot.contains("\"keyhint\":true"));
+    }
+
+    #[test]
+    fn minimal_override_changes_only_requested_options() {
+        let mut builder = ConfigBuilder::new();
+        builder
+            .options()
+            .syntax(false)
+            .foldenable(false)
+            .showmatch(false)
+            .keyhint(false)
+            .tabstop(2);
+        builder.buffer_options().foldenable(false);
+        assert!(builder.validate().is_ok());
+        let snapshot = builder.snapshot_json();
+        assert!(snapshot.contains("\"tabstop\":2"));
+        assert!(snapshot.contains("\"syntax\":false"));
+        assert!(snapshot.contains("\"foldenable\":false"));
+        assert!(snapshot.contains("\"buffer_options\":{\"foldenable\":false}"));
+    }
+
+    #[test]
+    fn new_typed_actions_map_to_ex_commands() {
+        assert_eq!(Action::FindFiles.to_notation(), ":FindFiles<CR>");
+        assert_eq!(Action::FindBuffers.to_notation(), ":FindBuffers<CR>");
+        assert_eq!(Action::FindRecent.to_notation(), ":FindRecent<CR>");
+        assert_eq!(
+            Action::FindDirectories.to_notation(),
+            ":FindDirectories<CR>"
+        );
+        assert_eq!(Action::OpenDirectory.to_notation(), ":Directory<CR>");
+        assert_eq!(Action::Messages.to_notation(), ":Messages<CR>");
+        assert_eq!(Action::Keymaps.to_notation(), ":Keymaps<CR>");
+    }
 }

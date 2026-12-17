@@ -257,8 +257,50 @@ impl Editor {
     }
 
     pub(crate) fn insert_char(&mut self, ch: char) {
-        let cursor = self.active_cursor();
+        if self.multicursor.active() && self.multicursor_insert_text(&ch.to_string()) {
+            return;
+        }
+        let opts = self.active_options();
+        let mut cursor = self.active_cursor();
         let bid = self.active_buffer_id();
+        // Smart dedent: typing a closing bracket on a whitespace-only line
+        // removes one indentation level before inserting the bracket.
+        if opts.autoindent && matches!(ch, '}' | ')' | ']') && cursor.col > 0 {
+            let chars = self.active_buffer().line_chars(cursor.line);
+            let only_ws = chars
+                .iter()
+                .take(cursor.col)
+                .all(|c| *c == ' ' || *c == '\t');
+            if only_ws {
+                let width = if opts.shiftwidth > 0 {
+                    opts.shiftwidth
+                } else {
+                    opts.tabstop.max(1)
+                };
+                let mut remove = 0usize;
+                if opts.expandtab {
+                    let spaces = chars.iter().rev().take_while(|c| **c == ' ').count();
+                    remove = spaces.min(width);
+                } else if chars.get(cursor.col - 1) == Some(&'\t') {
+                    remove = 1;
+                }
+                if remove > 0 {
+                    let start = self
+                        .active_buffer()
+                        .char_offset(cursor.line, cursor.col - remove);
+                    let end = self.active_buffer().char_offset(cursor.line, cursor.col);
+                    if let Some(buf) = self.buffer_mut(bid) {
+                        buf.begin_group();
+                        buf.edit_range(start, end, "");
+                    }
+                    cursor.col -= remove;
+                    if let Some(w) = self.window_mut(self.active_window) {
+                        w.cursor = cursor;
+                        w.desired_col = None;
+                    }
+                }
+            }
+        }
         let off = self.active_buffer().char_offset(cursor.line, cursor.col);
         if let Some(buf) = self.buffer_mut(bid) {
             buf.begin_group();
@@ -275,6 +317,9 @@ impl Editor {
     }
 
     pub(crate) fn insert_newline(&mut self) {
+        if self.multicursor.active() && self.multicursor_insert_text("\n") {
+            return;
+        }
         let cursor = self.active_cursor();
         let bid = self.active_buffer_id();
         let opts = self.active_options();
@@ -288,7 +333,26 @@ impl Editor {
                 while n < chars.len() && n < cursor.col && (chars[n] == ' ' || chars[n] == '\t') {
                     n += 1;
                 }
-                chars[..n].iter().collect::<String>()
+                let mut indent: String = chars[..n].iter().collect();
+                let before_end: String = chars[..cursor.col.min(chars.len())].iter().collect();
+                let before_trimmed = before_end.trim_end();
+                let opens_block = before_trimmed.ends_with('{')
+                    || before_trimmed.ends_with('[')
+                    || before_trimmed.ends_with('(')
+                    || (before_trimmed.ends_with(':') && !before_trimmed.ends_with("::"));
+                if opens_block {
+                    let width = if opts.shiftwidth > 0 {
+                        opts.shiftwidth
+                    } else {
+                        opts.tabstop.max(1)
+                    };
+                    if opts.expandtab {
+                        indent.push_str(&" ".repeat(width));
+                    } else {
+                        indent.push('\t');
+                    }
+                }
+                indent
             } else {
                 String::new()
             };
@@ -318,6 +382,22 @@ impl Editor {
     }
 
     pub(crate) fn insert_tab(&mut self) {
+        if self.multicursor.active() {
+            let opts = self.active_options();
+            let text = if opts.expandtab {
+                let width = if opts.shiftwidth > 0 {
+                    opts.shiftwidth
+                } else {
+                    opts.tabstop.max(1)
+                };
+                " ".repeat(width)
+            } else {
+                "\t".to_string()
+            };
+            if self.multicursor_insert_text(&text) {
+                return;
+            }
+        }
         let opts = self.active_options();
         let text = if opts.expandtab {
             let width = if opts.shiftwidth > 0 {
@@ -348,6 +428,9 @@ impl Editor {
     }
 
     fn insert_backspace(&mut self) {
+        if self.multicursor.active() && self.multicursor_delete(false) {
+            return;
+        }
         let cursor = self.active_cursor();
         let bid = self.active_buffer_id();
         if cursor.col > 0 {
@@ -391,6 +474,9 @@ impl Editor {
     }
 
     fn insert_delete(&mut self) {
+        if self.multicursor.active() && self.multicursor_delete(true) {
+            return;
+        }
         let cursor = self.active_cursor();
         let bid = self.active_buffer_id();
         let line_len = self.active_buffer().line_len(cursor.line);
@@ -528,6 +614,10 @@ impl Editor {
     }
 
     fn insert_move_up(&mut self) {
+        if self.active_options().wrap && self.active_buffer().is_text() {
+            self.move_visual_vertical(-1);
+            return;
+        }
         let cursor = self.active_cursor();
         if cursor.line == 0 {
             return;
@@ -544,6 +634,10 @@ impl Editor {
     }
 
     fn insert_move_down(&mut self) {
+        if self.active_options().wrap && self.active_buffer().is_text() {
+            self.move_visual_vertical(1);
+            return;
+        }
         let cursor = self.active_cursor();
         let last = self.active_buffer().line_count().saturating_sub(1);
         if cursor.line >= last {

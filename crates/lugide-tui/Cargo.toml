@@ -9,6 +9,7 @@ lugide-input.workspace = true
 lugide-core.workspace = true
 lugide-terminal.workspace = true
 lugide-config.workspace = true
+lugide-syntax.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 unicode-width.workspace = true

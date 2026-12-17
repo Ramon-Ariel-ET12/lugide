@@ -1,207 +1,190 @@
 # Known limitations and differences from Neovim
 
-Lugide implements a practical vanilla editing experience inspired by Neovim's
-documented behavior. It is not a complete Neovim implementation and does not
-use Neovim source code. The following are the main intentional differences and
+Lugide provides a practical, polished vanilla editing experience with a
+built-in default setup. It is not a complete Neovim implementation and does not
+use Neovim source code. The following are the intentional boundaries and known
 limitations of the current milestone.
 
 ## Editing engine
 
-- Marks (`'a`, `'<`, `'>` jumps), macros (`q`/`@`), abbreviations, folding,
-  tab pages, `g`-prefixed variants beyond `gg`/`gJ`, sentence motions, `%`
-  bracket matching, and `>>`/`<<` indentation operators are not implemented.
+- Marks (`'a`, `'<`, `'>` jumps), abbreviations, manual folds (`zf`), tab pages,
+  `g`-prefixed variants beyond `gg`/`gj`/`gk`/`J`, sentence motions, `%`
+  bracket jumping, and `>>`/`<<` indent operators are not implemented.
+  Matching bracket highlighting is visual only (`showmatch`).
 - Visual block `I`/`A` multi-line insert is not implemented. Visual block `c`
-  replaces the deleted block with typed text on all selected lines. Block
-  delete/change operate per line, but yanked block text is stored as
-  characterwise lines joined by newlines (there is no separate blockwise
-  register type), so pasting it inserts text rather than a rectangle.
+  replaces the deleted block with typed text per line; yanked block text is
+  stored as characterwise lines joined by newlines, with no separate blockwise
+  register type.
 - `gv` reselection, `U` line undo, and numbered-register history shifting
   (`"1`..`"9`) are not implemented. Named registers `a`-`z`/`A`-`Z`, `"0`,
-  unnamed, and `_` black hole work; `+`/`*` behave as the unnamed register
-  (no system clipboard integration).
+  unnamed, and `_` black hole work; `+`/`*` integrate with the system clipboard.
 - Dot repeat replays the last Normal/Insert change key sequence (including
-  operator+text, visual operators, paste, `r`, `R`, `J`). Ex `:s` commands and
-  undo/redo are not themselves recorded as dot changes.
-- Undo is a linear group stack (not a tree), is not persisted to disk, and uses
-  per-change deltas rather than whole-file snapshots. Saving during an open
-  Insert group seals that group so later edits are tracked as modified.
-- Vertical motions and `j`/`k` work on logical lines; wrapped display lines are
-  rendered but `gj`/`gk` display-line motions are not implemented. `H`/`M`/`L`
-  and half-page scrolling use the logical viewport.
-- Insert-mode count repetition covers `i`/`I`/`a`/`A`; `o`/`O` counts open
-  multiple lines without repeating the typed text on each line.
+  operator+text, visual operators, paste, `r`, `R`, `J`). Ex `:s` commands,
+  undo/redo, and macro playback (`@`) are not themselves recorded as dot
+  changes.
+- Undo is a linear group stack (not a tree), is not persisted, and uses
+  per-change deltas. Saving during an open Insert group seals that group.
+  Macro playback forms one undo transaction per buffer.
 - Replace mode (`R`) tracks overwritten single-line characters for Backspace;
   cross-line replacement/backspace restoration is simplified.
-- `:s` replacement escapes and patterns use explicit limits: the pattern
-  language is Rust `regex` syntax (see below), and `:s` ranges support numbers,
-  `.`, `$`, `%`, pairs, and `'<,'>`. `:s` with no pattern repeats the last
-  search pattern, not a separate last-substitute pattern. The `c` confirm flow
-  supports `y`, `n`, `a`, `q`, `l`, and `Esc`; count flags (`n`, `e`, `p`) and
-  `:&`/`:&&`/`g&` are not implemented.
-- Only one tab page exists (splits and windows are fully supported).
-- Recursive mapping expansion is mode-aware for RHS sequences that enter Ex
-  command-line (`:...`): the command text is kept literal so Normal-mode
-  mappings cannot corrupt it. Other cross-mode recursive RHS expansions are
-  expanded in the source mode.
+- `:s` uses Rust `regex` syntax with the documented range/flag/replacement
+  subset. Backreferences/look-around/Vim magic atoms/multiline `\n` matching
+  are not supported; `:s` flags `n`/`e`/`p`, `:&`, and `g&` are absent.
+- Smart indentation is line-oriented (copies leading whitespace, adds one level
+  after `{`/`[`/`(`/`:`, dedents a closing bracket at line start); it is not a
+  language-server or grammar-specific formatter.
+- Only one tab page exists (splits/windows are fully supported).
+- Recursive mappings whose RHS enters Ex (`:...`) keep command text literal.
+  Other cross-mode recursive RHS expansions expand in the source mode.
 
-## Regular expressions
+## Syntax and folding (Tree-sitter)
 
-Search and substitution use Rust's `regex` crate instead of Vim's regex
-engine. This is a clean-room, isolated compatibility layer:
+- Bundled grammars cover Rust, JavaScript, TypeScript/TSX, Python, C, C++, Go,
+  JSON, TOML, Markdown, Bash, HTML, CSS, and YAML. Unknown languages are Plain
+  Text.
+- Syntax parsing runs incrementally on the editing thread; there is no
+  background parse worker. Files larger than 2 MiB skip syntax highlighting and
+  folding to stay responsive.
+- Nested grammars (embedded languages in Markdown/HTML/etc.) use the outer
+  grammar only.
+- Folds are syntax-node based; manual folds, fold-level options, and fold
+  persistence across sessions are not implemented. Closed folds render a
+  placeholder row and hidden lines are skipped by vertical motion. Folding is
+  tracked per buffer and stale fold starts are dropped after edits.
+- Highlight capture names map to a fixed set of terminal styles; there are no
+  user-defined highlight groups/themes or 24-bit theme configuration yet.
 
-- Supported: literals, `.`, character classes, `^`/`$` per line, `*`, `+`,
-  `?`, `{n,m}`, groups, alternation, `(?i)` inline flags, Unicode classes,
-  `\s`, `\d`, `\w`.
-- Vim-style `\<` and `\>` are translated to word boundaries; `\c`/`\C` are
-  translated to case flags; `ignorecase` and `smartcase` apply to `/` and `:s`;
-  smartcase is not applied to `*`/`#` (ignorecase still is), matching
-  documented Nvim behavior.
-- Not supported: backreferences in patterns, look-around, Vim magic/very-magic
-  (`\v`, `\m`, `\M`, `\V`) semantics, `\zs`/`\ze`, Vim position atoms,
-  multi-line `\n` matching, and Vim-specific character classes. `^`/`$` match
-  per line.
+## Directory buffers
 
-## Buffers and files
+- Directory text is one line per entry; metadata is shown on the status line,
+  not as editable columns. Sort order is fixed (directories, files, symlinks,
+  case-insensitive name).
+- Only UTF-8 entry names are displayed; invalid-UTF-8 names are skipped.
+- Symlink creation from the directory buffer is unsupported (symlinks can be
+  listed, opened, renamed, copied as links, and safely deleted).
+- Operations validate fully and roll back ordinary failures, but are not
+  atomic against simultaneous external filesystem changes; external changes
+  require `R` to refresh.
+- Recursive directory deletion is allowed only through `:write` confirmation
+  (or `:write!`) and never follows symlinks.
+- Copying uses `:DirectoryCopy <destination>` rather than a line-duplication
+  syntax.
 
-- Only UTF-8 files are supported. Invalid UTF-8, NUL bytes, and CR-only line
-  endings are rejected with an error instead of being converted. LF and CRLF
-  files are preserved on save, including whether a trailing newline was
-  present; edits normalize CR/CRLF to LF internally and CRLF conversion never
-  doubles existing CR characters.
-- Buffers stay loaded when hidden (like `hidden` enabled). Closing a window for
-  a modified buffer that would otherwise be hidden or quitting with unsaved
-  buffers requires `!`.
-- `:w {file}` writes to the given path without renaming a buffer that already
-  has a file name and does not clear its modified flag; an unnamed buffer
-  adopts the written path. Writing over a different existing symlink or file
-  requires `!`.
-- Saving is atomic per file: a unique temporary file is created in the
-  destination directory (`O_EXCL`), fully written/flushed/fsynced, given the
-  existing file's permission bits, and atomically renamed over the destination,
-  followed by best-effort parent-directory fsync. Temporary files are cleaned up
-  on recoverable failures. This is not a multi-file transaction.
-- Symlinks are written through (including dangling symlink targets) and are
-  never replaced by regular files. Directory targets, special files, and
-  symlink loops are rejected.
-- Existing file permissions (mode bits) are preserved; ownership is preserved
-  only for same-user replacement, and extended attributes/ACLs are not copied.
-  Read-only files fail without `!` and can be overwritten with `:w!` when the
-  directory permits the atomic rename.
-- Concurrent external modification is detected using a file stamp captured at
-  read/save (length, mtime, and Unix dev/ino). A changed or missing target is
-  refused unless `!` forces the write. Changes made between the final check and
-  rename are still subject to the platform's atomic rename semantics.
-- Loading a file is synchronous on the UI path and has no hard file-size cap;
-  extremely large files can still cause a startup/save delay.
+## Fuzzy finder
+
+- Files/directories respect `.gitignore` and exclude hidden files by default;
+  there is no finder toggle for hidden files, no live preview pane, and no
+  frecency scoring (recent files preserve session open order).
+- Results are capped (top 200 displayed; traversal caps 50,000 files / 20,000
+  directories).
+- Search providers are exposed through the public `lugide-finder` Rust API, but
+  extension worker RPC does not yet allow extensions to register providers.
+- Recent files are in-memory for the session (max 100) and not persisted.
+
+## Macros
+
+- Macro registers are in-memory for the session; lowercase `a`-`z` registers
+  only; max 10,000 keys per macro; recursion depth capped at 32 and rejected
+  with `E223`. `q` stops recording only in a clean Normal state.
+
+## Clipboard
+
+- Native clipboard uses `arboard` (Wayland/X11/macOS/Windows APIs) on a worker
+  thread; headless/SSH sessions use OSC 52 copy fallback. OSC 52 paste is not
+  supported and reports an explicit error.
+- `+`/`*` work with Normal/Visual yank/delete/put. Insert-mode `Ctrl-R +` is not
+  wired through the async system clipboard path.
+- No automatic clipboard sync of unnamed yanks (Neovim `clipboard=unnamed` is
+  not implemented); use `"+`/`"*` explicitly.
+- Native clipboard was compile-verified and mock-tested on Linux; interactive
+  native clipboard behavior on Windows/macOS was not tested in this
+  environment. System clipboard text has no linewise metadata beyond trailing
+  newline detection.
+
+## Multicursor
+
+- Multicursor is intentionally scoped and reliable: Normal `Ctrl-N` selects the
+  next whole-word occurrence under the cursor, `Ctrl-P` removes the last, and
+  Insert mode (text, Enter, Tab, Backspace, Delete) edits all cursors/selections
+  transactionally in one undo group.
+- Arbitrary per-cursor motions/selections, Visual-mode multicursor, regex or
+  multi-line selection patterns, and simultaneous Replace-mode editing are not
+  implemented. Unrelated Normal commands clear the multicursor session.
+
+## UI, notifications, wrapping
+
+- UI is terminal-only: statusline, line-number/relative-number gutter,
+  command/message row, search/visual/syntax/bracket/match highlights, popup
+  overlays for finder/keyhints/help/messages/shell/build output. There are no
+  signs, `statusline` expressions, custom colorschemes, or persistent themes.
+- Wrapping-aware movement covers Normal/Visual `j`/`k`/arrows, `gj`/`gk`,
+  `Ctrl-D`/`Ctrl-U`, PageUp/PageDown, and Insert arrow keys. `H`/`M`/`L` and
+  half-page scrolling still use logical lines for viewport positioning where
+  wrapped folds are collapsed. Smooth scrolling animations are not implemented.
+- Which-key hints show next-key groups/descriptions from the real registry;
+  custom arbitrary grouping trees and `<expr>` conditions are not supported.
+- Message history is in-memory (500 entries), coalesces consecutive identical
+  messages, and is not persisted. The status row shows the latest message;
+  history preserves earlier errors.
+- Word wrapping uses grapheme/Unicode width; combining-mark cursor placement is
+  approximate because the buffer model indexes Unicode scalar values.
 
 ## Configuration
 
-- Persistent configuration is a native Rust project compiled by Cargo; TOML,
-  YAML, JSON, Lua, and Vimscript are not active configuration languages. The
-  internal versioned JSON snapshot is generated/validated automatically and is
-  not a user-facing configuration format.
-- `:LugideConfigInit` creates a starter project; `:LugideMigrateConfig` converts
-  the previously supported TOML schema once. A legacy `config.toml` is never
-  read or deleted automatically; Lugide emits a startup warning while it exists.
-- The configuration SDK source is installed into the managed
-  `$XDG_CONFIG_HOME/lugide/sdk/lugide-config-sdk` directory and referenced by a
-  relative path from the user project. It is std-only so builds do not need
-  network access, but Cargo and a Rust toolchain are required to compile
-  configuration.
-- Configuration compilation and execution happen in background threads with
-  timeouts (120 s build, 10 s run), process-group termination on timeout, and
-  bounded incremental output capture. A failed or invalid build preserves the
-  last valid snapshot and active configuration. During `:LugideRebuild` the new
-  snapshot is staged as a candidate and committed only after configuration and
-  extension activation both succeed; a failed extension build discards the
-  candidate so the previous snapshot remains active on disk too. The app's
-  config build thread itself cannot be cancelled mid-compile on editor exit and
-  may outlive a quit during a build (its cargo process group is still killed on
-  timeout).
-- Configuration options are limited to the 14 documented options plus leader,
-  timeout, extension workspace path, mappings, and buffer/window local option
-  defaults. Runtime `:setlocal` overrides are session-local and cleared when a
-  new configuration is activated.
-- Rebuilding configuration replaces runtime `:map` customizations with the
-  project mappings plus active extension mappings.
-
-## UI and options
-
-- UI is terminal-only with a simple status line, line-number/relative-number
-  gutter, command/message row, search and visual highlighting, and a scrollable
-  pager overlay for help, shell output, mappings, and build errors.
-- `incsearch` (incremental search highlighting while typing), `laststatus`,
-  `cmdheight`, `statusline` expressions, signs, and syntax highlighting are not
-  implemented. Colors use the terminal's defaults plus simple fixed highlight
-  styles.
-- Option list is the documented set in [Configuration](CONFIGURATION.md); other
-  Vim options are unknown. `:set` supports `name`, `noname`, `invname`, `name!`,
-  `name?`, and `name=value` (no `+=`/`-=`/`&` reset); `:set` with no arguments
-  lists changed options.
-- There is no `:messages` history; the bottom row shows the most recent
-  message.
+- Persistent configuration is a native Rust Cargo project; TOML/YAML/JSON/Lua/
+  Vimscript are inactive configuration formats. Legacy `config.toml` is never
+  read or deleted; `:LugideMigrateConfig` converts it once.
+- The SDK is std-only and materialized under `$XDG_CONFIG_HOME/lugide/sdk/`;
+  Cargo and a Rust toolchain are required to build configuration. Compilation is
+  bounded (120 s build, 10 s run, process-group termination, bounded output) and
+  failed builds preserve the previous snapshot/active config. The app's build
+  thread itself cannot be cancelled mid-compile on quit and may outlive exit
+  until timeout.
+- Options are limited to the 18 documented options plus leader, timeout,
+  extensions_dir, mappings, and buffer/window local defaults. Runtime
+  `:setlocal` overrides clear when a new configuration is applied. Rebuilding
+  replaces runtime `:map` customizations with project mapping plus active
+  extension registrations.
+- Configuration errors are reported in the message row and build overlay with
+  the previous config preserved.
 
 ## Terminal and graphics
 
 - Terminal emulation uses `vt100` (VT/xterm core, scrollback, alternate screen,
-  colors, cursor state) rather than a full libghostty frontend. Advanced VT
-  sequences, mouse reporting, and OSC requests beyond title/graphics are
-  ignored.
-- Terminal sessions are capped at 16. Each session has a 1 MiB output queue
-  (the PTY reader blocks on backpressure rather than dropping bytes), a 256 KiB
-  input queue with explicit backpressure errors, and 10,000 lines of
-  scrollback. Per-poll drainage is bounded and fair across sessions.
-- Graphics capture is bounded: 1 MiB pending escape-sequence buffer, 8 MiB per
-  image, 32 MiB per session, 64 images, 4096 placements, 8 MiB encoded chunked
-  transmission, and at most 128 terminal responses per processed chunk.
-  Unterminated oversized APC/OSC sequences are discarded to their terminator
-  instead of being passed into `vt100`. Capability replies are filtered during
-  detection plus a bounded 750 ms post-detection window; replies arriving after
-  that window are outside the protocol's bounded deadline.
-- Kitty Unicode placeholder placement (`U=1`) is not forwarded; `U=1` requests
-  receive `ENOTSUPPORTED` and feature queries do not advertise it. Animation
-  frames (`a=f`/`a=a`/`a=c`), shared-memory transfer (`t=s`), and symlinked
-  file-medium images are not supported. Compressed PNG (`f=100,o=z`) cannot be
-  safely re-encoded without the original `S` size and is skipped.
-- Placements are anchored to screen cells and do not re-scroll with content;
-  images are hidden while browsing scrollback. Pane clipping crops the source
-  rectangle proportionally only when cell extents are known from explicit
-  `c`/`r` or real host cell pixel geometry; otherwise the outer terminal uses
-  the image's natural size and it can extend past a split pane. When host cell
-  pixel size is unknown, pixel geometry remains unknown (0).
-- Kitty graphics requires a verified host query. Inside tmux, graphics only
-  work when tmux's own `allow-passthrough` is enabled on the window/pane and the
-  outer terminal supports the protocol; otherwise encrypted probe failure leaves
-  Lugide in a safe text-only fallback with `ENOTSUPPORTED` replies to children.
-  Lugide never modifies the user's tmux configuration.
-- iTerm2 inline images are enabled only from the terminal environment hint
-  outside tmux (the protocol has no active capability query), are limited to
-  PNG payloads with discoverable dimensions, and rely on redraw for removal
-  because there is no per-image deletion escape.
-- `:!command` runs asynchronously and shows output in a dismissible overlay;
-  shell `:read !cmd`/`:write !cmd` piping is not implemented.
+  colors, cursor state), not a full libghostty frontend. Advanced sequences,
+  mouse reporting, and OSC requests beyond title/graphics/query responses are
+  ignored. Terminal sessions are capped at 16 with 1 MiB output/256 KiB input
+  bounded queues, fair polling budgets, 10,000-line scrollback, process-tree
+  shutdown, and bounded query responses.
+- Host-terminal graphics forwarding supports Kitty (PNG/raw, chunks, source
+  rects, placements, deletions, quiet/ACK rules) and basic iTerm2 PNG inline
+  images; tmux passthrough is used only when a wrapped capability probe
+  succeeds. Lugide never selects/launches/configures a terminal emulator and
+  never spoofs identity variables.
+- Kitty `U=1` Unicode placeholders, animation frames, shared-memory transfer,
+  compressed PNG forwarding (`f=100,o=z`), and trymux/file-medium symlinks are
+  unsupported. Placements do not re-scroll with content and pane clipping can
+  fall back to natural image size when cell pixel geometry is unknown. Replies
+  arriving after the bounded detection + 750 ms drain window are outside reply
+  filtering.
 
 ## Extensions
 
 - Extensions are trusted local Rust binaries with full user permissions; there
-  is no sandbox.
-- The protocol is bounded, version-negotiated JSON-RPC over stdin/stdout; native
-  Rust trait objects are not shared across the process boundary. Messages are
-  capped at 1 MiB, outbound/inbound queues are bounded, and oversized/malformed
-  data is handled without freezing the editor.
-- Extension build/reload is transactional at generation level: candidate workers
-  initialize while old workers remain active; any initialization failure
-  preserves the previous extension environment and configuration.
-- Extensions can register commands, mappings, and event subscriptions, read
-  editor/buffer state, apply edits to the active buffer, show notifications, and
-  request a small set of editor actions. They cannot arbitrarily drive
-  Normal/Insert key handling or create new editor primitives outside that API.
-- `Extension::setup` runs before the initialize response is sent; use it for
-  registration/subscription only. `buffer_text()`, `apply_edits()`, and
-  `request_action()` calls made during `setup` receive an error.
+  is no sandbox. Protocol is bounded/version-negotiated JSON-RPC over
+  stdin/stdout with transactional candidate generation rollback.
+- Extensions can register commands/mappings and subscribe to editor/buffer
+  events, read/apply buffer edits, notify, and request a small action set.
+  `setup` is registration-only. Extension search-provider registration and
+  richer editor-context actions are future public-API work.
+- `:!command` output is shown in a dismissible overlay; `:read !cmd` /
+  `:write !cmd` piping is not implemented.
 
 ## Validation scope
 
-Lugide is validated with compilation, formatting, Clippy at deny-warnings level,
-and interactive terminal checks (tmux-driven QA and direct Kitty graphics
-testing). It has no bundled automated test suite by design.
+Validation uses `cargo test --workspace` (unit/integration tests in syntax,
+fs, finder, clipboard, core, config, SDK, app mapping registry), `cargo fmt
+--check`, `cargo clippy --workspace --all-targets --all-features -- -D
+warnings`, `cargo build --release`, and tmux-driven end-to-end checks. Native
+graphics forwarding was verified interactively in Kitty and tmux; text capture
+alone cannot prove graphical rendering.
