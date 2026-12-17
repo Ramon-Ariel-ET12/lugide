@@ -1,0 +1,1 @@
+//! lugide-clipboard crate.

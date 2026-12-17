@@ -12,6 +12,10 @@ members = [
     "crates/lugide-tui",
     "crates/lugide-extension-sdk",
     "crates/lugide-extension-host",
+    "crates/lugide-syntax",
+    "crates/lugide-fs",
+    "crates/lugide-finder",
+    "crates/lugide-clipboard",
 ]
 exclude = ["examples/extensions"]
 
@@ -30,6 +34,10 @@ lugide-terminal = { path = "crates/lugide-terminal" }
 lugide-tui = { path = "crates/lugide-tui" }
 lugide-extension-sdk = { path = "crates/lugide-extension-sdk" }
 lugide-extension-host = { path = "crates/lugide-extension-host" }
+lugide-syntax = { path = "crates/lugide-syntax" }
+lugide-fs = { path = "crates/lugide-fs" }
+lugide-finder = { path = "crates/lugide-finder" }
+lugide-clipboard = { path = "crates/lugide-clipboard" }
 
 ropey = "1.6"
 ratatui = "0.30"
