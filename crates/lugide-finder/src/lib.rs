@@ -8,11 +8,13 @@
 //! on its own latest-wins worker.
 
 mod engine;
+mod path_format;
 mod preview;
 mod provider;
 mod session;
 mod types;
 
+pub use path_format::{format_path, home_dir_from_env, PathFormatContext};
 pub use preview::{
     load_preview, PreviewDocument, PreviewHighlight, PreviewLine, PreviewRequest, PreviewSession,
     PreviewStatus, DEFAULT_PREVIEW_CONTEXT_LINES, DEFAULT_PREVIEW_MAX_BYTES,

@@ -20,6 +20,10 @@ struct SharedState {
     /// Cancellation flag for the in-flight query (set when the query changes
     /// or the session closes). Query-driven providers check this frequently.
     query_cancel: Option<Arc<AtomicBool>>,
+    /// Query that produced the currently published results.
+    published_query: String,
+    /// Structured provider error for the latest query (e.g. invalid regex).
+    query_error: Option<String>,
 }
 
 /// Asynchronous fuzzy-finder session. `new` returns immediately; collection and
@@ -32,6 +36,8 @@ pub struct FinderSession {
     worker: Option<JoinHandle<()>>,
     results: Vec<FinderMatch>,
     seen_version: u64,
+    results_query: String,
+    query_error: Option<String>,
 }
 
 /// Alias for callers that prefer the shorter name.
@@ -53,6 +59,8 @@ impl FinderSession {
                 loading: true,
                 canceled: false,
                 query_cancel: None,
+                published_query: String::new(),
+                query_error: None,
             }),
             Condvar::new(),
         ));
@@ -70,6 +78,8 @@ impl FinderSession {
             worker: Some(worker),
             results: Vec::new(),
             seen_version: 0,
+            results_query: String::new(),
+            query_error: None,
         }
     }
 
@@ -94,6 +104,7 @@ impl FinderSession {
         state.query.push_str(query);
         state.generation = state.generation.wrapping_add(1);
         state.loading = true;
+        state.query_error = None;
         state.version = state.version.wrapping_add(1);
         condition.notify_all();
     }
@@ -105,6 +116,8 @@ impl FinderSession {
         let state = lock.lock().unwrap_or_else(|err| err.into_inner());
         if state.version != self.seen_version {
             self.results = state.results.clone();
+            self.results_query = state.published_query.clone();
+            self.query_error = state.query_error.clone();
             self.seen_version = state.version;
             true
         } else {
@@ -114,6 +127,20 @@ impl FinderSession {
 
     pub fn results(&self) -> &[FinderMatch] {
         &self.results
+    }
+
+    pub fn published_query(&self) -> &str {
+        &self.results_query
+    }
+
+    pub fn query_error(&self) -> Option<&str> {
+        self.query_error.as_deref()
+    }
+
+    /// True when the published results belong to `query` and no newer query is
+    /// still running. Used to prevent Enter from opening a stale result.
+    pub fn results_are_current(&self, query: &str) -> bool {
+        !self.is_loading() && self.results_query == query && self.query_error.is_none()
     }
 
     pub fn is_loading(&self) -> bool {
@@ -149,12 +176,16 @@ impl Drop for FinderSession {
 fn publish(
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
     generation: u64,
+    query: String,
     results: Vec<FinderMatch>,
+    error: Option<String>,
 ) {
     let (lock, _) = &**shared;
     let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
     if state.generation == generation && !state.canceled {
         state.results = results;
+        state.published_query = query;
+        state.query_error = error;
         state.version = state.version.wrapping_add(1);
         state.loading = false;
     }
@@ -207,14 +238,22 @@ fn worker_loop(
         };
 
         if query_driven {
-            let results = provider.search_query(&query, &query_cancel);
+            let result = provider.search_query_result(&query, &query_cancel);
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
             if query_cancel.load(Ordering::SeqCst) {
                 continue;
             }
-            publish(&shared, generation, results);
+            match result {
+                Ok(mut results) => {
+                    results.truncate(limit);
+                    publish(&shared, generation, query, results, None);
+                }
+                Err(err) => {
+                    publish(&shared, generation, query, Vec::new(), Some(err));
+                }
+            }
         } else {
             let computed = compute_matches(&items, &query, limit, &cancel, || {
                 let (lock, _) = &*shared;
@@ -230,7 +269,7 @@ fn worker_loop(
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
-            publish(&shared, generation, results);
+            publish(&shared, generation, query, results, None);
         }
     }
 

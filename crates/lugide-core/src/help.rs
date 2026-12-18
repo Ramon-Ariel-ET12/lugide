@@ -22,37 +22,45 @@ Default leader and mappings (leader = Space; override in Rust config)
   <Leader>ff  File fuzzy finder    <Leader>fb  Buffer fuzzy finder
   <Leader>fr  Recent fuzzy finder  <Leader>fd  Directory fuzzy finder
   <Leader>e   Open directory buffer (current file's directory or cwd)
-  <Leader>?   Show available keymaps
   <Leader>w   Save file
   <Leader>m   Message history
   Ctrl-\\      Toggle floating terminal globally (Normal, Insert, Visual,
               operator-pending, Command-line and Terminal modes)
   No standalone Find File alias or redundant <Leader>q window mapping exists.
   Key hints: any valid incomplete prefix opens a transparent full-width panel
-  above the statusline: live effective registry entries plus native Ctrl-W, g,
-  z, operator groups d/c/y, operator-pending text objects, Visual g, Insert
-  Ctrl-R and parameter prompts. It stays visible until the mapping resolves,
-  Esc cancels, or the prefix is abandoned; there is no inactivity timeout.
+  above the statusline: live effective registry entries (native descriptors,
+  builtins, config/runtime/extension mappings) filtered by the active typed
+  context (mode, buffer type/filetype/buffer id, focused editor/explorer/
+  finder/overlay/floating terminal). It stays visible until the mapping
+  resolves, Esc cancels, or the prefix is abandoned; there is no inactivity
+  timeout.
   Backspace rewinds the last pending key (repeatedly down to the complete
   mode-specific root catalogue: Leader, native groups/standalone entries such
   as v, and registered user/config/runtime/extension mappings) without editing
   text or affecting the terminal; normal Backspace resumes when no prefix is
-  active. The root view is display-only: the next key still dispatches normally
-  (e.g. Ctrl-W, g, d, v). Ordinary standalone keys with no continuation show no
-  panel. Exact mappings dispatch immediately and take precedence over longer
-  prefixes.
+  active. The root view is display-only: Esc dismisses it as the topmost
+  cancelable surface (consumed without leaking to Insert/Visual), while any
+  other next key still dispatches normally (e.g. Ctrl-W, g, d, v). Ordinary
+  standalone keys with no continuation show no panel. Exact mappings dispatch
+  immediately and take precedence over longer prefixes.
 
 Normal-mode motions
 -------------------
-  h j k l  arrows      0 ^ $        gg G       H M L
+  h j k l  arrows      0 ^ $        gg G       M / gH gM gL
+  H / J / K / L        jump left/down/up/right by jumpstep (default 5)
+  Shift+arrows         same jump movement; Visual extends the selection
   w W b B e E          f F t T ; ,  { }
   j/k move across wrapped visual lines when wrap is on; gj/gk force visual rows.
+  j/k and jump movement skip closed folds. Scrolloff (default 5 lines) and
+  sidescrolloff (default 2 columns) keep context around the cursor.
   Ctrl-D / Ctrl-U move half a viewport in visual rows; zz/zt/zb move viewport.
-  Prefix counts work: 3j, 2w, 4x, 2dd.
+  Prefix counts work: 3j, 2w, 4x, 2dd. Uppercase letters typed in Insert mode
+  remain literal text (never intercepted as navigation).
 
 Operators, editing and registers
 --------------------------------
-  d c y + motion or doubled (dd cc yy), plus x X s S p P J r R u Ctrl-R .
+  d c y + motion or doubled (dd cc yy), plus x X s S p P r R u Ctrl-R .
+  Join lines: gJ (no space) or g<C-j> (with space); J is jump down.
   Text objects: iw aw i\" a\" i' a' i( a( (also i) a) ib ab)
   Visual: d c y x p r<char> ~ (delete/change/yank/put/replace)
   Registers: \"a-\"z named, \"A-\"Z append, \"0 yank, \"_ black hole,
@@ -82,6 +90,12 @@ Syntax highlighting and folding
   za  toggle fold at cursor        zo / zc  open / close fold at cursor
   zR  open all folds               zM       close all folds
   zj / zk  jump to next / previous fold start
+  Closed folds render \"▸ [folded: N lines]\" plus a header summary. Scrolling,
+  resizing, focus changes, edits, and undo/redo preserve fold state; fold ranges
+  remap with line shifts and are validated against syntax folds.
+  Esc cancels any pending mapping, native prefix/operator, count, macro,
+  register, search, finder, overlay, confirm, or Which-Key surface cleanly
+  without mapping errors; Backspace rewinds one prefix key at a time.
   :set syntax / :set nosyntax      toggle highlighting (large files >2 MiB skip it)
   :set foldenable / :set nofoldenable
 
@@ -176,11 +190,12 @@ Options
   Value:   :set tabstop=4  :set shiftwidth=4  :set noexpandtab
   Query:   :set number?
   Options: number relativenumber ignorecase smartcase hlsearch wrapscan wrap
-           tabstop shiftwidth expandtab autoindent scrolloff showmode ruler
-           syntax foldenable showmatch keyhint
+           tabstop shiftwidth expandtab autoindent scrolloff sidescrolloff
+           jumpstep showmode ruler syntax foldenable showmatch keyhint
   Defaults: number relativenumber ignorecase smartcase hlsearch wrapscan wrap
             expandtab autoindent showmode ruler syntax foldenable showmatch
-            keyhint on; tabstop/shiftwidth 4; scrolloff 3.
+            keyhint on; tabstop/shiftwidth 4; scrolloff 5; sidescrolloff 2;
+            jumpstep 5.
 
 Mappings
 --------
@@ -188,7 +203,9 @@ Mappings
   :unmap :mapclear
   Notation: <Esc> <CR> <Space> <Tab> <BS> <C-x> <S-x> <A-x> <Leader>
   Leader defaults to Space. Keymap hints and :map use the live registry,
-  including mappings registered by extensions.
+  including native descriptors, context-filtered mappings, and mappings
+  registered by extensions. The old <Leader>? / :Keymaps overlay is removed;
+  Which-Key is the single mapping discovery UI.
 
 Configuration and extensions (Rust only)
 ----------------------------------------

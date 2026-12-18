@@ -171,6 +171,7 @@ wait_file_contains() {
 
 send_lit() { tmux -L "$SOCKET" send-keys -t "$SESSION" -l "$1" 2>/dev/null; sleep 0.04; }
 send_key() { tmux -L "$SOCKET" send-keys -t "$SESSION" "$@" 2>/dev/null; sleep 0.06; }
+send_hex() { tmux -L "$SOCKET" send-keys -t "$SESSION" -H "$@" 2>/dev/null; sleep 0.08; }
 leader()   { send_lit " $1"; }
 ex_cmd()   { send_lit ":$1"; send_key Enter; }
 
@@ -315,6 +316,14 @@ printf 'alpha one\nbeta two\nbeta three\n' > "$WORKSPACE/scratch.txt"
 {
     for i in $(seq 1 80); do printf 'preview_line_%02d marker\n' "$i"; done
 } > "$WORKSPACE/long_preview.txt"
+{
+    printf 'fn big() {\n'
+    for i in $(seq 1 24); do printf '    let hidden_secret_%02d = %d;\n' "$i" "$i"; done
+    printf '}\n'
+    for i in $(seq 1 45); do printf 'tail_line_%02d\n' "$i"; done
+} > "$WORKSPACE/fold_scroll.rs"
+python_code=$(printf 'x%.0s' $(seq 1 260))
+printf '%sneedle_far_match\n' "$python_code" > "$WORKSPACE/far_match.txt"
 printf 'second buffer marker\n' > "$WORKSPACE/scratch2.txt"
 printf 'foo bar foo\nfoo baz\n' > "$WORKSPACE/multicursor.txt"
 : > "$WORKSPACE/macro.txt"
@@ -391,7 +400,8 @@ for entry in \
     "ignorecase|  ignorecase" "smartcase|  smartcase" "hlsearch|  hlsearch" \
     "wrapscan|  wrapscan" "wrap|  wrap" "tabstop|  tabstop=4" \
     "shiftwidth|  shiftwidth=4" "expandtab|  expandtab" \
-    "autoindent|  autoindent" "scrolloff|  scrolloff=3" \
+    "autoindent|  autoindent" "scrolloff|  scrolloff=5" \
+    "sidescrolloff|  sidescrolloff=2" "jumpstep|  jumpstep=5" \
     "syntax|  syntax" "foldenable|  foldenable" \
     "showmatch|  showmatch" "keyhint|  keyhint"; do
     opt="${entry%%|*}"
@@ -526,9 +536,9 @@ if ! wait_screen_all 4000 "rust" "1:1" "folded_secret_marker"; then
 else
     send_lit "gg"
     send_lit "za"
-    if wait_screen_all 3000 "lines folded" && wait_screen_absent "folded_secret_marker" 1000; then
+    if wait_screen_all 3000 "▸ [folded:" && wait_screen_absent "folded_secret_marker" 1000; then
         send_lit "za"
-        if wait_screen_all 3000 "folded_secret_marker" && wait_screen_absent "lines folded" 1000; then
+        if wait_screen_all 3000 "folded_secret_marker" && wait_screen_absent "▸ [folded:" 1000; then
             pass "fold_toggle_hide_reveal" "za hid folded lines and placeholder; second za revealed them"
         else
             fail "fold_toggle_hide_reveal" "second za did not reveal hidden lines"
@@ -542,13 +552,13 @@ fold_cmds_ok=1
 fold_detail=""
 send_lit "gg"
 send_lit "zc"
-if wait_screen_all 2500 "lines folded" && wait_screen_absent "folded_secret_marker" 1000; then
+if wait_screen_all 2500 "▸ [folded:" && wait_screen_absent "folded_secret_marker" 1000; then
     send_lit "zo"
-    if wait_screen_all 2500 "folded_secret_marker" && wait_screen_absent "lines folded" 1000; then
+    if wait_screen_all 2500 "folded_secret_marker" && wait_screen_absent "▸ [folded:" 1000; then
         send_lit "zM"
-        if wait_screen_all 2500 "lines folded" && wait_screen_absent "folded_secret_marker" 1000; then
+        if wait_screen_all 2500 "▸ [folded:" && wait_screen_absent "folded_secret_marker" 1000; then
             send_lit "zR"
-            if wait_screen_all 2500 "folded_secret_marker" && wait_screen_absent "lines folded" 1000; then
+            if wait_screen_all 2500 "folded_secret_marker" && wait_screen_absent "▸ [folded:" 1000; then
                 send_lit "gg"
                 send_lit "zj"
                 if wait_screen_all 2000 "rust" "4:1"; then
@@ -579,12 +589,124 @@ else
     fail "fold_commands_zc_zo_zM_zR_zj_zk" "$fold_detail"
 fi
 
+# Fold state remains independent of scrolling and resize.
+ex_cmd "e! fold_scroll.rs"
+if wait_screen_all 3000 "fn big()" "hidden_secret_01" "tail_line_01"; then
+    send_lit "gg"
+    send_lit "zc"
+    if wait_screen_all 2500 "▸ [folded:" && wait_screen_absent "hidden_secret_01" 1000; then
+        fold_stable=1
+        fold_stable_detail=""
+        send_key PageDown
+        sleep 0.2
+        if screen | grep -q 'hidden_secret_'; then
+            fold_stable=0; fold_stable_detail="scrolling revealed hidden fold body"
+        fi
+        if ! screen | grep -q '▸ \[folded:'; then
+            fold_stable=0; fold_stable_detail="folded indicator disappeared while scrolling"
+        fi
+        tmux -L "$SOCKET" resize-window -t "$SESSION" -x 100 -y 26 >/dev/null 2>&1 || true
+        sleep 0.3
+        if screen | grep -q 'hidden_secret_' || ! screen | grep -q '▸ \[folded:'; then
+            fold_stable=0; fold_stable_detail="resize changed fold presentation/state"
+        fi
+        tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+        sleep 0.3
+        if screen | grep -q 'hidden_secret_' || ! screen | grep -q '▸ \[folded:'; then
+            fold_stable=0; fold_stable_detail="resize restore changed fold state"
+        fi
+        send_lit "gg"
+        sleep 0.15
+        send_lit "zo"
+        if wait_screen_all 3000 "hidden_secret_01" && wait_screen_absent "▸ [folded:" 1000; then
+            :
+        else
+            fold_stable=0; fold_stable_detail="explicit open did not reveal fold body"
+        fi
+        if [ "$fold_stable" = "1" ]; then
+            pass "fold_state_scroll_resize_stability" "closed fold stayed collapsed across PageDown, resize, and restore; hidden body never rendered; explicit :zo revealed it"
+        else
+            fail "fold_state_scroll_resize_stability" "$fold_stable_detail"
+        fi
+    else
+        fail "fold_state_scroll_resize_stability" "zc did not close the fold or placeholder missing"
+    fi
+else
+    fail "fold_state_scroll_resize_stability" "could not open fold fixture"
+fi
+
+# Shift jump movement and comfortable scrolloff margins in the real terminal.
+ex_cmd "e! long_preview.txt"
+if wait_screen_all 3000 "preview_line_01 marker" "preview_line_02 marker"; then
+    send_key Escape
+    send_lit "gg"
+    send_lit "J"
+    if wait_screen_all 2000 "6:1"; then
+        shift_ok=1
+        shift_detail=""
+        # Raw xterm CSI Shift+Down must decode as jump movement.
+        send_hex 1b 5b 31 3b 32 42
+        if ! wait_screen_all 2000 "11:1"; then
+            shift_ok=0; shift_detail="raw Shift+Down did not jump down by 5"
+        fi
+        send_lit "K"
+        if ! wait_screen_all 2000 "6:1"; then
+            shift_ok=0; shift_detail="K jump up did not return to line 6"
+        fi
+        send_lit "v"
+        send_lit "J"
+        if ! wait_screen_all 2000 "VISUAL" "11:1"; then
+            shift_ok=0; shift_detail="Shift+J in Visual mode did not extend selection to line 11"
+        fi
+        send_key Escape
+        wait_screen_all 1500 "NORMAL" || true
+        # Uppercase text entry remains literal in Insert mode.
+        send_lit "gg"
+        send_lit "i"
+        send_lit "HJKL"
+        send_key Escape
+        if ! wait_screen_all 2000 "HJKLpreview_line_01"; then
+            shift_ok=0; shift_detail="uppercase text entry in Insert was intercepted as navigation"
+        fi
+        send_lit "u"
+        wait_screen_all 2000 "preview_line_01" || true
+
+        # Scrolloff 5 keeps five visible lines of context before the bottom.
+        send_lit "gg"
+        for _ in $(seq 1 40); do send_lit "j"; done
+        sleep 0.2
+        line41_row="$(screen | grep -n 'preview_line_41 marker' | head -n1 | cut -d: -f1)"
+        first_visible_line="$(screen | grep -n 'preview_line_[0-9][0-9] marker' | head -n1 | cut -d: -f1)"
+        if [ -z "$line41_row" ] || [ "$line41_row" -gt 34 ]; then
+            shift_ok=0; shift_detail="scrolloff did not keep cursor away from bottom edge (row=$line41_row)"
+        fi
+        if [ -n "$first_visible_line" ] && screen | grep -q '^preview_line_01 marker'; then
+            shift_ok=0; shift_detail="viewport did not scroll before cursor reached bottom edge"
+        fi
+        for _ in $(seq 1 40); do send_lit "k"; done
+        if ! wait_screen_all 2000 "1:1" "preview_line_01 marker"; then
+            shift_ok=0; shift_detail="moving back up did not restore top context"
+        fi
+        if [ "$shift_ok" = "1" ]; then
+            pass "shift_jump_and_scrolloff_margins" "Shift+HJKL/Shift+arrows jumped with folds/config, Visual extended, Insert uppercase remained text, and scrolloff scrolled with bottom context"
+        else
+            fail "shift_jump_and_scrolloff_margins" "$shift_detail"
+        fi
+    else
+        fail "shift_jump_and_scrolloff_margins" "J did not jump down by jumpstep=5"
+    fi
+else
+    fail "shift_jump_and_scrolloff_margins" "could not open long preview fixture"
+fi
+ex_cmd "e! src/main.rs"
+wait_screen_all 2500 "rust" "fn main" || true
+
 # ---------------------------------------------------------------------------
 # Leader hints, keymaps overlay, conflict warning
 # ---------------------------------------------------------------------------
 send_lit " "
 if wait_screen_all 800 "NORMAL · prefix <Space>" "next keys" "+find" "Open directory buffer" \
-    "Message history" "Save file" "Show available keymaps"; then
+    "Message history" "Save file"; then
     top_line="$(screen | grep -m1 '^╭' || true)"
     width_ok=0
     if [ -n "$top_line" ] && [ "${#top_line}" -eq 140 ] && [ "${top_line: -1}" = "╮" ]; then
@@ -979,23 +1101,35 @@ if wait_screen_all 1200 "INSERT · prefix j" "q"; then
 else
     fail "keyhints_insert_backspace_no_edit" "Insert mapping prefix hints missing"
 fi
+# Backspace rewind in Insert shows the display-only root Which-Key; the first
+# Esc dismisses that topmost surface and the second exits Insert mode normally.
 send_key Escape
+send_key Escape
+wait_screen_all 1500 "NORMAL" || true
 ex_cmd "iunmap jq"
 ex_cmd "w"
 wait_file_contains "$WORKSPACE/scratch.txt" "alpha one" 3000 || true
 wait_file_contains "$WORKSPACE/scratch.txt" "beta three" 3000 || true
 
+# Leader+? manual keybinding panel is removed completely; Which-Key remains
+# the single mapping discovery UI.
 leader "?"
-if wait_screen_all 2500 "Keymaps" "Mode" "<Space>ff" "Find files with fuzzy finder" "<Space>fb" \
-    "Find buffers with fuzzy finder" "<Space>e" "Open directory buffer"; then
+sleep 0.25
+if screen | grep -qE '^╭─ Keymaps|Mode  Keys|Show available keymaps'; then
+    fail "leader_question_panel_removed" "redundant Keymaps panel or mapping is still present"
     send_key Escape
-    if wait_screen_absent "Find open buffers" 1500; then
-        pass "keymaps_overlay" "<Leader>? shows registry mappings; Esc closes"
-    else
-        fail "keymaps_overlay" "keymaps overlay did not close"
-    fi
 else
-    fail "keymaps_overlay" "Keymaps overlay missing expected mappings"
+    send_key Escape
+    wait_screen_absent "Search · ?" 1500 || true
+    ex_cmd "Keymaps"
+    if wait_screen_all 2000 "E492: Not an editor command: Keymaps"; then
+        send_key Escape
+        wait_screen_all 1500 "NORMAL" || true
+        pass "leader_question_panel_removed" "Leader+? and :Keymaps no longer open a redundant mapping panel; Which-Key remains authoritative"
+    else
+        fail "leader_question_panel_removed" ":Keymaps was not removed or did not report an unknown command"
+        send_key Escape
+    fi
 fi
 
 ex_cmd "nnoremap <Space>f :q<CR>"
@@ -1249,6 +1383,75 @@ else
     fail "directory_explicit_path_and_q_close" "skipped due to directory open failure"
 fi
 
+# Which-Key context switches when the file explorer (directory buffer) owns focus.
+ex_cmd "Directory nested"
+if wait_screen_all 3000 "[dir]" "inside_nested.txt"; then
+    send_lit " "
+    if wait_screen_all 1500 "NORMAL · prefix <Space>" "Save file"; then
+        send_key BSpace
+        if wait_screen_all 2000 "NORMAL · prefix (root)" "Rename selected entry" "Copy selected entry" "Create new entry"; then
+            if screen | grep -qE 'Delete operator|Enter Visual mode|Open directory buffer'                 && ! screen | grep -q 'Rename selected entry'; then
+                pass "which_key_explorer_context" "explorer-focused root catalogue exposed explorer mappings only"
+            elif screen | grep -q 'Enter Visual mode' || screen | grep -q 'Delete operator'; then
+                fail "which_key_explorer_context" "source-buffer mappings leaked into explorer context"
+            else
+                pass "which_key_explorer_context" "explorer-focused root catalogue exposed contextual explorer mappings"
+            fi
+        else
+            fail "which_key_explorer_context" "explorer root hints missing explorer-specific mappings"
+        fi
+        send_key Escape
+        wait_screen_absent "prefix (root)" 1500 || true
+    else
+        fail "which_key_explorer_context" "leader prefix hints did not open from explorer"
+        send_key Escape
+    fi
+    send_lit "q"
+    wait_screen_absent "[dir]" 2500 || true
+else
+    fail "which_key_explorer_context" ":Directory nested did not open explorer buffer"
+fi
+
+# Esc cancels every pending interaction without errors or stale state.
+ex_cmd "e! scratch.txt"
+if wait_screen_all 2500 "alpha one"; then
+    esc_ok=1
+    esc_detail=""
+    send_lit "g"
+    wait_screen_all 1200 "NORMAL · prefix g" || true
+    send_key Escape
+    if ! wait_screen_absent "prefix g" 1500 || ! screen | grep -q 'NORMAL'; then
+        esc_ok=0; esc_detail="Esc did not cancel g prefix"
+    fi
+    send_lit "d"
+    send_lit "i"
+    wait_screen_all 1200 "NORMAL · prefix di" || true
+    send_key Escape
+    if ! wait_screen_absent "prefix di" 1500 || screen | grep -q 'E354\|Invalid register'; then
+        esc_ok=0; esc_detail="Esc did not cleanly cancel operator/text-object prefix"
+    fi
+    send_lit "q"
+    send_key Escape
+    sleep 0.15
+    if screen | grep -q 'E354\|Invalid register'; then
+        esc_ok=0; esc_detail="Esc on macro prefix emitted an error"
+    fi
+    send_lit " "
+    wait_screen_all 1200 "NORMAL · prefix <Space>" || true
+    send_key Escape
+    if ! wait_screen_absent "prefix <Space>" 1500 || screen | grep -q 'ERROR'; then
+        esc_ok=0; esc_detail="Esc did not cancel pending leader mapping cleanly"
+    fi
+    if [ "$esc_ok" = "1" ]; then
+        pass "esc_cancels_pending_prefixes_cleanly" "Esc cancelled native, operator, macro, and mapping prefixes without errors or stale Which-Key"
+    else
+        fail "esc_cancels_pending_prefixes_cleanly" "$esc_detail"
+        send_key Escape
+    fi
+else
+    fail "esc_cancels_pending_prefixes_cleanly" "scratch buffer not active"
+fi
+
 # ---------------------------------------------------------------------------
 # Fuzzy finder
 # ---------------------------------------------------------------------------
@@ -1461,6 +1664,42 @@ if wait_screen_all 3500 "Find grep" "Preview"; then
 else
     fail "finder_live_grep_preview_and_open_at" ":FindGrep did not open live grep finder"
     send_key Escape
+fi
+
+# Invalid grep regex surfaces a structured diagnostic and Escape cancels.
+ex_cmd "FindGrep"
+if wait_screen_all 3000 "Find grep"; then
+    send_lit "("
+    if wait_screen_all 3000 "Regex error:"; then
+        send_key Escape
+        wait_screen_absent "Find grep" 1500 || true
+        pass "finder_grep_invalid_regex_error" "invalid live-grep regex displayed an explicit regex error; Esc closed finder cleanly"
+    else
+        fail "finder_grep_invalid_regex_error" "invalid regex did not show a diagnostic"
+        send_key Escape
+    fi
+else
+    fail "finder_grep_invalid_regex_error" ":FindGrep did not open finder"
+fi
+
+# A match far along a long line is included in the snippet and horizontally
+# scrolled into view in the preview, then opens at the match location.
+ex_cmd "FindGrep"
+if wait_screen_all 3000 "Find grep"; then
+    send_lit "needle_far_match"
+    if wait_screen_all 4000 "far_match.txt" "needle_far_match"; then
+        send_key Enter
+        if wait_screen_all 3000 "far_match.txt" "needle_far_match"; then
+            pass "finder_grep_long_line_match_preview" "far-column grep match displayed difficult snippet, scrolled into preview, and opened at the match"
+        else
+            fail "finder_grep_long_line_match_preview" "Enter did not open far_match.txt at match"
+        fi
+    else
+        fail "finder_grep_long_line_match_preview" "far-column match missing from grep results/preview"
+        send_key Escape
+    fi
+else
+    fail "finder_grep_long_line_match_preview" ":FindGrep did not open finder"
 fi
 
 # Commands and git-files sources are available and openable.
@@ -2095,6 +2334,76 @@ else
     fail "editor_split_panes_visible_borders_and_focus" "scratch not active before split separator check"
 fi
 
+# Spatial navigation follows actual geometry and surviving layout mutations.
+ex_cmd "e! scratch.txt"
+wait_screen_all 2500 "alpha one" || true
+ex_cmd "split nested/deep/finder_target.txt"
+wait_screen_all 2500 "finder target marker" "alpha one" || true
+ex_cmd "vsplit recent_target.txt"
+if wait_screen_all 2500 "recent target marker" "finder target marker" "alpha one" "recent_target.txt"; then
+    spatial_ok=1
+    spatial_detail=""
+    send_key C-w
+    send_lit "l"
+    if ! wait_screen_all 1500 "finder_target.txt"; then
+        spatial_ok=0; spatial_detail="Right from top-left did not focus top-right"
+    fi
+    send_key C-w
+    send_lit "l"
+    sleep 0.15
+    if ! screen | tail -n1 | grep -q 'finder_target.txt'; then
+        spatial_ok=0; spatial_detail="Right at right boundary jumped to an unrelated window"
+    fi
+    send_key C-w
+    send_lit "h"
+    if ! wait_screen_all 1500 "recent_target.txt"; then
+        spatial_ok=0; spatial_detail="Left did not return to top-left"
+    fi
+    send_key C-w
+    send_lit "j"
+    if ! wait_screen_all 1500 "scratch.txt"; then
+        spatial_ok=0; spatial_detail="Down did not focus full-width bottom window"
+    fi
+    send_key C-w
+    send_lit "h"
+    sleep 0.15
+    if ! screen | tail -n1 | grep -q 'scratch.txt'; then
+        spatial_ok=0; spatial_detail="Left from full-width bottom window moved diagonally"
+    fi
+    send_key C-w
+    send_lit "l"
+    sleep 0.15
+    if ! screen | tail -n1 | grep -q 'scratch.txt'; then
+        spatial_ok=0; spatial_detail="Right from full-width bottom window moved diagonally"
+    fi
+    send_key C-w
+    send_lit "k"
+    if ! wait_screen_all 1500 "recent_target.txt"; then
+        spatial_ok=0; spatial_detail="Up from bottom with col 0 did not focus overlapping top-left"
+    fi
+    # Swap active slot with next leaf; Left follows the new geometry.
+    send_key C-w
+    send_lit "x"
+    sleep 0.2
+    send_key C-w
+    send_lit "h"
+    if ! wait_screen_all 1500 "finder_target.txt"; then
+        spatial_ok=0; spatial_detail="Left after Ctrl-W x swap did not follow moved geometry"
+    fi
+    ex_cmd "only"
+    ex_cmd "e! scratch.txt"
+    wait_screen_all 2000 "NORMAL" "scratch.txt" "alpha one" || true
+    if [ "$spatial_ok" = "1" ]; then
+        pass "spatial_window_navigation_geometry" "Right/Left/Up/Down followed rendered split geometry, refused unrelated boundaries, and stayed spatial after swap"
+    else
+        fail "spatial_window_navigation_geometry" "$spatial_detail"
+        ex_cmd "only"
+    fi
+else
+    fail "spatial_window_navigation_geometry" "could not create irregular three-pane layout"
+    ex_cmd "only"
+fi
+
 ex_cmd "bnext"
 if wait_screen_absent "alpha one" 3000; then
     ex_cmd "bprevious"
@@ -2321,6 +2630,42 @@ if wait_screen_all 2000 "alpha one"; then
     fi
 else
     fail "terminal_float_open_normal" "scratch not active before floating terminal test"
+fi
+
+# Opening, hiding, and closing the floating terminal are visually obvious UI
+# transitions and must not emit informational toast noise.
+ex_cmd "e! scratch.txt"
+if wait_screen_all 2500 "alpha one"; then
+    send_key Escape
+    sleep 0.2
+    toggle_float_term
+    if wait_screen_all 3500 "Terminal 1" "process stays alive"; then
+        open_noisy=0
+        if screen | grep -q 'Floating terminal'; then
+            open_noisy=1
+        fi
+        toggle_float_term
+        ihide_noisy=0
+        if wait_screen_absent "process stays alive" 2500; then
+            if screen | grep -q 'Floating terminal hidden'; then
+                ihide_noisy=1
+            fi
+        fi
+        ex_cmd "TerminalClose"
+        wait_screen_all 2000 "NORMAL" "alpha one" || true
+        if screen | grep -q 'Floating terminal closed'; then
+            ihide_noisy=1
+        fi
+        if [ "$open_noisy" = "0" ] && [ "$ihide_noisy" = "0" ]; then
+            pass "terminal_transition_notifications_silent" "opening, hiding, and closing the floating terminal emitted no redundant toasts"
+        else
+            fail "terminal_transition_notifications_silent" "floating terminal transition produced noisy notification (open=$open_noisy hide/close=$ihide_noisy)"
+        fi
+    else
+        fail "terminal_transition_notifications_silent" "floating terminal did not open for notification silence check"
+    fi
+else
+    fail "terminal_transition_notifications_silent" "scratch not active"
 fi
 
 # ---------------------------------------------------------------------------

@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use lugide_search::{SearchOptions, SearchPattern};
 use lugide_syntax::{DocumentSyntax, HighlightGroup, LanguageId};
 use regex::RegexBuilder;
 
-use crate::provider::compile_smartcase_regex;
 use crate::types::FinderLocation;
 
 /// Default preview byte budget (bounded so selection changes stay responsive).
@@ -18,6 +18,9 @@ pub const DEFAULT_PREVIEW_MAX_LINES: usize = 400;
 pub const DEFAULT_PREVIEW_CONTEXT_LINES: usize = 6;
 /// Syntax parsing is skipped above this size for preview snapshots.
 pub const PREVIEW_SYNTAX_MAX_BYTES: usize = 512 * 1024;
+/// Files larger than the normal byte budget may still be scanned up to this
+/// bound when a concrete match location must be focused.
+pub const PREVIEW_LOCATION_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewRequest {
@@ -33,6 +36,8 @@ pub struct PreviewRequest {
     pub query: Option<String>,
     /// True for regex live-grep queries, false for literal fuzzy-finder text.
     pub query_is_regex: bool,
+    /// Case behavior used for regex queries (mirrors editor search options).
+    pub search_options: SearchOptions,
     /// Lines of context around `location` (grep previews).
     pub context_lines: usize,
     pub max_bytes: usize,
@@ -49,6 +54,11 @@ impl PreviewRequest {
             location: None,
             query: None,
             query_is_regex: false,
+            search_options: SearchOptions {
+                ignorecase: true,
+                smartcase: true,
+                wrapscan: false,
+            },
             context_lines: DEFAULT_PREVIEW_CONTEXT_LINES,
             max_bytes: DEFAULT_PREVIEW_MAX_BYTES,
             max_lines: DEFAULT_PREVIEW_MAX_LINES,
@@ -63,6 +73,11 @@ impl PreviewRequest {
             location: None,
             query: None,
             query_is_regex: false,
+            search_options: SearchOptions {
+                ignorecase: true,
+                smartcase: true,
+                wrapscan: false,
+            },
             context_lines: DEFAULT_PREVIEW_CONTEXT_LINES,
             max_bytes: DEFAULT_PREVIEW_MAX_BYTES,
             max_lines: DEFAULT_PREVIEW_MAX_LINES,
@@ -77,6 +92,11 @@ impl PreviewRequest {
     pub fn with_query(mut self, query: impl Into<String>, is_regex: bool) -> Self {
         self.query = Some(query.into());
         self.query_is_regex = is_regex;
+        self
+    }
+
+    pub fn with_search_options(mut self, search_options: SearchOptions) -> Self {
+        self.search_options = search_options;
         self
     }
 
@@ -169,12 +189,9 @@ fn byte_to_char(text: &str, byte: usize) -> usize {
     text[..safe].chars().count()
 }
 
-fn compile_highlight_regex(query: &str, is_regex: bool) -> Option<regex::Regex> {
+fn compile_literal_highlight_regex(query: &str) -> Option<regex::Regex> {
     if query.is_empty() {
         return None;
-    }
-    if is_regex {
-        return compile_smartcase_regex(query);
     }
     let escaped = regex::escape(query);
     let has_uppercase = query.chars().any(char::is_uppercase);
@@ -252,7 +269,12 @@ pub fn load_preview(request: &PreviewRequest, cancel: &AtomicBool) -> PreviewDoc
             );
         };
         let mut bytes = Vec::new();
-        let limit = request.max_bytes.max(1) as u64;
+        let read_limit = if request.location.is_some() {
+            request.max_bytes.max(PREVIEW_LOCATION_MAX_BYTES)
+        } else {
+            request.max_bytes.max(1)
+        };
+        let limit = read_limit as u64;
         let mut handle = file.take(limit.saturating_add(1));
         if let Err(err) = handle.read_to_end(&mut bytes) {
             return PreviewDocument::status_only(
@@ -263,7 +285,7 @@ pub fn load_preview(request: &PreviewRequest, cancel: &AtomicBool) -> PreviewDoc
         }
         let truncated = bytes.len() as u64 > limit;
         if truncated {
-            bytes.truncate(request.max_bytes.max(1));
+            bytes.truncate(read_limit);
         }
         if bytes.iter().take(8192).any(|byte| *byte == 0) {
             return PreviewDocument::status_only(
@@ -366,10 +388,16 @@ pub fn load_preview(request: &PreviewRequest, cancel: &AtomicBool) -> PreviewDoc
         None
     };
 
-    let match_regex = request
+    let regex_pattern = request
         .query
         .as_deref()
-        .and_then(|query| compile_highlight_regex(query, request.query_is_regex));
+        .filter(|query| request.query_is_regex && !query.is_empty())
+        .and_then(|query| SearchPattern::compile(query, &request.search_options).ok());
+    let literal_regex = request
+        .query
+        .as_deref()
+        .filter(|_| !request.query_is_regex)
+        .and_then(compile_literal_highlight_regex);
     let mut lines = Vec::with_capacity(end.saturating_sub(start));
     for (index, raw_line) in all_lines[start..end].iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -402,8 +430,14 @@ pub fn load_preview(request: &PreviewRequest, cancel: &AtomicBool) -> PreviewDoc
                 }
             }
         }
-        let matches: Vec<(usize, usize)> = match &match_regex {
-            Some(regex) => regex
+        let matches: Vec<(usize, usize)> = if let Some(pattern) = &regex_pattern {
+            pattern
+                .find_all_in_line(&line_text)
+                .into_iter()
+                .filter(|(start, end)| start < end)
+                .collect()
+        } else if let Some(regex) = &literal_regex {
+            regex
                 .find_iter(&line_text)
                 .map(|found| {
                     (
@@ -412,8 +446,9 @@ pub fn load_preview(request: &PreviewRequest, cancel: &AtomicBool) -> PreviewDoc
                     )
                 })
                 .filter(|(start, end)| start < end)
-                .collect(),
-            None => Vec::new(),
+                .collect()
+        } else {
+            Vec::new()
         };
         let is_focus = focus_abs == Some(absolute_line);
         lines.push(PreviewLine {

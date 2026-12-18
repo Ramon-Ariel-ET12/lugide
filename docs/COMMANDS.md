@@ -102,7 +102,6 @@ Macros use Normal `q{reg}`, `q`, `@{reg}`, `N@{reg}`, `@@`; see
 |---|---|
 | `:messages` | Open bounded in-memory notification/message history in a centered scrollable panel with timestamps/severity; long lines wrap. |
 | `:messages clear` | Clear message history and visible notifications. |
-| `:Keymaps` / `:whichkey` / `:WhichKey` | Open a list of all active mappings with descriptions/RHS. |
 
 Notifications also appear as stacked native popups (info/success/warning/error)
 with configurable durations and dismissal; full text remains in history. See

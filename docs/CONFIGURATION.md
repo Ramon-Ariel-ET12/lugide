@@ -43,12 +43,11 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
     config.leader(Key::Space);
 
     // Override individual options; everything else keeps built-in defaults.
-    config.options().tabstop(2).shiftwidth(2).scrolloff(5);
+    config.options().tabstop(2).shiftwidth(2).scrolloff(5).sidescrolloff(2).jumpstep(5);
 
     // Change or add mappings.
     config.map(Mode::Normal, "<Leader>w", Action::Write);
     config.noremap(Mode::Normal, "<Leader>ff", Action::FindFiles);
-    config.noremap(Mode::Normal, "<Leader>?", Action::Keymaps);
     config.map(Mode::Insert, "jk", Action::keys("<Esc>"));
 
     // Customize the built-in statusline without replacing its defaults.
@@ -98,7 +97,9 @@ Without any configuration file (or when the snapshot is absent), Lugide uses:
 | `shiftwidth` | `sw` | integer | `4` | buffer |
 | `expandtab` | `et` | bool | `true` | buffer |
 | `autoindent` | `ai` | bool | `true` | buffer |
-| `scrolloff` | `so` | integer | `3` | window |
+| `scrolloff` | `so` | integer | `5` | window |
+| `sidescrolloff` | `sso` | integer | `2` | window |
+| `jumpstep` | | integer >= 1 | `5` | global |
 | `showmode` | `smd` | bool | `true` | global |
 | `ruler` | `ru` | bool | `true` | global |
 | `syntax` | `syn` | bool | `true` | global |
@@ -124,31 +125,37 @@ your configuration; user config can override any of them.
 | Normal | `<Leader>fr` | Recent-files fuzzy finder (`:FindRecent`) |
 | Normal | `<Leader>fd` | Directory fuzzy finder (`:FindDirectories`) |
 | Normal | `<Leader>e` | Directory buffer (`:Directory`) |
-| Normal | `<Leader>?` | Show keymaps (`:Keymaps`) |
 | Normal | `<Leader>w` | Write |
 | Normal | `<Leader>m` | Messages (`:Messages`) |
 | Normal, Insert, Visual, Cmdline, Terminal | `<C-\>` | Toggle floating terminal (`:TerminalToggle`) |
 
-The default leader is `Space`. There is no standalone `Find File` alias and no
+The default leader is `Space`. There is no standalone `Find File` alias, no
 redundant leader window-close shortcut (`<Leader>q` was removed in favor of
-native `Ctrl-W c`/`q`). Pressing any valid incomplete prefix opens the
-full-width Which-Key panel above the global statusline: registered mappings
-plus native bindings (`Ctrl-W`, `g`, `z`, operator-pending `d`/`c`/`y`, Visual
-`g`, Insert `Ctrl-R`, parameter prompts, standalone `v`, etc.). `Backspace`
-rewinds pending mappings/native prefixes without editing text, down to the
-complete root catalogue for the current mode (Leader + native groups/standalone
-entries + user/config/runtime/extension mappings, deduplicated). The root view
-is display-only and does not consume the next key. The panel is transparent by
-default with a visible border, stays visible through idle pauses, and closes
-when the mapping completes, `Esc` cancels, or the prefix is abandoned. Exact
-mappings dispatch immediately (also when they are prefixes of longer mappings);
-non-exact prefixes wait indefinitely. `timeoutlen` remains accepted for snapshot
-compatibility but no longer flushes or hides pending mappings. Runtime `:map`
-changes, mode changes, extension reloads, and configuration rebuilds (including
-leader changes) update hints live. Mapping provenance is tracked explicitly:
-session `:map` entries are preserved across a rebuild unless the new config
-defines the same left-hand side, and extension reloads only remove
-extension-owned mappings without disrupting builtin/config/runtime layers.
+native `Ctrl-W c`/`q`), and the old `<Leader>?` / `:Keymaps` panel was removed;
+Which-Key is the single mapping discovery UI. Pressing any valid incomplete
+prefix opens the full-width Which-Key panel above the global statusline: all
+effective registry entries — native descriptors registered through the mapping
+API, builtins, `.rs` configuration, runtime `:map`, and extension mappings —
+filtered by the active typed context (mapping mode, text/directory/terminal
+buffer type, filetype, buffer id, focused editor/explorer/finder/overlay/prompt/
+floating-terminal surface, fold availability). Native bindings cover
+`Ctrl-W`, `g`, `z`, operator-pending `d`/`c`/`y`, text objects, Visual `g`,
+Insert `Ctrl-R`, parameter prompts, jumps, `v`, etc.; no parallel list lives in
+the renderer. `Backspace` rewinds pending mappings/native prefixes without
+editing text, down to the complete contextual root catalogue for the current
+mode, deduplicated. The root view is display-only and the next key dispatches
+normally; `Esc` dismisses the root view as the topmost cancelable interaction.
+The panel is transparent by default with a visible border, stays visible through
+idle pauses, and closes when the mapping completes, `Esc` cancels, or the
+prefix is abandoned. Exact mappings dispatch immediately (also when they are
+prefixes of longer mappings); non-exact prefixes wait indefinitely. `timeoutlen`
+remains accepted for snapshot compatibility but no longer flushes or hides
+pending mappings. Runtime `:map` changes, buffer/focus/mode/filetype switches,
+extension reloads, and configuration rebuilds (including leader changes) update
+hints live. Mapping provenance is tracked explicitly: session `:map` entries
+are preserved across a rebuild unless the new config defines the same
+left-hand side, and extension reloads only remove extension-owned mappings
+without disrupting builtin/config/runtime/native layers.
 
 ## SDK API overview
 
@@ -174,10 +181,9 @@ extension-owned mappings without disrupting builtin/config/runtime layers.
 - `Action` — `Write`, `Quit`, `ForceQuit`, `WriteQuit`, `ForceWriteQuit`,
   `OpenTerminal`, `Rebuild`, `Help`, `FindFiles`, `FindBuffers`, `FindRecent`,
   `FindDirectories`, `FindGrep`, `FindGitFiles`, `FindCommands`,
-  `OpenDirectory`, `Messages`, `Keymaps`, `Command(String)`, and
-  `Keys(KeySequence)`.
-- `OptionsBuilder` / `LocalOptionsBuilder` — typed setters for all 18 options
-  listed above. Local builders only serialize values explicitly set.
+  `OpenDirectory`, `Messages`, `Command(String)`, and `Keys(KeySequence)`.
+- `OptionsBuilder` / `LocalOptionsBuilder` — typed setters for all 20 options
+  listed above (including `sidescrolloff` and `jumpstep`). Local builders only serialize values explicitly set.
 - `CONFIG_API_VERSION` / `api_version()` — snapshot API version (`1`).
 
 Snapshots written by older SDK versions that omit `statusline` or `ui` load the

@@ -97,6 +97,12 @@ fn goto_line(editor: &mut Editor, line: usize) {
     }
 }
 
+fn goto_line_absolute(editor: &mut Editor, line: usize) {
+    let mut keys: Vec<KeyEvent> = (line + 1).to_string().chars().map(ch).collect();
+    keys.push(ch('G'));
+    send(editor, &keys);
+}
+
 #[test]
 fn macros_record_playback_count_repeat_recursion_and_undo_group() {
     let dir = TempDir::new("macro");
@@ -1282,4 +1288,743 @@ impl KeyCodeExt for KeyCode {
     fn into_key(self) -> KeyEvent {
         KeyEvent::plain(self)
     }
+}
+
+fn window_rect(editor: &Editor, width: u16, height: u16) -> (u16, u16, u16, u16) {
+    let rect = editor
+        .layout(width, height)
+        .into_iter()
+        .find(|r| r.window == editor.active_window_id())
+        .expect("active window must have a rendered rectangle");
+    (rect.x, rect.y, rect.width, rect.height)
+}
+
+fn press_window_key(editor: &mut Editor, key: char) {
+    send(editor, &[ctrl('w'), ch(key)]);
+}
+
+#[test]
+fn spatial_window_navigation_uses_actual_split_geometry_and_mutations() {
+    let dir = TempDir::new("spatial-nav");
+    let content: String = (0..60).map(|i| format!("line {i}\n")).collect();
+    let mut editor = editor_with_file(&dir, "nav.txt", &content);
+    editor.note_screen_size(100, 31); // 100x30 editor area after global statusline.
+
+    // T-shape: top row [left | right], bottom full-width pane.
+    command(&mut editor, "split");
+    command(&mut editor, "vsplit");
+    let top_left_id = editor.active_window_id();
+    let (alx, aly, alw, alh) = window_rect(&editor, 100, 30);
+    assert_eq!((alx, aly), (0, 0));
+    assert!(alw < 100 && alh < 30);
+
+    press_window_key(&mut editor, 'l');
+    let top_right_id = editor.active_window_id();
+    assert_ne!(top_right_id, top_left_id);
+    let (rx, ry, _, rh) = window_rect(&editor, 100, 30);
+    assert!(rx >= alx + alw, "Right must land strictly to the right");
+    assert_eq!(ry, aly, "top-right keeps the same row span");
+    assert_eq!(rh, alh);
+
+    press_window_key(&mut editor, 'h');
+    assert_eq!(editor.active_window_id(), top_left_id);
+    press_window_key(&mut editor, 'j');
+    let bottom_id = editor.active_window_id();
+    let (bx, by, bw, bh) = window_rect(&editor, 100, 30);
+    assert!(by >= aly + alh, "Down must land strictly below");
+    assert_eq!(bx, 0);
+    assert_eq!(bw, 100);
+    assert!(bh >= 10);
+
+    // No window is left/right of a full-width bottom pane: focus must remain put.
+    press_window_key(&mut editor, 'h');
+    assert_eq!(editor.active_window_id(), bottom_id);
+    press_window_key(&mut editor, 'l');
+    assert_eq!(editor.active_window_id(), bottom_id);
+    // Up from the bottom with cursor at column 0 chooses the overlapping top-left pane.
+    press_window_key(&mut editor, 'k');
+    assert_eq!(editor.active_window_id(), top_left_id);
+
+    // Geometry-based full-height left -> split right tie-break follows cursor row.
+    command(&mut editor, "only");
+    editor.note_screen_size(100, 32);
+    command(&mut editor, "vsplit");
+    press_window_key(&mut editor, 'l');
+    command(&mut editor, "split");
+    let top_right = editor.active_window_id();
+    press_window_key(&mut editor, 'h');
+    let left_id = editor.active_window_id();
+    let top_right_rect = editor
+        .layout(100, 31)
+        .into_iter()
+        .find(|r| r.window == top_right)
+        .unwrap();
+    // Cursor near the top of the full-height left pane selects the top-right pane.
+    send(&mut editor, &[ch('g'), ch('g')]);
+    press_window_key(&mut editor, 'l');
+    assert_eq!(editor.active_window_id(), top_right);
+    // Cursor near the bottom selects the bottom-right pane instead of an unrelated pane above.
+    press_window_key(&mut editor, 'h');
+    assert_eq!(editor.active_window_id(), left_id);
+    for _ in 0..25 {
+        editor.handle_key(ch('j'));
+    }
+    press_window_key(&mut editor, 'l');
+    let chosen = window_rect(&editor, 100, 31);
+    assert_ne!(editor.active_window_id(), top_right);
+    assert!(
+        chosen.1 > top_right_rect.y,
+        "cursor row must pick the aligned lower right pane, got y={} top_y={}",
+        chosen.1,
+        top_right_rect.y
+    );
+    // Moving back left from that lower pane must return to the left pane, never above/below.
+    press_window_key(&mut editor, 'h');
+    let left_now = window_rect(&editor, 100, 31);
+    assert_eq!(left_now.0, 0);
+    assert_eq!(left_now.2, 50);
+
+    // Resizing changes geometry and navigation still uses the fresh rectangles.
+    command(&mut editor, "vertical resize 20");
+    let (_, _, lw_after, _) = window_rect(&editor, 100, 31);
+    assert_eq!(lw_after, 20, ":vertical resize must be gap-aware");
+    press_window_key(&mut editor, 'l');
+    command(&mut editor, "resize 8");
+    let (_, _, _, lh_after) = window_rect(&editor, 100, 31);
+    assert_eq!(lh_after, 8, ":resize must apply to the active pane");
+
+    // Swapping exchanged window position; directional navigation follows the new geometry.
+    let before_swap = window_rect(&editor, 100, 31);
+    let swapped_id = editor.active_window_id();
+    press_window_key(&mut editor, 'x');
+    let active_after_swap = editor.active_window_id();
+    let after_swap = window_rect(&editor, 100, 31);
+    assert_eq!(active_after_swap, swapped_id);
+    assert!(
+        after_swap.0 != before_swap.0 || after_swap.1 != before_swap.1,
+        "Ctrl-W x must move the active window to another geometric slot"
+    );
+    press_window_key(&mut editor, 'l');
+    let moved_right = window_rect(&editor, 100, 31);
+    assert_ne!(editor.active_window_id(), active_after_swap);
+    assert!(moved_right.0 >= after_swap.0 + after_swap.2);
+    press_window_key(&mut editor, 'h');
+    let back_left = window_rect(&editor, 100, 31);
+    assert!(back_left.0 < moved_right.0);
+
+    // Closing a window mutates the layout; navigation remains directional.
+    command(&mut editor, "close");
+    let mut layout = editor.layout(100, 31);
+    assert_eq!(layout.len(), 2);
+    layout.retain(|r| r.window == editor.active_window_id());
+    assert_eq!(layout.len(), 1);
+    editor.note_screen_size(100, 32);
+    for key in ['h', 'l', 'j', 'k'] {
+        let before_rect = window_rect(&editor, 100, 31);
+        let before_id = editor.active_window_id();
+        press_window_key(&mut editor, key);
+        if editor.active_window_id() != before_id {
+            let after = window_rect(&editor, 100, 31);
+            match key {
+                'h' => assert!(after.0 < before_rect.0),
+                'l' => assert!(after.0 > before_rect.0),
+                'k' => assert!(after.1 < before_rect.1),
+                'j' => assert!(after.1 > before_rect.1),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    // Narrow viewport still produces non-overlapping geometry and directional moves.
+    editor.note_screen_size(24, 8);
+    command(&mut editor, "only");
+    command(&mut editor, "vsplit");
+    command(&mut editor, "split");
+    let rects = editor.layout(24, 7);
+    assert_eq!(rects.len(), 3);
+    for (i, a) in rects.iter().enumerate() {
+        assert!(a.x as u32 + a.width as u32 <= 24);
+        assert!(a.y as u32 + a.height as u32 <= 7);
+        for b in &rects[i + 1..] {
+            let overlap_x = a.x < b.x + b.width && b.x < a.x + a.width;
+            let overlap_y = a.y < b.y + b.height && b.y < a.y + a.height;
+            assert!(!(overlap_x && overlap_y), "narrow panes must not overlap");
+        }
+    }
+    for key in ['h', 'l', 'j', 'k'] {
+        let before = window_rect(&editor, 24, 7);
+        let id = editor.active_window_id();
+        press_window_key(&mut editor, key);
+        if editor.active_window_id() != id {
+            let after = window_rect(&editor, 24, 7);
+            match key {
+                'h' => assert!(after.0 < before.0),
+                'l' => assert!(after.0 > before.0),
+                'k' => assert!(after.1 < before.1),
+                'j' => assert!(after.1 > before.1),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_ui_transitions_are_logged_without_user_toasts_but_failures_warn() {
+    use lugide_core::NotificationClass;
+
+    let dir = TempDir::new("notif-policy");
+    let mut editor = Editor::new(Options::default(), dir.path().to_path_buf());
+    editor.set_view_sizes(&[(editor.active_window_id(), 80, 22)]);
+    editor.dismiss_notifications();
+
+    // Open, hide, and reopen are visually obvious transitions: no toasts and no
+    // user-facing message log noise, while structured diagnostic history stays.
+    editor.toggle_floating_terminal();
+    editor.dismiss_notifications();
+    assert_eq!(editor.notifications().count(), 0);
+    let id = editor.floating_terminal().unwrap().terminal_id;
+    editor.toggle_floating_terminal(); // hide
+    assert_eq!(editor.notifications().count(), 0);
+    assert_eq!(editor.message_history().format_for_display(), "No messages");
+    assert!(editor.message_history().entries().any(|entry| {
+        entry.class == NotificationClass::UiTransition && entry.text.contains("hidden")
+    }));
+    editor.toggle_floating_terminal(); // reopen existing process
+    assert_eq!(editor.notifications().count(), 0);
+    assert_eq!(editor.message_history().format_for_display(), "No messages");
+
+    // A normal exit status 0 cleans up silently; a nonzero status is a real
+    // warning and remains visible to the user.
+    let cleanup = editor.on_terminal_exit(id, Some(0));
+    assert!(cleanup
+        .iter()
+        .any(|action| matches!(action, EditorAction::CloseTerminal(closed) if *closed == id)));
+    assert_eq!(editor.notifications().count(), 0);
+    assert_eq!(editor.message_history().format_for_display(), "No messages");
+    assert!(editor.message_history().entries().any(|entry| {
+        entry.class == NotificationClass::UiTransition && entry.text.contains("status 0")
+    }));
+
+    editor.toggle_floating_terminal();
+    let next_id = editor.floating_terminal().unwrap().terminal_id;
+    editor.dismiss_notifications();
+    let cleanup = editor.on_terminal_exit(next_id, Some(2));
+    assert!(matches!(
+        cleanup.as_slice(),
+        [EditorAction::CloseTerminal(_)]
+    ));
+    let toasts: Vec<_> = editor.notifications().collect();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].level, MessageLevel::Warning);
+    assert_eq!(toasts[0].class, NotificationClass::UserFacing);
+    assert!(toasts[0].text.contains("status 2"));
+    assert!(editor
+        .message_history()
+        .format_for_display()
+        .contains("status 2"));
+
+    // Closing and no-op close transitions stay silent; a real spawn failure is
+    // reported by the caller without a bogus "exited" toast.
+    editor.toggle_floating_terminal();
+    editor.dismiss_notifications();
+    let history_before_close = editor.message_history().format_for_display();
+    let close_actions = editor.close_floating_terminal(false);
+    assert_eq!(close_actions.len(), 1);
+    assert_eq!(editor.notifications().count(), 0);
+    let history_after_close = editor.message_history().format_for_display();
+    assert!(
+        !history_after_close.contains("Floating terminal closed"),
+        "UI close transition must not pollute user-facing :messages history"
+    );
+    assert!(!history_after_close.contains("No floating terminal open"));
+    editor.close_floating_terminal(false); // nothing open
+    assert_eq!(editor.notifications().count(), 0);
+    assert_eq!(
+        editor.message_history().format_for_display(),
+        history_after_close
+    );
+    assert!(editor.message_history().entries().any(|entry| {
+        entry.class == NotificationClass::UiTransition
+            && entry.text.contains("Floating terminal closed")
+    }));
+    let _ = history_before_close;
+}
+
+#[test]
+fn escape_cancels_all_pending_native_sequences_without_errors_or_stale_state() {
+    let dir = TempDir::new("esc-cancel");
+    let mut editor = editor_with_file(&dir, "esc.txt", "alpha beta\ngamma delta\n");
+    editor.dismiss_notifications();
+
+    let assert_clean = |editor: &mut Editor, label: &str| {
+        assert!(
+            !editor.has_active_native_sequence(),
+            "{label}: native sequence state must be cleared after Esc"
+        );
+        assert!(
+            editor.input_count_for_test().is_none(),
+            "{label}: count cleared"
+        );
+        assert_eq!(
+            editor.mode(),
+            Mode::Normal,
+            "{label}: Esc cancellation must restore Normal mode when appropriate"
+        );
+        let error_toasts: Vec<String> = editor
+            .notifications()
+            .filter(|n| n.level == MessageLevel::Error)
+            .map(|n| n.text.clone())
+            .collect();
+        assert!(
+            error_toasts.is_empty(),
+            "{label}: Esc must not emit errors: {error_toasts:?}"
+        );
+        editor.dismiss_notifications();
+    };
+
+    // Every Normal native prefix depth cancels cleanly and completely.
+    for (label, keys) in [
+        ("count", vec![ch('3')]),
+        ("register", vec![ch('"')]),
+        ("macro-record", vec![ch('q')]),
+        ("macro-replay", vec![ch('@')]),
+        ("find-char", vec![ch('f')]),
+        ("replace-char", vec![ch('r')]),
+        ("g-prefix", vec![ch('g')]),
+        ("z-prefix", vec![ch('z')]),
+        ("window-prefix", vec![ctrl('w')]),
+        ("operator", vec![ch('d')]),
+        ("operator-text-object", vec![ch('d'), ch('i')]),
+        ("operator-find", vec![ch('d'), ch('f')]),
+        ("operator-g", vec![ch('d'), ch('g')]),
+    ] {
+        send(&mut editor, &keys);
+        editor.handle_key(esc());
+        assert_clean(&mut editor, label);
+        // The next key is processed normally from a fresh state.
+        editor.handle_key(ch('h'));
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+    assert_eq!(editor.current_buffer().text(), "alpha beta\ngamma delta");
+
+    // Insert register pending: first Esc cancels only the pending prompt, the
+    // next Esc exits Insert mode normally.
+    editor.handle_key(ch('i'));
+    editor.handle_key(ctrl('r'));
+    assert!(editor.has_active_native_sequence());
+    editor.handle_key(esc());
+    assert_eq!(editor.mode(), Mode::Insert);
+    assert!(!editor.has_active_native_sequence());
+    editor.handle_key(esc());
+    assert_eq!(editor.mode(), Mode::Normal);
+    editor.dismiss_notifications();
+    assert!(!editor
+        .notifications()
+        .any(|n| n.level == MessageLevel::Error));
+
+    // Visual pending text object / find: Esc cancels pending interaction while
+    // remaining in Visual; next Esc exits Visual normally.
+    editor.handle_key(ch('v'));
+    editor.handle_key(ch('i'));
+    assert!(editor.has_active_native_sequence());
+    editor.handle_key(esc());
+    assert!(matches!(editor.mode(), Mode::Visual(_)));
+    assert!(!editor.has_active_native_sequence());
+    editor.handle_key(esc());
+    assert_eq!(editor.mode(), Mode::Normal);
+
+    // Command-line and search prompts cancel without errors and leave Normal.
+    editor.handle_key(ch(':'));
+    editor.handle_key(ch('a'));
+    editor.handle_key(esc());
+    assert_eq!(editor.mode(), Mode::Normal);
+    editor.handle_key(ch('/'));
+    editor.handle_key(ch('x'));
+    editor.handle_key(esc());
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert!(editor
+        .notifications()
+        .all(|n| n.level != MessageLevel::Error));
+
+    // Clean Normal Esc remains a no-op with no error.
+    editor.handle_key(esc());
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert!(!editor.has_active_native_sequence());
+}
+
+#[test]
+fn folding_state_stays_collapsed_across_scroll_resize_focus_edits_and_undo_redo() {
+    let dir = TempDir::new("fold-stability");
+    let source = "let pre = 0;\nfn a() {\n    let x = 1;\n    let y = 2;\n}\nlet mid = 1;\nfn b() {\n    if true {\n        let inner = 1;\n    }\n    let tail = 2;\n}\nlet end = 3;\n";
+    let mut editor = editor_with_file(&dir, "folds.rs", source);
+    let wid = editor.active_window_id();
+    editor.set_view_sizes(&[(wid, 60, 12)]);
+    assert_eq!(editor.current_buffer().language().name(), "rust");
+
+    // Close outer function folds and a nested if fold.
+    goto_line_absolute(&mut editor, 1);
+    send(&mut editor, &[ch('z'), ch('c')]);
+    assert!(editor.current_buffer().closed_fold_at(1).is_some());
+    goto_line_absolute(&mut editor, 6);
+    send(&mut editor, &[ch('z'), ch('c')]);
+    assert!(editor.current_buffer().closed_fold_at(6).is_some());
+    // Open the outer fold briefly to close the nested inner fold, then close
+    // the outer fold again: both identities remain independently recorded.
+    send(&mut editor, &[ch('z'), ch('o')]);
+    goto_line_absolute(&mut editor, 7);
+    send(&mut editor, &[ch('z'), ch('c')]);
+    assert!(editor.current_buffer().closed_fold_at(7).is_some());
+    goto_line_absolute(&mut editor, 6);
+    send(&mut editor, &[ch('z'), ch('c')]);
+    assert!(editor.current_buffer().closed_fold_at(6).is_some());
+    let summary = editor
+        .current_buffer()
+        .fold_summary(editor.current_buffer().closed_fold_at(1).unwrap());
+    assert!(summary.contains("fn a"), "fold summary: {summary:?}");
+
+    let assert_folded = |editor: &Editor, label: &str| {
+        let buf = editor.current_buffer();
+        assert!(
+            buf.closed_fold_at(1).is_some(),
+            "{label}: fn a must stay folded"
+        );
+        assert!(
+            buf.closed_fold_at(6).is_some(),
+            "{label}: fn b must stay folded"
+        );
+        assert!(
+            buf.closed_fold_at(7).is_some(),
+            "{label}: nested if must stay folded"
+        );
+    };
+    let assert_top_visible = |editor: &Editor, label: &str| {
+        let buf = editor.current_buffer();
+        let top = editor.current_window().top_line();
+        if let Some(fold) = buf.closed_fold_covering(top) {
+            assert_eq!(
+                top, fold.start_line,
+                "{label}: top_line {top} must not render a hidden fold body"
+            );
+        }
+    };
+
+    // Scrolling down/up through folds never mutates fold state and never leaves
+    // the viewport anchored inside a hidden fold body.
+    for _ in 0..25 {
+        editor.handle_key(ch('j'));
+        assert_folded(&editor, "scroll down");
+        assert_top_visible(&editor, "scroll down");
+    }
+    send(&mut editor, &[ctrl('d')]);
+    assert_folded(&editor, "half-page down");
+    assert_top_visible(&editor, "half-page down");
+    for _ in 0..20 {
+        editor.handle_key(ch('k'));
+        assert_folded(&editor, "scroll up");
+        assert_top_visible(&editor, "scroll up");
+    }
+    send(&mut editor, &[ctrl('u')]);
+    assert_folded(&editor, "half-page up");
+    send(&mut editor, &[ch('z'), ch('b')]);
+    assert_folded(&editor, "zb");
+    assert_top_visible(&editor, "zb");
+    send(&mut editor, &[ch('z'), ch('t')]);
+    assert_folded(&editor, "zt");
+    assert_top_visible(&editor, "zt");
+    send(&mut editor, &[ch('z'), ch('z')]);
+    assert_folded(&editor, "zz");
+    assert_top_visible(&editor, "zz");
+
+    // Terminal resize preserves folds.
+    editor.set_view_sizes(&[(wid, 60, 7)]);
+    assert_folded(&editor, "resize small");
+    assert_top_visible(&editor, "resize small");
+    editor.set_view_sizes(&[(wid, 100, 24)]);
+    assert_folded(&editor, "resize large");
+    assert_top_visible(&editor, "resize large");
+
+    // Focus changes between split windows displaying the same buffer preserve folds.
+    command(&mut editor, "vsplit");
+    assert_folded(&editor, "vsplit focus new window");
+    press_window_key(&mut editor, 'l');
+    assert_folded(&editor, "focus sibling window");
+    press_window_key(&mut editor, 'h');
+    command(&mut editor, "only");
+    assert_folded(&editor, "only window");
+
+    // Editing above a folded region shifts fold identities with the lines.
+    goto_line_absolute(&mut editor, 0);
+    editor.handle_key(ch('o'));
+    type_text(&mut editor, "let inserted = 1;");
+    editor.handle_key(esc());
+    assert!(editor.current_buffer().closed_fold_at(2).is_some());
+    assert!(editor.current_buffer().closed_fold_at(7).is_some());
+    assert!(editor.current_buffer().closed_fold_at(8).is_some());
+
+    // Undo/redo preserve the remapped/restored closed folds.
+    editor.handle_key(ch('u'));
+    assert_folded(&editor, "after undo above edit");
+    editor.handle_key(ctrl('r'));
+    assert!(editor.current_buffer().closed_fold_at(2).is_some());
+    assert!(editor.current_buffer().closed_fold_at(7).is_some());
+    assert!(editor.current_buffer().closed_fold_at(8).is_some());
+
+    // Editing below folded regions keeps them closed; expanding/reopening outer
+    // reveals the independently closed inner fold, and collapse/expand repeats.
+    goto_line_absolute(&mut editor, 20);
+    editor.handle_key(ch('o'));
+    type_text(&mut editor, "let below = 1;");
+    editor.handle_key(esc());
+    assert!(editor.current_buffer().closed_fold_at(2).is_some());
+    assert!(editor.current_buffer().closed_fold_at(7).is_some());
+    assert!(editor.current_buffer().closed_fold_at(8).is_some());
+    goto_line_absolute(&mut editor, 7);
+    send(&mut editor, &[ch('z'), ch('o')]);
+    assert!(editor.current_buffer().closed_fold_at(7).is_none());
+    assert!(editor.current_buffer().closed_fold_at(8).is_some());
+    goto_line_absolute(&mut editor, 7);
+    send(&mut editor, &[ch('z'), ch('c')]);
+    assert!(editor.current_buffer().closed_fold_at(7).is_some());
+    send(&mut editor, &[ch('z'), ch('R')]);
+    assert!(editor.current_buffer().closed_fold_at(2).is_none());
+    assert!(editor.current_buffer().closed_fold_at(7).is_none());
+    assert!(editor.current_buffer().closed_fold_at(8).is_none());
+}
+
+#[test]
+fn shift_hjkl_and_shift_arrows_jump_with_config_folds_visual_and_safe_insert_text() {
+    let dir = TempDir::new("shift-jump");
+    let lines: String = (0..30)
+        .map(|i| format!("line {i:02} abcdefghij\n"))
+        .collect();
+    let mut editor = editor_with_file(&dir, "jump.txt", &lines);
+    let wid = editor.active_window_id();
+    editor.set_view_sizes(&[(wid, 50, 20)]);
+    command(&mut editor, "set jumpstep=3");
+
+    // Uppercase letters jump by the configured step in Normal mode.
+    send(&mut editor, &[ch('g'), ch('g')]);
+    editor.handle_key(ch('J'));
+    assert_eq!(editor.current_window().cursor().line, 3);
+    let shift_down = KeyEvent {
+        code: KeyCode::Down,
+        modifiers: lugide_input::Modifiers {
+            ctrl: false,
+            alt: false,
+            shift: true,
+        },
+    };
+    let shift_up = KeyEvent {
+        code: KeyCode::Up,
+        modifiers: lugide_input::Modifiers {
+            ctrl: false,
+            alt: false,
+            shift: true,
+        },
+    };
+    let shift_right = KeyEvent {
+        code: KeyCode::Right,
+        modifiers: lugide_input::Modifiers {
+            ctrl: false,
+            alt: false,
+            shift: true,
+        },
+    };
+    let shift_left = KeyEvent {
+        code: KeyCode::Left,
+        modifiers: lugide_input::Modifiers {
+            ctrl: false,
+            alt: false,
+            shift: true,
+        },
+    };
+    editor.handle_key(shift_down);
+    assert_eq!(editor.current_window().cursor().line, 6);
+    editor.handle_key(shift_up);
+    assert_eq!(editor.current_window().cursor().line, 3);
+    editor.handle_key(ch('K'));
+    assert_eq!(editor.current_window().cursor().line, 0);
+    editor.handle_key(ch('K'));
+    assert_eq!(
+        editor.current_window().cursor().line,
+        0,
+        "up jump clamps at boundary"
+    );
+    editor.handle_key(ch('L'));
+    assert_eq!(editor.current_window().cursor().col, 3);
+    editor.handle_key(shift_right);
+    assert_eq!(editor.current_window().cursor().col, 6);
+    editor.handle_key(shift_left);
+    assert_eq!(editor.current_window().cursor().col, 3);
+    editor.handle_key(ch('H'));
+    assert_eq!(
+        editor.current_window().cursor().col,
+        0,
+        "left jump clamps at boundary"
+    );
+    // Counts scale jump distance.
+    send(&mut editor, &[ch('2'), ch('J')]);
+    assert_eq!(editor.current_window().cursor().line, 6);
+
+    // Shift movement skips closed folds and respects document boundaries.
+    let fold_source = "fn f() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\nafter1\nafter2\nafter3\nafter4\n";
+    let mut folded = editor_with_file(&dir, "jump.rs", fold_source);
+    folded.set_view_sizes(&[(folded.active_window_id(), 50, 15)]);
+    command(&mut folded, "set jumpstep=3");
+    send(&mut folded, &[ch('g'), ch('g')]);
+    send(&mut folded, &[ch('z'), ch('c')]);
+    assert!(folded.current_buffer().closed_fold_at(0).is_some());
+    folded.handle_key(ch('J'));
+    assert!(
+        !folded
+            .current_buffer()
+            .closed_fold_covering(folded.current_window().cursor().line)
+            .is_some_and(|fold| folded.current_window().cursor().line > fold.start_line),
+        "jump must not land in hidden fold body"
+    );
+    assert_eq!(folded.current_window().cursor().line, 7);
+    folded.handle_key(ch('K'));
+    assert_eq!(folded.current_window().cursor().line, 0);
+
+    // Visual mode conserves the anchor and extends selection with jump movement.
+    send(&mut editor, &[ch('g'), ch('g')]);
+    editor.handle_key(ch('v'));
+    let anchor_before = editor.visual_selection().unwrap().anchor;
+    editor.handle_key(ch('J'));
+    editor.handle_key(shift_right);
+    let selection = editor
+        .visual_selection()
+        .expect("visual selection preserved");
+    assert_eq!(selection.anchor, anchor_before);
+    assert_eq!(selection.cursor.line, 3);
+    assert_eq!(selection.cursor.col, 3);
+    editor.handle_key(esc());
+    assert!(editor.visual_selection().is_none());
+    assert_eq!(editor.mode(), Mode::Normal);
+
+    // Uppercase text entry in Insert mode is completely unaffected.
+    send(&mut editor, &[ch('g'), ch('g')]);
+    editor.handle_key(ch('i'));
+    type_text(&mut editor, "HJKL");
+    assert_eq!(editor.mode(), Mode::Insert);
+    assert!(editor.current_buffer().line(0).unwrap().starts_with("HJKL"));
+    editor.handle_key(esc());
+    assert_eq!(editor.mode(), Mode::Normal);
+}
+
+#[test]
+fn scrolloff_and_sidescrolloff_keep_comfortable_context_across_moves_folds_wrap_resize_and_splits()
+{
+    let dir = TempDir::new("scrolloff");
+    let lines: String = (0..80)
+        .map(|i| format!("line {i:03} abcdefghij\n"))
+        .collect();
+    let mut editor = editor_with_file(&dir, "scroll.txt", &lines);
+    let wid = editor.active_window_id();
+    editor.set_view_sizes(&[(wid, 50, 20)]);
+    assert_eq!(editor.effective_options(wid).scrolloff, 5);
+
+    // Moving down scrolls before the cursor reaches the bottom edge.
+    for _ in 0..10 {
+        editor.handle_key(ch('j'));
+    }
+    assert_eq!(editor.current_window().cursor().line, 10);
+    assert_eq!(editor.current_window().top_line(), 0);
+    for _ in 0..5 {
+        editor.handle_key(ch('j'));
+    }
+    let cursor_line = editor.current_window().cursor().line;
+    let top = editor.current_window().top_line();
+    let row = cursor_line.saturating_sub(top);
+    assert_eq!(cursor_line, 15);
+    assert!(
+        (5..=14).contains(&row),
+        "cursor row {row} must keep scrolloff margins"
+    );
+    assert!(top >= 1);
+    // Moving back up scrolls only when the top margin is threatened.
+    for _ in 0..10 {
+        editor.handle_key(ch('k'));
+    }
+    let row = editor.current_window().cursor().line - editor.current_window().top_line();
+    assert!(row >= 5, "upward movement preserves top context row={row}");
+
+    // Configurable scrolloff and safe clamping on short viewports.
+    command(&mut editor, "set scrolloff=2");
+    editor.set_view_sizes(&[(wid, 50, 5)]);
+    assert_eq!(editor.effective_options(wid).scrolloff, 2);
+    send(&mut editor, &[ch('g'), ch('g')]);
+    for _ in 0..8 {
+        editor.handle_key(ch('j'));
+    }
+    let cursor = editor.current_window().cursor().line;
+    let top = editor.current_window().top_line();
+    assert!(cursor >= top && cursor < top + 5);
+
+    // Horizontal margin keeps columns of context on long nowrap lines.
+    command(&mut editor, "set nowrap sidescrolloff=2");
+    editor.set_view_sizes(&[(wid, 16, 12)]);
+    for _ in 0..25 {
+        editor.handle_key(ch('l'));
+    }
+    let win = editor.current_window().clone();
+    let left = win.left_col();
+    assert!(
+        left > 0,
+        "horizontal scrolling must engage with sidescrolloff"
+    );
+    assert!(
+        win.cursor().col >= left + 2,
+        "cursor col {} must keep sidescrolloff from left {}",
+        win.cursor().col,
+        left
+    );
+
+    // Multiple splits maintain independent scroll margins and keep folds closed.
+    let fold_source =
+        "fn outer() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n}\n"
+            .to_string()
+            + &(0..40).map(|i| format!("after {i}\n")).collect::<String>();
+    let mut folded = editor_with_file(&dir, "scroll.rs", &fold_source);
+    command(&mut folded, "split");
+    let top_wid = folded.active_window_id();
+    press_window_key(&mut folded, 'j');
+    let bottom_wid = folded.active_window_id();
+    folded.set_view_sizes(&[(top_wid, 50, 8), (bottom_wid, 50, 18)]);
+    command(&mut folded, "set scrolloff=4");
+    send(&mut folded, &[ch('g'), ch('g')]);
+    send(&mut folded, &[ch('z'), ch('c')]);
+    assert!(folded.current_buffer().closed_fold_at(0).is_some());
+    for _ in 0..25 {
+        folded.handle_key(ch('j'));
+    }
+    let bottom_cursor = folded.current_window().cursor().line;
+    let bottom_top = folded.current_window().top_line();
+    assert!(bottom_cursor >= bottom_top && bottom_cursor < bottom_top + 18);
+    assert!(folded.current_buffer().closed_fold_at(0).is_some());
+    assert!(folded
+        .current_buffer()
+        .closed_fold_covering(bottom_top)
+        .is_none_or(|fold| bottom_top == fold.start_line));
+    press_window_key(&mut folded, 'k');
+    folded.set_view_sizes(&[(top_wid, 50, 8)]);
+    let top_cursor = folded.current_window().cursor().line;
+    let top_top = folded.current_window().top_line();
+    assert!(top_cursor >= top_top && top_cursor < top_top + 8);
+
+    // Wrapped lines count visual rows and keep the cursor inside the viewport.
+    let long_lines: String = (0..30)
+        .map(|i| format!("`{i:02}` {}\n", "abcdefghij".repeat(12)))
+        .collect();
+    let mut wrapped = editor_with_file(&dir, "wrap.txt", &long_lines);
+    let wwid = wrapped.active_window_id();
+    wrapped.set_view_sizes(&[(wwid, 24, 9)]);
+    command(&mut wrapped, "set scrolloff=2 wrap");
+    for _ in 0..12 {
+        wrapped.handle_key(ch('j'));
+    }
+    let cursor = wrapped.current_window().cursor().line;
+    let top = wrapped.current_window().top_line();
+    assert!(cursor >= top, "wrapped cursor must be at/below view top");
+    assert!(top > 0, "wrapped scrolling should advance view top");
 }

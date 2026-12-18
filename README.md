@@ -47,7 +47,8 @@ to a verified host terminal.
   mapping catalogue for the current mode; the catalogue is display-only, so
   the next key still dispatches normally (`Ctrl-W`, `g`, `v`, etc.). Hints stay
   synchronized with the effective registry, ownership layers, mode changes,
-  and leader changes. `<Leader>?` lists all mappings. Redundant leader
+  and leader changes; Which-Key is the single discovery UI (the old
+  `<Leader>?` / `:Keymaps` panel is removed). Redundant leader
   shortcuts were removed; native `Ctrl-W` remains the primary window-management
   interface and `:FindFiles`/`<Leader>ff` remains the single file fuzzy finder.
 - **Native UI**: shared Card and layout-manager layer (header integrated in the
@@ -64,7 +65,22 @@ to a verified host terminal.
   defaults work without configuration and can be tuned through `.rs` builders.
 - **Wrapping-aware navigation**: Unicode- and tab-aware visual-line movement
   for `j`/`k`/`gj`/`gk`, half-page and page scrolling, insert-mode arrows, and
-  terminal resize handling.
+  terminal resize handling. Comfortable scrolloff (default 5 lines) and
+  sidescrolloff (default 2 columns) keep context around the cursor; `H/J/K/L`
+  and Shift+arrows perform configurable jump movement (`jumpstep`, default 5)
+  in Normal/Visual while Insert typing stays literal.
+- **Geometry-based window navigation**: `Ctrl-W h/j/k/l`/arrows use actual
+  post-separator pane rectangles (directional only, overlap/distance scoring,
+  boundary retention), and `Ctrl-W x` swaps layout slots.
+- **Stable syntax folding**: closed folds stay folded across scrolling, resize,
+  focus changes, edits, undo/redo; folded rows render `▸ [folded: N lines]`
+  with a header summary.
+- **Contextual registry-driven Which-Key**: native, builtin, config, runtime,
+  and extension mappings carry typed context metadata (mode, buffer type,
+  filetype, buffer id, focused surface) and prompt descriptors; hints filter by
+  the live context. `Esc` is a universal clean cancellation key; Finder paths
+  are formatted once (workspace-relative, `~/`, or absolute); live grep uses the
+  native search pattern semantics with match-focused previews and open-at-match.
 - **Multicursor**: `Ctrl-N` selects successive occurrences, `Ctrl-P` removes
   the last, and simultaneous Insert edits are transactional with one undo
   group.

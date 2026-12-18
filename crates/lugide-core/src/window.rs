@@ -143,13 +143,8 @@ impl LayoutNode {
                     }
                     // Reserve one row between horizontally stacked panes for a
                     // visible separator border when there is room for it.
-                    let gap = if total >= 3 { 1 } else { 0 };
-                    let usable = total.saturating_sub(gap).max(1);
-                    let min_h = if usable >= 4 { 2 } else { 1 };
-                    let raw = ((usable as f32) * ratio).round() as u16;
-                    let first_h = raw.clamp(min_h, usable.saturating_sub(min_h).max(min_h));
-                    let first_h = first_h.min(usable.saturating_sub(1)).max(1);
-                    let second_h = usable.saturating_sub(first_h).max(1);
+                    let gap = axis_gap(total);
+                    let (first_h, second_h) = split_axis_lengths(total, *ratio, 2, 4);
                     let first_rect = WindowRect {
                         window: 0,
                         x: area.x,
@@ -175,13 +170,8 @@ impl LayoutNode {
                     }
                     // Reserve one column between side-by-side panes for a
                     // visible separator border when there is room for it.
-                    let gap = if total >= 3 { 1 } else { 0 };
-                    let usable = total.saturating_sub(gap).max(1);
-                    let min_w = if usable >= 8 { 4 } else { 1 };
-                    let raw = ((usable as f32) * ratio).round() as u16;
-                    let first_w = raw.clamp(min_w, usable.saturating_sub(min_w).max(min_w));
-                    let first_w = first_w.min(usable.saturating_sub(1)).max(1);
-                    let second_w = usable.saturating_sub(first_w).max(1);
+                    let gap = axis_gap(total);
+                    let (first_w, second_w) = split_axis_lengths(total, *ratio, 4, 8);
                     let first_rect = WindowRect {
                         window: 0,
                         x: area.x,
@@ -226,7 +216,8 @@ impl LayoutNode {
                 let direct_first = matches!(**first, LayoutNode::Leaf(w) if w == target);
                 let direct_second = matches!(**second, LayoutNode::Leaf(w) if w == target);
                 if (*sd == dir) && (direct_first || direct_second) {
-                    let axis = parent_axis as f32;
+                    let usable = parent_axis.saturating_sub(axis_gap(parent_axis));
+                    let axis = usable as f32;
                     if axis <= 0.0 {
                         return false;
                     }
@@ -245,15 +236,20 @@ impl LayoutNode {
                     *ratio = new_ratio.clamp(0.08, 0.92);
                     true
                 } else {
-                    // Extent of the child along the target axis.
-                    let axis_total = parent_axis as f32;
+                    // Extent of the child along the target axis, using the same
+                    // separator-gap-aware lengths as `place` so resize and
+                    // rendered rectangles never drift.
                     let child_axis_u16 = if *sd == dir {
-                        let first_axis = (axis_total * *ratio).round().max(1.0);
+                        let (first_axis, second_axis) = split_axis_lengths(
+                            parent_axis,
+                            *ratio,
+                            if *sd == SplitDir::Horizontal { 2 } else { 4 },
+                            if *sd == SplitDir::Horizontal { 4 } else { 8 },
+                        );
                         if first.contains(target) {
-                            first_axis as u16
+                            first_axis
                         } else {
-                            let other = (axis_total - first_axis).round().max(1.0);
-                            other as u16
+                            second_axis
                         }
                     } else {
                         parent_axis.max(1)
@@ -262,6 +258,40 @@ impl LayoutNode {
                     let child = if go_first { first } else { second };
                     child.resize(target, dir, amount, absolute, child_axis_u16)
                 }
+            }
+        }
+    }
+
+    pub(crate) fn swap_leaves(&mut self, a: WindowId, b: WindowId) -> bool {
+        if a == b {
+            return false;
+        }
+        let mut found_a = false;
+        let mut found_b = false;
+        self.swap_leaves_inner(a, b, &mut found_a, &mut found_b);
+        found_a && found_b
+    }
+
+    fn swap_leaves_inner(
+        &mut self,
+        a: WindowId,
+        b: WindowId,
+        found_a: &mut bool,
+        found_b: &mut bool,
+    ) {
+        match self {
+            LayoutNode::Leaf(w) => {
+                if *w == a {
+                    *w = b;
+                    *found_a = true;
+                } else if *w == b {
+                    *w = a;
+                    *found_b = true;
+                }
+            }
+            LayoutNode::Split { first, second, .. } => {
+                first.swap_leaves_inner(a, b, found_a, found_b);
+                second.swap_leaves_inner(a, b, found_a, found_b);
             }
         }
     }
@@ -289,6 +319,37 @@ impl LayoutNode {
             }
         }
     }
+}
+
+/// One-cell gap reserved between adjacent panes when there is room.
+pub(crate) fn axis_gap(total: u16) -> u16 {
+    if total >= 3 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Split a parent axis into two child extents exactly as `place` does.
+pub(crate) fn split_axis_lengths(
+    total: u16,
+    ratio: f32,
+    min_first: u16,
+    min_usable: u16,
+) -> (u16, u16) {
+    if total < 2 {
+        return (total.max(1), 0);
+    }
+    let gap = axis_gap(total);
+    let usable = total.saturating_sub(gap).max(1);
+    let min = if usable >= min_usable { min_first } else { 1 };
+    let raw = ((usable as f32) * ratio).round() as u16;
+    let first = raw
+        .clamp(min, usable.saturating_sub(min).max(min))
+        .min(usable.saturating_sub(1))
+        .max(1);
+    let second = usable.saturating_sub(first).max(1);
+    (first, second)
 }
 
 fn remove_leaf_inner(node: &LayoutNode, target: WindowId, found: &mut bool) -> Option<LayoutNode> {

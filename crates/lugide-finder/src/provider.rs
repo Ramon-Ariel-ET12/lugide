@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ignore::WalkBuilder;
-use regex::{Regex, RegexBuilder};
+use lugide_search::{SearchOptions, SearchPattern};
 
+use crate::path_format::PathFormatContext;
 use crate::types::{FinderItem, FinderKind, FinderLocation, FinderMatch};
 
 /// Maximum bytes inspected for one grep file.
@@ -29,19 +30,16 @@ pub trait SearchProvider: Send + 'static {
         let _ = (query, cancel);
         Vec::new()
     }
-}
 
-/// Build the smartcase regex used by live grep and preview highlight.
-pub(crate) fn compile_smartcase_regex(query: &str) -> Option<Regex> {
-    if query.is_empty() {
-        return None;
+    /// Query-driven providers can surface a structured query error (for
+    /// example an invalid regex) without aborting the background session.
+    fn search_query_result(
+        &self,
+        query: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<FinderMatch>, String> {
+        Ok(self.search_query(query, cancel))
     }
-    let has_uppercase = query.chars().any(char::is_uppercase);
-    RegexBuilder::new(query)
-        .case_insensitive(!has_uppercase)
-        .multi_line(false)
-        .build()
-        .ok()
 }
 
 /// File walker rooted at a directory.
@@ -85,6 +83,7 @@ impl FileProvider {
 impl SearchProvider for FileProvider {
     fn collect(&self, cancel: &AtomicBool) -> Vec<FinderItem> {
         walk_provider(
+            &self.root,
             &self.root,
             FinderKind::Files,
             self.hidden,
@@ -158,6 +157,7 @@ impl SearchProvider for GitFilesProvider {
         };
         walk_provider(
             root,
+            &self.start,
             FinderKind::GitFiles,
             self.hidden,
             true,
@@ -212,6 +212,7 @@ impl DirectoryProvider {
 impl SearchProvider for DirectoryProvider {
     fn collect(&self, cancel: &AtomicBool) -> Vec<FinderItem> {
         walk_provider(
+            &self.root,
             &self.root,
             FinderKind::Directories,
             self.hidden,
@@ -273,6 +274,8 @@ pub struct GrepProvider {
     pub max_files: usize,
     pub max_matches: usize,
     pub max_file_bytes: u64,
+    pub ignorecase: bool,
+    pub smartcase: bool,
 }
 
 impl GrepProvider {
@@ -284,6 +287,8 @@ impl GrepProvider {
             max_files: 20_000,
             max_matches: 500,
             max_file_bytes: GREP_MAX_FILE_BYTES,
+            ignorecase: true,
+            smartcase: true,
         }
     }
 
@@ -306,6 +311,16 @@ impl GrepProvider {
         self.max_matches = max_matches;
         self
     }
+
+    pub fn ignorecase(mut self, ignorecase: bool) -> Self {
+        self.ignorecase = ignorecase;
+        self
+    }
+
+    pub fn smartcase(mut self, smartcase: bool) -> Self {
+        self.smartcase = smartcase;
+        self
+    }
 }
 
 impl SearchProvider for GrepProvider {
@@ -322,12 +337,24 @@ impl SearchProvider for GrepProvider {
     }
 
     fn search_query(&self, query: &str, cancel: &AtomicBool) -> Vec<FinderMatch> {
+        self.search_query_result(query, cancel).unwrap_or_default()
+    }
+
+    fn search_query_result(
+        &self,
+        query: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<FinderMatch>, String> {
         if query.trim().is_empty() || cancel.load(Ordering::Relaxed) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let Some(regex) = compile_smartcase_regex(query) else {
-            return Vec::new();
+        let options = SearchOptions {
+            ignorecase: self.ignorecase,
+            smartcase: self.smartcase,
+            wrapscan: false,
         };
+        let pattern = SearchPattern::compile(query, &options).map_err(|err| err.0)?;
+        let path_context = PathFormatContext::for_workspace(self.root.clone());
         let mut builder = WalkBuilder::new(&self.root);
         builder
             .hidden(!self.hidden)
@@ -365,6 +392,9 @@ impl SearchProvider for GrepProvider {
             if metadata.len() > self.max_file_bytes {
                 continue;
             }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
@@ -377,11 +407,7 @@ impl SearchProvider for GrepProvider {
             let Ok(content) = String::from_utf8(bytes) else {
                 continue;
             };
-            let relative = path
-                .strip_prefix(&self.root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let display_path = path_context.format(&path);
             for (line_idx, line) in content.split('\n').enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     break 'walk;
@@ -390,34 +416,25 @@ impl SearchProvider for GrepProvider {
                     break 'walk;
                 }
                 let line = line.strip_suffix('\r').unwrap_or(line);
-                let mut matches = regex.find_iter(line);
-                let Some(first) = matches.next() else {
+                let matches_on_line = pattern.find_all_in_line(line);
+                let Some(first) = matches_on_line.first().copied() else {
                     continue;
                 };
-                let match_byte = first.start();
-                let column = line[..match_byte].chars().count();
-                let snippet = trim_snippet(line);
-                let snippet_matches = regex
-                    .find_iter(&snippet)
-                    .map(|found| {
-                        let start = snippet[..found.start()].chars().count() as u32;
-                        let end = snippet[..found.end()].chars().count() as u32;
-                        (start, end)
-                    })
-                    .collect::<Vec<_>>();
+                let column = first.0;
+                let (snippet, snippet_matches) = build_grep_snippet(line, &matches_on_line);
                 let prefix = format!("{}:{}  ", line_idx + 1, column + 1);
                 let prefix_chars = prefix.chars().count() as u32;
                 let mut subtitle_indices = Vec::new();
                 for (start, end) in &snippet_matches {
                     for index in *start..*end {
-                        subtitle_indices.push(prefix_chars + index);
+                        subtitle_indices.push(prefix_chars + index as u32);
                     }
                 }
                 subtitle_indices.sort_unstable();
                 subtitle_indices.dedup();
                 let item = FinderItem::new(
                     format!("{}:{}:{}", path.display(), line_idx + 1, column + 1),
-                    relative.clone(),
+                    display_path.clone(),
                     format!("{prefix}{snippet}"),
                     Some(path.clone()),
                     FinderKind::Grep,
@@ -432,23 +449,62 @@ impl SearchProvider for GrepProvider {
                 });
             }
         }
-        results
+        Ok(results)
     }
 }
 
-fn trim_snippet(line: &str) -> String {
-    let trimmed = line.trim();
-    if trimmed.chars().count() <= GREP_SNIPPET_CHARS {
-        trimmed.to_string()
-    } else {
-        let mut out: String = trimmed.chars().take(GREP_SNIPPET_CHARS).collect();
-        out.push('…');
-        out
+/// Build a bounded snippet centred on the first match, preserving leading
+/// whitespace and mapping every visible match to snippet-relative char ranges.
+fn build_grep_snippet(line: &str, matches: &[(usize, usize)]) -> (String, Vec<(usize, usize)>) {
+    let chars: Vec<char> = line.chars().collect();
+    let total = chars.len();
+    if total <= GREP_SNIPPET_CHARS {
+        return (line.to_string(), matches.to_vec());
     }
+    let first = matches.first().copied().unwrap_or((0, 1));
+    let max = GREP_SNIPPET_CHARS.max(4);
+    let budget = max.saturating_sub(2);
+    let first_len = first.1.saturating_sub(first.0).max(1).min(budget);
+    let before = budget.saturating_sub(first_len) / 3;
+    let mut start = first.0.saturating_sub(before);
+    let mut end = start.saturating_add(budget).min(total);
+    if end < first.1 {
+        end = first.1.min(total);
+        start = end.saturating_sub(budget);
+    }
+    let has_prefix = start > 0;
+    let has_suffix = end < total;
+    let mut out = String::new();
+    if has_prefix {
+        out.push('…');
+    }
+    let offset = usize::from(has_prefix);
+    for ch in &chars[start..end] {
+        out.push(*ch);
+    }
+    if has_suffix {
+        out.push('…');
+    }
+    let mapped = matches
+        .iter()
+        .filter_map(|(match_start, match_end)| {
+            let clipped_start = (*match_start).max(start);
+            let clipped_end = (*match_end).min(end);
+            if clipped_start >= clipped_end {
+                return None;
+            }
+            Some((
+                offset + (clipped_start - start),
+                offset + (clipped_end - start),
+            ))
+        })
+        .collect();
+    (out, mapped)
 }
 
 fn walk_provider(
     root: &PathBuf,
+    workspace_root: &Path,
     kind: FinderKind,
     include_hidden: bool,
     respect_gitignore: bool,
@@ -458,6 +514,7 @@ fn walk_provider(
     if cancel.load(Ordering::Relaxed) || max_items == 0 {
         return Vec::new();
     }
+    let path_context = PathFormatContext::for_workspace(workspace_root.to_path_buf());
 
     let mut builder = WalkBuilder::new(root);
     builder
@@ -497,10 +554,15 @@ fn walk_provider(
         }
 
         let path = entry.path().to_path_buf();
-        let relative = path.strip_prefix(root).unwrap_or(&path);
-        let title = relative.to_string_lossy().replace('\\', "/");
+        let title = path_context.format(&path);
         let id = path.to_string_lossy().into_owned();
-        items.push(FinderItem::new(id, title, String::new(), Some(path), kind));
+        let subtitle = match kind {
+            FinderKind::Files => "file",
+            FinderKind::Directories => "directory",
+            FinderKind::GitFiles => "git file",
+            _ => "",
+        };
+        items.push(FinderItem::new(id, title, subtitle, Some(path), kind));
     }
     items
 }

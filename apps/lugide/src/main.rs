@@ -8,11 +8,12 @@ use lugide_extension_host::{ExtensionHost, ExtensionRegistration, HostEvent, Hos
 use lugide_extension_sdk::{BufferInfo, EditorActionRequest, EditorState, Event, LogLevel};
 use lugide_finder::{
     DirectoryProvider, FileProvider, FinderItem, FinderKind as FinderKindLib, FinderSession,
-    GitFilesProvider, GrepProvider, PreviewDocument, PreviewRequest, PreviewSession, PreviewStatus,
-    SearchProvider, StaticProvider,
+    GitFilesProvider, GrepProvider, PathFormatContext, PreviewDocument, PreviewRequest,
+    PreviewSession, PreviewStatus, SearchProvider, StaticProvider,
 };
 use lugide_input::{
-    format_keys, KeyCode, KeyEvent, MapMode, MappingEngine, MappingOrigin, Resolution,
+    format_keys, KeyCode, KeyEvent, MapMode, MappingContext, MappingEngine, MappingOrigin,
+    MappingSurface, Resolution,
 };
 use lugide_terminal::{TerminalGeometry, TerminalManager, TerminalSpawnOptions};
 use lugide_tui::{
@@ -62,9 +63,15 @@ struct FinderUi {
     preview_loading: bool,
     preview_enabled: bool,
     preview_scroll: usize,
+    path_context: PathFormatContext,
+    search_options: lugide_search::SearchOptions,
 }
 
-fn convert_preview(document: &PreviewDocument, scroll: usize) -> FinderPreview {
+fn convert_preview(
+    document: &PreviewDocument,
+    scroll: usize,
+    path_context: &PathFormatContext,
+) -> FinderPreview {
     let message = match &document.status {
         PreviewStatus::Ready => None,
         PreviewStatus::Empty => Some("Empty file".to_string()),
@@ -95,7 +102,7 @@ fn convert_preview(document: &PreviewDocument, scroll: usize) -> FinderPreview {
         title: document
             .path
             .as_ref()
-            .map(|path| path.display().to_string())
+            .map(|path| path_context.format(path))
             .unwrap_or_default(),
         lines,
         first_line: document.first_line,
@@ -112,11 +119,13 @@ fn convert_preview(document: &PreviewDocument, scroll: usize) -> FinderPreview {
 impl FinderUi {
     fn new(kind: FinderKind, editor: &Editor) -> Self {
         let cwd = editor.cwd().to_path_buf();
+        let path_context = PathFormatContext::for_workspace(cwd.clone());
+        let search_options = editor.search_options();
         let (label, provider): (&'static str, Box<dyn SearchProvider>) = match kind {
             FinderKind::Files => (
                 "files",
                 Box::new(
-                    FileProvider::new(cwd)
+                    FileProvider::new(cwd.clone())
                         .hidden(false)
                         .respect_gitignore(true)
                         .max_items(50_000),
@@ -125,7 +134,7 @@ impl FinderUi {
             FinderKind::Directories => (
                 "directories",
                 Box::new(
-                    DirectoryProvider::new(cwd)
+                    DirectoryProvider::new(cwd.clone())
                         .hidden(false)
                         .respect_gitignore(true)
                         .max_items(20_000),
@@ -139,10 +148,19 @@ impl FinderUi {
                     .iter()
                     .filter(|buffer| buffer.terminal_id().is_none())
                     .map(|buffer| {
+                        let title = buffer
+                            .path()
+                            .map(|path| path_context.format(path))
+                            .unwrap_or_else(|| buffer.display_name());
+                        let detail = if buffer.is_directory() {
+                            format!("buffer {} [dir]", buffer.id())
+                        } else {
+                            format!("buffer {}", buffer.id())
+                        };
                         let item = FinderItem::new(
                             format!("buffer:{}", buffer.id()),
-                            buffer.display_name(),
-                            format!("buffer {}", buffer.id()),
+                            title,
+                            detail,
                             buffer.path().map(|path| path.to_path_buf()),
                             FinderKindLib::Buffers,
                         );
@@ -168,7 +186,7 @@ impl FinderUi {
                     .map(|path| {
                         FinderItem::new(
                             path.to_string_lossy(),
-                            path.display().to_string(),
+                            path_context.format(path),
                             "recent file".to_string(),
                             Some(path.clone()),
                             FinderKindLib::Recent,
@@ -183,11 +201,13 @@ impl FinderUi {
             FinderKind::Grep => (
                 "grep",
                 Box::new(
-                    GrepProvider::new(cwd)
+                    GrepProvider::new(cwd.clone())
                         .hidden(false)
                         .respect_gitignore(true)
                         .max_files(20_000)
-                        .max_matches(500),
+                        .max_matches(500)
+                        .ignorecase(search_options.ignorecase)
+                        .smartcase(search_options.smartcase),
                 ),
             ),
             FinderKind::GitFiles => (
@@ -226,6 +246,8 @@ impl FinderUi {
             preview_loading: false,
             preview_enabled: !matches!(kind, FinderKind::Commands),
             preview_scroll: 0,
+            path_context,
+            search_options,
         }
     }
 
@@ -257,7 +279,7 @@ impl FinderUi {
             self.preview = self
                 .preview_session
                 .latest()
-                .map(|document| convert_preview(document, self.preview_scroll));
+                .map(|document| convert_preview(document, self.preview_scroll, &self.path_context));
             changed = true;
         }
         let loading = self.preview_session.is_loading();
@@ -293,6 +315,9 @@ impl FinderUi {
     }
 
     fn selected_item(&self) -> Option<FinderItem> {
+        if !self.session.results_are_current(&self.query) {
+            return None;
+        }
         self.session
             .results()
             .get(self.selected)
@@ -333,7 +358,9 @@ impl FinderUi {
             request = request.with_location(location);
         }
         if !self.query.is_empty() {
-            request = request.with_query(self.query.clone(), matches!(self.kind, FinderKind::Grep));
+            request = request
+                .with_query(self.query.clone(), matches!(self.kind, FinderKind::Grep))
+                .with_search_options(self.search_options);
         }
         request
     }
@@ -390,32 +417,27 @@ impl FinderUi {
     }
 
     fn display(&self) -> FinderDisplay {
-        let rows = self
-            .session
-            .results()
-            .iter()
-            .map(|found| {
-                let subtitle = if found.item.subtitle.is_empty() {
-                    found
-                        .item
-                        .path
-                        .as_ref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_default()
-                } else {
-                    found.item.subtitle.clone()
-                };
-                FinderRow {
-                    title: found.item.title.clone(),
-                    subtitle,
-                    indices: found.indices.clone(),
-                    subtitle_indices: found.subtitle_indices.clone(),
-                }
-            })
-            .collect::<Vec<_>>();
+        let results_current = self.session.results_are_current(&self.query);
+        let rows = if results_current {
+            self.session.results().iter()
+        } else {
+            [].iter()
+        }
+        .map(|found| {
+            let subtitle = found.item.subtitle.clone();
+            FinderRow {
+                title: found.item.title.clone(),
+                subtitle,
+                indices: found.indices.clone(),
+                subtitle_indices: found.subtitle_indices.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
         let selected = self.selected.min(rows.len().saturating_sub(1));
         let loading = self.session.is_loading();
-        let empty_text = if rows.is_empty() && !loading {
+        let empty_text = if let Some(error) = self.session.query_error() {
+            Some(format!("Regex error: {error}"))
+        } else if rows.is_empty() && !loading {
             if matches!(self.kind, FinderKind::Grep) && self.query.trim().is_empty() {
                 Some("Type a regex to search file contents…".to_string())
             } else if matches!(self.kind, FinderKind::GitFiles)
@@ -442,8 +464,10 @@ impl FinderUi {
                     message: Some("Loading preview…".to_string()),
                     title: self
                         .selected_item()
-                        .and_then(|item| item.path.or_else(|| Some(PathBuf::from(item.title))))
-                        .map(|path| path.display().to_string())
+                        .map(|item| match item.path {
+                            Some(path) => self.path_context.format(&path),
+                            None => item.title,
+                        })
                         .unwrap_or_default(),
                     ..FinderPreview::default()
                 })
@@ -499,6 +523,7 @@ struct App {
     quit: bool,
     pending_interactive_shell: Option<PathBuf>,
     keyhint_root_view: bool,
+    last_mapping_context: MappingContext,
 }
 
 fn main() {
@@ -702,6 +727,7 @@ impl App {
             quit: false,
             pending_interactive_shell: None,
             keyhint_root_view: false,
+            last_mapping_context: MappingContext::default(),
         };
         if has_config_project {
             app.spawn_config_build(true);
@@ -957,18 +983,23 @@ impl App {
             .collect();
         let (mut mappings, errors) = create_mapping_engine(config);
         for mapping in runtime_mappings {
-            let overridden = mappings
-                .mappings()
-                .iter()
-                .any(|existing| existing.mode == mapping.mode && existing.lhs == mapping.lhs);
+            let overridden = mappings.mappings().iter().any(|existing| {
+                !existing.native
+                    && existing.mode == mapping.mode
+                    && existing.lhs == mapping.lhs
+                    && existing.context == mapping.context
+            });
             if !overridden {
-                let _ = mappings.set_mapping_with_origin(
+                let _ = mappings.set_mapping_with_origin_context(
                     mapping.mode,
                     mapping.lhs,
                     mapping.rhs,
                     mapping.recursive,
                     mapping.description,
                     MappingOrigin::Runtime,
+                    false,
+                    mapping.group,
+                    mapping.context,
                 );
             }
         }
@@ -1110,7 +1141,9 @@ impl App {
             } else {
                 match key.code {
                     KeyCode::Enter => {
-                        close_item = ui.selected_item();
+                        if ui.session.results_are_current(&ui.query) {
+                            close_item = ui.selected_item();
+                        }
                     }
                     KeyCode::Up => ui.move_selection(-1),
                     KeyCode::Down | KeyCode::Tab => ui.move_selection(1),
@@ -1236,11 +1269,12 @@ impl App {
     }
 
     fn compute_key_hints(&self, finder_open: bool) -> Option<lugide_core::keyhints::KeyHintState> {
-        compute_key_hints_for_with_root(
+        compute_key_hints_for_with_root_context(
             &self.editor,
             &self.mappings,
             finder_open || self.overlay.is_some(),
             self.keyhint_root_view,
+            &self.current_mapping_context(),
         )
     }
 
@@ -1254,8 +1288,28 @@ impl App {
     /// Keep pending mapping state, root view, and the editor's actual mode in
     /// sync. A mode change invalidates any stale prefix instead of letting it
     /// render or forward a later Backspace to the wrong surface.
+    fn current_mapping_context(&self) -> MappingContext {
+        let mut context = lugide_core::keyhints::mapping_context_for_editor(&self.editor);
+        if self.finder.is_some() {
+            context.surface = Some(MappingSurface::Finder);
+        } else if self.overlay.is_some() {
+            context.surface = Some(MappingSurface::Overlay);
+        } else if self.editor.confirm_prompt().is_some() {
+            context.surface = Some(MappingSurface::Prompt);
+        }
+        context
+    }
+
     fn sync_keyhint_context(&mut self) {
         let current = self.mapping_mode();
+        let context = self.current_mapping_context();
+        if context != self.last_mapping_context {
+            if !self.mappings.pending_keys().is_empty() {
+                self.mappings.clear_pending();
+            }
+            self.keyhint_root_view = false;
+            self.last_mapping_context = context;
+        }
         if self
             .mappings
             .pending_mode()
@@ -1300,10 +1354,13 @@ impl App {
         let plain =
             |k: &KeyEvent, code: KeyCode| k.code == code && !k.modifiers.ctrl && !k.modifiers.alt;
         if self.keyhint_root_view {
-            // The root overview is display-only: the next key dismisses it and
-            // is handled normally in the current mode (so Esc exits Insert,
-            // cancels Command-line, and Backspace keeps normal behavior).
+            // The root overview is display-only: Esc dismisses it as the
+            // topmost cancelable surface without leaking to the editor; any
+            // other key dismisses it and is handled normally in the current mode.
             self.keyhint_root_view = false;
+            if key.code == KeyCode::Esc && !key.modifiers.ctrl && !key.modifiers.alt {
+                return true;
+            }
         }
         if key.code == KeyCode::Esc
             && !key.modifiers.ctrl
@@ -1327,7 +1384,11 @@ impl App {
             return true;
         }
         let now = Instant::now();
-        match self.mappings.resolve(mode, key, now) {
+        let mapping_context = self.current_mapping_context();
+        match self
+            .mappings
+            .resolve_with_context(mode, key, now, &mapping_context)
+        {
             Resolution::Unmatched => {
                 self.keyhint_root_view = false;
                 self.feed_core_key(key);
@@ -1461,7 +1522,7 @@ impl App {
                             lugide_core::MessageLevel::Error,
                             format!("E475: Failed to open terminal: {err}"),
                         );
-                        let _ = self.editor.on_terminal_exit(id, None);
+                        let _ = self.editor.on_terminal_launch_failure(id);
                         self.terminals.close(id);
                         self.terminal_sizes.remove(&id);
                     } else {
@@ -1497,7 +1558,7 @@ impl App {
                                 lugide_core::MessageLevel::Error,
                                 format!("E475: Failed to open floating terminal: {err}"),
                             );
-                            let _ = self.editor.on_terminal_exit(id, None);
+                            let _ = self.editor.on_terminal_launch_failure(id);
                             self.terminals.close(id);
                             self.terminal_sizes.remove(&id);
                         } else {
@@ -1699,36 +1760,6 @@ impl App {
                     self.keyhint_root_view = false;
                     self.finder = Some(FinderUi::new(kind, &self.editor));
                 }
-                EditorAction::ShowKeymaps => {
-                    let mut lines = Vec::new();
-                    let mut all: Vec<_> = self.mappings.mappings().to_vec();
-                    all.sort_by(|a, b| {
-                        map_mode_char(a.mode)
-                            .cmp(&map_mode_char(b.mode))
-                            .then_with(|| format_keys(&a.lhs).cmp(&format_keys(&b.lhs)))
-                    });
-                    for m in &all {
-                        let desc = m.description.clone().unwrap_or_else(|| format_keys(&m.rhs));
-                        lines.push(format!(
-                            "{}  {:<16} {}",
-                            map_mode_char(m.mode),
-                            format_keys(&m.lhs),
-                            desc
-                        ));
-                    }
-                    if lines.is_empty() {
-                        lines.push("No mappings defined.".to_string());
-                    }
-                    let overlay = Overlay::new(
-                        "Keymaps",
-                        format!("Mode  Keys             Description\n\n{}", lines.join("\n")),
-                    );
-                    if self.overlay.is_some() || !self.pending_pagers.is_empty() {
-                        self.pending_pagers.push_back(overlay);
-                    } else {
-                        self.overlay = Some(overlay);
-                    }
-                }
                 EditorAction::ClipboardCopy {
                     register: _,
                     text,
@@ -1855,7 +1886,7 @@ impl App {
                 }
                 lugide_terminal::TerminalEvent::Output(_) => {}
                 lugide_terminal::TerminalEvent::Title(id, title) => {
-                    self.editor.notify(
+                    self.editor.log_diagnostic(
                         lugide_core::MessageLevel::Info,
                         format!("Terminal {id}: {title}"),
                     );
@@ -2052,7 +2083,7 @@ impl App {
             HostEvent::Log { message } => {
                 if !message.is_empty() {
                     self.editor
-                        .notify(lugide_core::MessageLevel::Warning, message);
+                        .log_diagnostic(lugide_core::MessageLevel::Warning, message);
                 }
             }
         }
@@ -2173,12 +2204,10 @@ impl App {
                 // not be overwritten by extensions; only other extension
                 // layers can be replaced (and reloads clear them first).
                 let blocked_by_owner = self.mappings.mappings().iter().any(|existing| {
-                    existing.mode == mode
+                    !existing.native
+                        && existing.mode == mode
                         && existing.lhs == lhs
-                        && !matches!(
-                            self.mappings.mapping_origin(existing.mode, &existing.lhs),
-                            Some(MappingOrigin::Extension(_))
-                        )
+                        && !matches!(existing.origin, MappingOrigin::Extension(_))
                 });
                 if blocked_by_owner {
                     continue;
@@ -2489,11 +2518,12 @@ fn global_terminal_action(
     Some(editor.global_terminal_toggle())
 }
 
-fn compute_key_hints_for_with_root(
+fn compute_key_hints_for_with_root_context(
     editor: &Editor,
     mappings: &MappingEngine,
     suppressed: bool,
     root_view: bool,
+    context: &MappingContext,
 ) -> Option<lugide_core::keyhints::KeyHintState> {
     if suppressed {
         return None;
@@ -2501,7 +2531,18 @@ fn compute_key_hints_for_with_root(
     if !editor.effective_options(editor.active_window_id()).keyhint {
         return None;
     }
-    lugide_core::keyhints::discover_key_hints(editor, mappings, root_view)
+    lugide_core::keyhints::discover_key_hints_with_context(editor, mappings, root_view, context)
+}
+
+#[cfg(test)]
+fn compute_key_hints_for_with_root(
+    editor: &Editor,
+    mappings: &MappingEngine,
+    suppressed: bool,
+    root_view: bool,
+) -> Option<lugide_core::keyhints::KeyHintState> {
+    let context = lugide_core::keyhints::mapping_context_for_editor(editor);
+    compute_key_hints_for_with_root_context(editor, mappings, suppressed, root_view, &context)
 }
 
 #[cfg(test)]
@@ -2546,6 +2587,10 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
         leader_keys.first().copied().unwrap_or(KeyEvent::char('\\')),
     ));
     let mut errors = Vec::new();
+    // Register native editor behaviour descriptors through the mapping API
+    // before user-facing builtins/config mappings so discovery is contextual
+    // and user mappings can override same-key defaults.
+    lugide_core::native_bindings::register_native_bindings(&mut mappings);
 
     // Built-in LazyVim-inspired defaults. These are real mappings in the
     // registry, shown by which-key hints and overridable by user config.
@@ -2579,12 +2624,6 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
             "<Leader>e",
             ":Directory<CR>",
             "Open directory buffer",
-        ),
-        (
-            MapMode::Normal,
-            "<Leader>?",
-            ":Keymaps<CR>",
-            "Show available keymaps",
         ),
         (MapMode::Normal, "<Leader>w", ":w<CR>", "Save file"),
         (
@@ -2640,7 +2679,17 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
                 continue;
             }
         };
-        if let Err(err) = mappings.set_builtin_mapping(*mode, lhs, rhs, false, *description) {
+        // Global builtins (finder, save, messages, terminal toggle) apply in
+        // every buffer/UI context; context-specific native editor mappings
+        // remain scoped separately.
+        if let Err(err) = mappings.set_builtin_mapping_with_context(
+            *mode,
+            lhs,
+            rhs,
+            false,
+            *description,
+            MappingContext::default(),
+        ) {
             errors.push(err.to_string());
         }
     }
@@ -2723,13 +2772,17 @@ mod tests {
             engine.mappings(),
         )
         .expect("leader hints");
-        for expected in ["?", "f", "e", "w", "m"] {
+        for expected in ["f", "e", "w", "m"] {
             assert!(
                 hints.entries.iter().any(|entry| entry.next_key == expected),
                 "missing keyhint {expected}: {:?}",
                 hints.entries
             );
         }
+        assert!(
+            !hints.entries.iter().any(|entry| entry.next_key == "?"),
+            "redundant Leader+? mapping must be removed"
+        );
         let f_group = hints
             .entries
             .iter()
@@ -3037,7 +3090,7 @@ mod tests {
         // No duplicate left-hand sides within a mode and no duplicate
         // leader descriptions/actions.
         let mut seen_lhs = std::collections::HashSet::new();
-        for mapping in mappings {
+        for mapping in mappings.iter().filter(|mapping| !mapping.native) {
             assert!(
                 seen_lhs.insert((mapping.mode, mapping.lhs.clone())),
                 "duplicate mapping {:?} {:?}",
@@ -3586,5 +3639,287 @@ mod tests {
             .unwrap();
         assert!(!v.group);
         assert!(!visual_root.entries.iter().any(|e| e.next_key == "<C-w>"));
+    }
+    #[test]
+    fn which_key_is_contextual_registry_driven_and_redundant_leader_panel_is_gone() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let seq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("lugide-context-hints-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+        let rust_path = root.join("rust_file.rs");
+        let plain_path = root.join("plain_file.txt");
+        std::fs::write(&rust_path, "fn main() {}\n").unwrap();
+        std::fs::write(&plain_path, "plain text\n").unwrap();
+        let config = Config::default();
+        let (mut engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // Leader+? and :Keymaps are completely removed.
+        let leader_q: Vec<_> = engine
+            .mappings()
+            .iter()
+            .filter(|m| {
+                m.mode == MapMode::Normal && engine.parse_keys("<Leader>?").unwrap() == m.lhs
+            })
+            .collect();
+        assert!(leader_q.is_empty(), "Leader+? mapping must be removed");
+        assert!(matches!(
+            lugide_ex::parse("Keymaps").unwrap().command,
+            lugide_ex::ExCommand::Unknown { .. }
+        ));
+        assert!(matches!(
+            lugide_ex::parse("whichkey").unwrap().command,
+            lugide_ex::ExCommand::Unknown { .. }
+        ));
+
+        let mut editor = Editor::new(Options::default(), root.clone());
+        editor.set_view_sizes(&[(editor.active_window_id(), 100, 30)]);
+        editor.open_files(&[rust_path.clone(), plain_path.clone()]);
+        let rust_id = editor
+            .buffers()
+            .iter()
+            .find(|b| b.path() == Some(rust_path.as_path()))
+            .map(|b| b.id())
+            .unwrap();
+        let plain_id = editor
+            .buffers()
+            .iter()
+            .find(|b| b.path() == Some(plain_path.as_path()))
+            .map(|b| b.id())
+            .unwrap();
+        assert!(editor.focus_buffer(rust_id));
+
+        // Filetype-specific and buffer-specific mappings come from the typed
+        // registration API, not from Which-Key hardcoding.
+        let lhs_k = engine.parse_keys("K").unwrap();
+        engine
+            .set_mapping_with_context(
+                MapMode::Normal,
+                lhs_k,
+                engine.parse_keys(":echo<Space>rust<CR>").unwrap(),
+                false,
+                Some("Rust filetype action".to_string()),
+                MappingContext::default().with_filetype("rust"),
+            )
+            .unwrap();
+        let lhs_x = engine.parse_keys("X").unwrap();
+        engine
+            .set_mapping_with_context(
+                MapMode::Normal,
+                lhs_x,
+                engine.parse_keys(":echo<Space>buffer<CR>").unwrap(),
+                false,
+                Some("Rust buffer local action".to_string()),
+                MappingContext::default().with_buffer_id(rust_id),
+            )
+            .unwrap();
+
+        let rust_root =
+            compute_key_hints_for_with_root(&editor, &engine, false, true).expect("source root");
+        assert_eq!(rust_root.mode, MapMode::Normal);
+        for required in ["v", "d", "g", "<C-w>"] {
+            assert!(
+                rust_root.entries.iter().any(|e| e.next_key == required),
+                "source root missing {required}: {:?}",
+                rust_root.entries
+            );
+        }
+        assert!(rust_root
+            .entries
+            .iter()
+            .any(|e| e.next_key == "K" && e.description == "Rust filetype action"));
+        assert!(rust_root
+            .entries
+            .iter()
+            .any(|e| e.next_key == "X" && e.description == "Rust buffer local action"));
+        assert!(!rust_root
+            .entries
+            .iter()
+            .any(|e| e.description.contains("Rename selected entry")));
+        let mut seen = std::collections::HashSet::new();
+        for entry in &rust_root.entries {
+            assert!(seen.insert(entry.next_key.clone()));
+        }
+
+        // Switching to another buffer with a different filetype updates the
+        // contextual set immediately (no stale filetype/buffer mappings).
+        assert!(editor.focus_buffer(plain_id));
+        let plain_root = compute_key_hints_for_with_root(&editor, &engine, false, true)
+            .expect("plain source root");
+        assert!(!plain_root
+            .entries
+            .iter()
+            .any(|e| e.description == "Rust filetype action"));
+        assert!(!plain_root
+            .entries
+            .iter()
+            .any(|e| e.description == "Rust buffer local action"));
+        assert!(plain_root.entries.iter().any(|e| e.next_key == "v"));
+
+        // File explorer (directory buffer) focus surfaces explorer mappings,
+        // not the ordinary source-buffer editor catalogue.
+        editor.open_path(&root).unwrap();
+        assert!(editor.current_buffer().is_directory());
+        let explorer_root =
+            compute_key_hints_for_with_root(&editor, &engine, false, true).expect("explorer root");
+        let explorer_keys: Vec<&str> = explorer_root
+            .entries
+            .iter()
+            .map(|e| e.next_key.as_str())
+            .collect();
+        for required in ["h", "l", "a", "d", "r", "C", "R", ".", "q"] {
+            assert!(
+                explorer_keys.contains(&required),
+                "explorer root missing {required}: {explorer_keys:?}"
+            );
+        }
+        assert!(
+            !explorer_keys.contains(&"v"),
+            "explorer root must not include source-buffer Visual mapping"
+        );
+        assert!(explorer_root
+            .entries
+            .iter()
+            .any(|e| e.next_key == "r" && e.description == "Rename selected entry"));
+        assert!(!explorer_root
+            .entries
+            .iter()
+            .any(|e| e.description == "Delete operator"));
+
+        // Visual mode context.
+        assert!(editor.focus_buffer(rust_id));
+        editor.handle_key(KeyEvent::char('v'));
+        let visual_root =
+            compute_key_hints_for_with_root(&editor, &engine, false, true).expect("visual root");
+        assert_eq!(visual_root.mode, MapMode::Visual);
+        assert!(visual_root.entries.iter().any(|e| e.next_key == "v"));
+        assert!(visual_root.entries.iter().any(|e| e.next_key == "<C-v>"));
+        assert!(!visual_root.entries.iter().any(|e| e.next_key == "<C-w>"));
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Insert mode context.
+        editor.handle_key(KeyEvent::char('i'));
+        let insert_root =
+            compute_key_hints_for_with_root(&editor, &engine, false, true).expect("insert root");
+        assert_eq!(insert_root.mode, MapMode::Insert);
+        assert!(insert_root.entries.iter().any(|e| e.next_key == "<C-r>"));
+        assert!(!insert_root.entries.iter().any(|e| e.next_key == "g"));
+        assert!(!insert_root.entries.iter().any(|e| e.next_key == "v"));
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Floating terminal focus/context uses terminal/panel mappings only.
+        editor.global_terminal_toggle();
+        assert_eq!(editor.mode(), Mode::Terminal);
+        assert!(editor.floating_terminal().is_some());
+        let terminal_context = lugide_core::keyhints::mapping_context_for_editor(&editor);
+        assert_eq!(
+            terminal_context.surface,
+            Some(MappingSurface::FloatingTerminal)
+        );
+        let terminal_hints = lugide_core::keyhints::discover_key_hints_with_context(
+            &editor,
+            &engine,
+            true,
+            &terminal_context,
+        )
+        .expect("floating terminal root");
+        assert_eq!(terminal_hints.mode, MapMode::Terminal);
+        assert!(terminal_hints
+            .entries
+            .iter()
+            .any(|e| e.next_key == "<C-\\>" && e.description == "Toggle floating terminal"));
+        assert!(!terminal_hints.entries.iter().any(|e| e.next_key == "g"));
+        assert!(!terminal_hints.entries.iter().any(|e| e.next_key == "v"));
+        editor.global_terminal_toggle();
+        assert_eq!(editor.mode(), Mode::Normal);
+
+        // Finder/overlay surfaces are explicit typed contexts too.
+        let finder_lhs = engine.parse_keys("j").unwrap();
+        engine
+            .set_mapping_with_context(
+                MapMode::Normal,
+                finder_lhs,
+                engine.parse_keys("<Down>").unwrap(),
+                false,
+                Some("Finder next result".to_string()),
+                MappingContext::default().with_surface(MappingSurface::Finder),
+            )
+            .unwrap();
+        let mut finder_context = lugide_core::keyhints::mapping_context_for_editor(&editor);
+        finder_context.surface = Some(MappingSurface::Finder);
+        let finder_hints = lugide_core::keyhints::discover_key_hints_with_context(
+            &editor,
+            &engine,
+            true,
+            &finder_context,
+        )
+        .expect("finder context hints");
+        assert!(finder_hints
+            .entries
+            .iter()
+            .any(|e| e.next_key == "j" && e.description == "Finder next result"));
+        assert!(!finder_hints
+            .entries
+            .iter()
+            .any(|e| e.description == "Move down"));
+        engine.remove_mapping(MapMode::Normal, &engine.parse_keys("j").unwrap());
+
+        // Runtime mapping addition/removal and extension mappings update live.
+        let comma_r = engine.parse_keys(",r").unwrap();
+        engine
+            .set_mapping_with_context(
+                MapMode::Normal,
+                comma_r.clone(),
+                engine.parse_keys(":echo<Space>runtime<CR>").unwrap(),
+                false,
+                Some("Runtime live action".to_string()),
+                MappingContext::default(),
+            )
+            .unwrap();
+        let with_runtime = compute_key_hints_for_with_root(&editor, &engine, false, true).unwrap();
+        assert!(with_runtime.entries.iter().any(|e| e.next_key == ","));
+        engine.remove_mapping(MapMode::Normal, &comma_r);
+        let without_runtime =
+            compute_key_hints_for_with_root(&editor, &engine, false, true).unwrap();
+        assert!(!without_runtime.entries.iter().any(|e| e.next_key == ","));
+
+        engine
+            .set_extension_mapping(
+                "demo",
+                MapMode::Normal,
+                engine.parse_keys(",e").unwrap(),
+                engine.parse_keys(":echo<Space>ext<CR>").unwrap(),
+                false,
+                Some("Extension: demo".to_string()),
+            )
+            .unwrap();
+        let with_ext = compute_key_hints_for_with_root(&editor, &engine, false, true).unwrap();
+        assert!(with_ext.entries.iter().any(|e| e.next_key == ","));
+        assert_eq!(engine.remove_extension_mappings(Some("demo")), 1);
+        let without_ext = compute_key_hints_for_with_root(&editor, &engine, false, true).unwrap();
+        assert!(!without_ext.entries.iter().any(|e| e.next_key == ","));
+
+        // Pending native prefix and prompt discovery comes from registered
+        // descriptors/prompt hints rather than a hardcoded renderer table.
+        editor.handle_key(KeyEvent::char('g'));
+        let g_hints = compute_key_hints_for(&editor, &engine, false).expect("g hints");
+        for key in ["g", "J", "j", "k"] {
+            assert!(
+                g_hints.entries.iter().any(|e| e.next_key == key),
+                "missing g continuation {key}"
+            );
+        }
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+        editor.handle_key(KeyEvent::char('f'));
+        let f_hints = compute_key_hints_for(&editor, &engine, false).expect("f prompt hints");
+        assert!(f_hints.entries.iter().any(|e| e.next_key == "<char>"));
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+        engine.clear_pending();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -249,7 +249,7 @@ impl Editor {
                 self.prepare_for_floating_terminal();
                 self.restore_focus_snapshot(previous_window, previous_buffer);
                 self.set_mode(Mode::Normal);
-                self.notify(
+                self.log_ui_transition(
                     MessageLevel::Info,
                     "Floating terminal hidden (process preserved; Ctrl-\\ toggles)".to_string(),
                 );
@@ -268,7 +268,7 @@ impl Editor {
                 inst.previous_buffer = previous_buffer;
             }
             if exited {
-                self.notify(
+                self.log_ui_transition(
                     MessageLevel::Info,
                     "Floating terminal restarted after exit".to_string(),
                 );
@@ -393,7 +393,7 @@ impl Editor {
         force: bool,
     ) -> Vec<EditorAction> {
         let Some(existing) = self.floating_terminals.get(instance).cloned() else {
-            self.notify(MessageLevel::Info, "No floating terminal open".to_string());
+            self.log_diagnostic(MessageLevel::Info, "No floating terminal open".to_string());
             return Vec::new();
         };
         let _ = force;
@@ -416,7 +416,7 @@ impl Editor {
         });
         self.detach_removed_buffer(existing.buffer_id, existing.previous_buffer);
         self.restore_focus_snapshot(existing.previous_window, existing.previous_buffer);
-        self.notify(MessageLevel::Info, "Floating terminal closed".to_string());
+        self.log_ui_transition(MessageLevel::Info, "Floating terminal closed".to_string());
         vec![EditorAction::CloseTerminal(existing.terminal_id)]
     }
 

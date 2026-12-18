@@ -1,7 +1,7 @@
 //! Keyboard event types, key notation parsing, and the mode-aware mapping engine.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Instant;
 use thiserror::Error;
 
@@ -228,9 +228,109 @@ pub enum MapMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MappingOrigin {
     Builtin,
+    Native,
     Config,
     Extension(String),
     Runtime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappingBufferType {
+    Text,
+    Directory,
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappingSurface {
+    Editor,
+    Explorer,
+    Terminal,
+    FloatingTerminal,
+    Finder,
+    Overlay,
+    Prompt,
+}
+
+/// Typed runtime context used for contextual mapping discovery and dispatch.
+/// Every `None` field is a wildcard; `Some` fields must match the active
+/// surface/buffer/filetype/buffer id/fold option.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MappingContext {
+    pub buffer_type: Option<MappingBufferType>,
+    pub filetype: Option<String>,
+    pub surface: Option<MappingSurface>,
+    pub buffer_id: Option<usize>,
+    pub fold_enabled: Option<bool>,
+}
+
+impl MappingContext {
+    /// Match this requirement against the active runtime context. A missing
+    /// field on `current` is treated as unspecified/permissive (used by
+    /// context-free API callers/tests); real UI discovery always supplies all
+    /// active fields.
+    pub fn matches(&self, current: &MappingContext) -> bool {
+        self.buffer_type.is_none_or(|required| {
+            current.buffer_type.is_none() || current.buffer_type == Some(required)
+        }) && self.filetype.as_ref().is_none_or(|required| {
+            current
+                .filetype
+                .as_deref()
+                .is_none_or(|current_filetype| current_filetype.eq_ignore_ascii_case(required))
+        }) && self
+            .surface
+            .is_none_or(|required| current.surface.is_none() || current.surface == Some(required))
+            && self
+                .buffer_id
+                .is_none_or(|required| current.buffer_id.is_none_or(|id| id == required))
+            && self
+                .fold_enabled
+                .is_none_or(|required| current.fold_enabled.is_none_or(|value| value == required))
+    }
+
+    pub fn specificity(&self) -> u8 {
+        u8::from(self.buffer_type.is_some())
+            + u8::from(self.filetype.is_some())
+            + u8::from(self.surface.is_some())
+            + u8::from(self.buffer_id.is_some())
+            + u8::from(self.fold_enabled.is_some())
+    }
+
+    pub fn with_buffer_type(mut self, buffer_type: MappingBufferType) -> Self {
+        self.buffer_type = Some(buffer_type);
+        self
+    }
+
+    pub fn with_filetype(mut self, filetype: impl Into<String>) -> Self {
+        self.filetype = Some(filetype.into());
+        self
+    }
+
+    pub fn with_surface(mut self, surface: MappingSurface) -> Self {
+        self.surface = Some(surface);
+        self
+    }
+
+    pub fn with_buffer_id(mut self, buffer_id: usize) -> Self {
+        self.buffer_id = Some(buffer_id);
+        self
+    }
+
+    pub fn with_fold_enabled(mut self, fold_enabled: bool) -> Self {
+        self.fold_enabled = Some(fold_enabled);
+        self
+    }
+}
+
+/// Registry-owned hint for a pending prompt whose next key is arbitrary (for
+/// example `f<char>`, register selection, or text-object selection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptHint {
+    pub mode: MapMode,
+    pub prefix: Vec<KeyEvent>,
+    pub key: String,
+    pub description: String,
+    pub context: MappingContext,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,12 +343,21 @@ pub struct Mapping {
     pub description: Option<String>,
     /// True for application-provided default mappings (overridable by user config).
     pub builtin: bool,
+    /// True for native behaviour descriptors registered for discovery; these are
+    /// dispatched by native handlers rather than emitted as key sequences.
+    pub native: bool,
+    /// True when this key opens a nested hint group.
+    pub group: bool,
+    /// Contextual applicability of this mapping.
+    pub context: MappingContext,
+    /// Effective provenance of this entry.
+    pub origin: MappingOrigin,
 }
 
 #[derive(Debug, Clone)]
 pub struct MappingEngine {
     mappings: Vec<Mapping>,
-    origins: HashMap<(MapMode, Vec<KeyEvent>), MappingOrigin>,
+    prompt_hints: Vec<PromptHint>,
     leader: Option<KeyEvent>,
     timeout_ms: u64,
     pending: Vec<KeyEvent>,
@@ -259,7 +368,7 @@ impl Default for MappingEngine {
     fn default() -> Self {
         Self {
             mappings: Vec::new(),
-            origins: HashMap::new(),
+            prompt_hints: Vec::new(),
             leader: Some(KeyEvent::char(' ')),
             timeout_ms: 1000,
             pending: Vec::new(),
@@ -347,8 +456,6 @@ impl MappingEngine {
     }
 
     /// Insert or replace an effective mapping with explicit provenance.
-    /// The last registration for a given (mode, lhs) wins; pending prefixes are
-    /// normalized against the resulting effective registry.
     pub fn set_mapping_with_origin(
         &mut self,
         mode: MapMode,
@@ -358,13 +465,38 @@ impl MappingEngine {
         description: Option<String>,
         origin: MappingOrigin,
     ) -> Result<(), InputError> {
+        self.set_mapping_with_origin_context(
+            mode,
+            lhs,
+            rhs,
+            recursive,
+            description,
+            origin,
+            false,
+            false,
+            MappingContext::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_mapping_with_origin_context(
+        &mut self,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: Option<String>,
+        origin: MappingOrigin,
+        native: bool,
+        group: bool,
+        context: MappingContext,
+    ) -> Result<(), InputError> {
         if lhs.is_empty() {
             return Err(InputError::InvalidMapping(
                 "empty left-hand side".to_string(),
             ));
         }
-        let builtin = matches!(origin, MappingOrigin::Builtin);
-        let origin_key = (mode, lhs.clone());
+        let builtin = matches!(origin, MappingOrigin::Builtin | MappingOrigin::Native);
         let mapping = Mapping {
             mode,
             lhs,
@@ -372,18 +504,58 @@ impl MappingEngine {
             recursive,
             description,
             builtin,
+            native,
+            group,
+            context,
+            origin,
         };
-        let existing = self
-            .mappings
-            .iter()
-            .position(|m| m.mode == mapping.mode && m.lhs == mapping.lhs);
+        self.store_mapping(mapping);
+        self.normalize_pending();
+        Ok(())
+    }
+
+    fn store_mapping(&mut self, mapping: Mapping) {
+        if !mapping.native && mapping.context == MappingContext::default() {
+            // A global explicit mapping supersedes any existing non-native
+            // mapping with the same mode/lhs regardless of builtin context.
+            self.mappings
+                .retain(|m| m.native || m.mode != mapping.mode || m.lhs != mapping.lhs);
+            self.mappings.push(mapping);
+            return;
+        }
+        let existing = self.mappings.iter().position(|m| {
+            m.mode == mapping.mode
+                && m.lhs == mapping.lhs
+                && m.context == mapping.context
+                && m.native == mapping.native
+        });
         match existing {
             Some(index) => self.mappings[index] = mapping,
             None => self.mappings.push(mapping),
         }
-        self.origins.insert(origin_key, origin);
-        self.normalize_pending();
-        Ok(())
+    }
+
+    /// Register a context-aware runtime mapping.
+    pub fn set_mapping_with_context(
+        &mut self,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: Option<String>,
+        context: MappingContext,
+    ) -> Result<(), InputError> {
+        self.set_mapping_with_origin_context(
+            mode,
+            lhs,
+            rhs,
+            recursive,
+            description,
+            MappingOrigin::Runtime,
+            false,
+            false,
+            context,
+        )
     }
 
     /// Register a mapping from the Rust configuration snapshot.
@@ -402,6 +574,29 @@ impl MappingEngine {
             recursive,
             description,
             MappingOrigin::Config,
+        )
+    }
+
+    /// Register a context-aware config mapping.
+    pub fn set_config_mapping_with_context(
+        &mut self,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: Option<String>,
+        context: MappingContext,
+    ) -> Result<(), InputError> {
+        self.set_mapping_with_origin_context(
+            mode,
+            lhs,
+            rhs,
+            recursive,
+            description,
+            MappingOrigin::Config,
+            false,
+            false,
+            context,
         )
     }
 
@@ -426,6 +621,31 @@ impl MappingEngine {
         )
     }
 
+    /// Register a context-aware extension mapping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_extension_mapping_with_context(
+        &mut self,
+        owner: impl Into<String>,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: Option<String>,
+        context: MappingContext,
+    ) -> Result<(), InputError> {
+        self.set_mapping_with_origin_context(
+            mode,
+            lhs,
+            rhs,
+            recursive,
+            description,
+            MappingOrigin::Extension(owner.into()),
+            false,
+            false,
+            context,
+        )
+    }
+
     /// Insert or replace an application-provided default mapping with a description.
     /// User mappings added later overwrite defaults with the same mode and lhs.
     pub fn set_builtin_mapping(
@@ -436,87 +656,193 @@ impl MappingEngine {
         recursive: bool,
         description: impl Into<String>,
     ) -> Result<(), InputError> {
-        self.set_mapping_with_origin(
+        self.set_builtin_mapping_with_context(
+            mode,
+            lhs,
+            rhs,
+            recursive,
+            description,
+            MappingContext::default(),
+        )
+    }
+
+    pub fn set_builtin_mapping_with_context(
+        &mut self,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: impl Into<String>,
+        context: MappingContext,
+    ) -> Result<(), InputError> {
+        self.set_mapping_with_origin_context(
             mode,
             lhs,
             rhs,
             recursive,
             Some(description.into()),
             MappingOrigin::Builtin,
+            false,
+            false,
+            context,
         )
     }
 
-    /// Remove extension-owned mappings (all extensions, or just `owner`).
-    /// Explicit built-in/config/runtime mappings are left untouched.
-    pub fn remove_extension_mappings(&mut self, owner: Option<&str>) -> usize {
-        let mut remove_keys = Vec::new();
-        for mapping in &self.mappings {
-            let Some(origin) = self.origins.get(&(mapping.mode, mapping.lhs.clone())) else {
-                continue;
-            };
-            if let MappingOrigin::Extension(recorded) = origin {
-                if owner.is_none_or(|target| target == recorded) {
-                    remove_keys.push((mapping.mode, mapping.lhs.clone()));
-                }
-            }
-        }
-        if remove_keys.is_empty() {
-            return 0;
-        }
-        self.mappings.retain(|mapping| {
-            !remove_keys
-                .iter()
-                .any(|(mode, lhs)| *mode == mapping.mode && *lhs == mapping.lhs)
-        });
-        for key in &remove_keys {
-            self.origins.remove(key);
-        }
-        self.normalize_pending();
-        remove_keys.len()
+    /// Register a native behaviour descriptor for contextual discovery. Native
+    /// descriptors are never emitted as key sequences; native handlers dispatch
+    /// the behaviour while Which-Key discovery reads the same registry.
+    pub fn set_native_mapping(
+        &mut self,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        description: impl Into<String>,
+        group: bool,
+        context: MappingContext,
+    ) -> Result<(), InputError> {
+        self.set_mapping_with_origin_context(
+            mode,
+            lhs,
+            Vec::new(),
+            false,
+            Some(description.into()),
+            MappingOrigin::Native,
+            true,
+            group,
+            context,
+        )
     }
 
-    /// Provenance of an effective mapping in this engine.
+    /// Register a pending-prompt hint owned by the native interaction layer.
+    pub fn set_native_prompt(
+        &mut self,
+        mode: MapMode,
+        prefix: Vec<KeyEvent>,
+        key: impl Into<String>,
+        description: impl Into<String>,
+        context: MappingContext,
+    ) {
+        let hint = PromptHint {
+            mode,
+            prefix,
+            key: key.into(),
+            description: description.into(),
+            context,
+        };
+        if let Some(existing) = self.prompt_hints.iter_mut().find(|item| {
+            item.mode == hint.mode
+                && item.prefix == hint.prefix
+                && item.key == hint.key
+                && item.context == hint.context
+        }) {
+            *existing = hint;
+        } else {
+            self.prompt_hints.push(hint);
+        }
+    }
+
+    pub fn prompt_hints_for(
+        &self,
+        mode: MapMode,
+        prefix: &[KeyEvent],
+        context: &MappingContext,
+    ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .prompt_hints
+            .iter()
+            .filter(|hint| {
+                hint.mode == mode && hint.prefix == prefix && hint.context.matches(context)
+            })
+            .map(|hint| (hint.key.clone(), hint.description.clone()))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Remove extension-owned mappings (all extensions, or just `owner`).
+    /// Explicit built-in/config/runtime and native mappings are left untouched.
+    pub fn remove_extension_mappings(&mut self, owner: Option<&str>) -> usize {
+        let before = self.mappings.len();
+        self.mappings.retain(|mapping| match &mapping.origin {
+            MappingOrigin::Extension(recorded) => !owner.is_none_or(|target| target == recorded),
+            _ => true,
+        });
+        let removed = before.saturating_sub(self.mappings.len());
+        if removed > 0 {
+            self.normalize_pending();
+        }
+        removed
+    }
+
+    /// Provenance of the effective mapping for a mode/lhs. Native descriptors
+    /// are considered only when no explicit mapping exists for the same keys.
     pub fn mapping_origin(&self, mode: MapMode, lhs: &[KeyEvent]) -> Option<MappingOrigin> {
-        self.origins.get(&(mode, lhs.to_vec())).cloned()
+        self.effective_mapping(mode, lhs, &MappingContext::default())
+            .map(|mapping| mapping.origin.clone())
     }
 
     /// Provenance for a `Mapping` returned by `mappings()`.
     pub fn origin(&self, mapping: &Mapping) -> MappingOrigin {
-        self.mapping_origin(mapping.mode, &mapping.lhs)
-            .unwrap_or(if mapping.builtin {
-                MappingOrigin::Builtin
-            } else {
-                MappingOrigin::Runtime
-            })
+        mapping.origin.clone()
+    }
+
+    fn effective_mapping(
+        &self,
+        mode: MapMode,
+        lhs: &[KeyEvent],
+        context: &MappingContext,
+    ) -> Option<&Mapping> {
+        let mut best: Option<(u8, bool, usize, &Mapping)> = None;
+        for (index, mapping) in self.mappings.iter().enumerate() {
+            if mapping.mode != mode || mapping.lhs.as_slice() != lhs {
+                continue;
+            }
+            if mapping.native && !mapping.context.matches(context) {
+                continue;
+            }
+            if !mapping.native && !mapping.context.matches(context) {
+                continue;
+            }
+            let key = (
+                mapping.context.specificity(),
+                !mapping.native,
+                index,
+                mapping,
+            );
+            if best.as_ref().is_none_or(|(spec, non_native, order, _)| {
+                key.0 > *spec
+                    || (key.0 == *spec && (key.1 && !*non_native))
+                    || (key.0 == *spec && key.1 == *non_native && key.2 >= *order)
+            }) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, _, _, mapping)| mapping)
     }
 
     pub fn remove_mapping(&mut self, mode: MapMode, lhs: &[KeyEvent]) -> bool {
-        if let Some(index) = self
-            .mappings
-            .iter()
-            .position(|m| m.mode == mode && m.lhs.as_slice() == lhs)
-        {
-            self.mappings.remove(index);
-            self.origins.remove(&(mode, lhs.to_vec()));
+        let before = self.mappings.len();
+        self.mappings
+            .retain(|m| !(m.mode == mode && m.lhs.as_slice() == lhs && !m.native));
+        let removed = self.mappings.len() != before;
+        if removed {
             self.normalize_pending();
-            true
-        } else {
-            false
         }
+        removed
     }
 
     pub fn clear_mappings(&mut self, mode: Option<MapMode>) {
         match mode {
             Some(target) => {
-                self.mappings.retain(|m| m.mode != target);
-                self.origins.retain(|(m, _), _| *m != target);
+                self.mappings.retain(|m| m.mode != target || m.native);
+                self.prompt_hints.retain(|hint| hint.mode != target);
                 if self.pending_mode == Some(target) {
                     self.clear_pending();
                 }
             }
             None => {
                 self.mappings.clear();
-                self.origins.clear();
+                self.prompt_hints.clear();
                 self.clear_pending();
             }
         }
@@ -526,17 +852,34 @@ impl MappingEngine {
         &self.mappings
     }
 
-    fn find_exact(&self, mode: MapMode, keys: &[KeyEvent]) -> Option<Mapping> {
-        self.mappings
-            .iter()
-            .find(|m| m.mode == mode && m.lhs.as_slice() == keys)
+    fn find_exact(
+        &self,
+        mode: MapMode,
+        keys: &[KeyEvent],
+        context: &MappingContext,
+    ) -> Option<Mapping> {
+        self.effective_mapping(mode, keys, context)
+            .filter(|mapping| !mapping.native)
             .cloned()
     }
 
-    fn has_prefix(&self, mode: MapMode, prefix: &[KeyEvent]) -> bool {
-        self.mappings
-            .iter()
-            .any(|m| m.mode == mode && m.lhs.len() > prefix.len() && m.lhs.starts_with(prefix))
+    fn has_prefix(&self, mode: MapMode, prefix: &[KeyEvent], context: &MappingContext) -> bool {
+        self.mappings.iter().any(|mapping| {
+            mapping.mode == mode
+                && !mapping.native
+                && mapping.context.matches(context)
+                && mapping.lhs.len() > prefix.len()
+                && mapping.lhs.starts_with(prefix)
+        })
+    }
+
+    fn has_prefix_any(&self, mode: MapMode, prefix: &[KeyEvent]) -> bool {
+        self.mappings.iter().any(|mapping| {
+            mapping.mode == mode
+                && !mapping.native
+                && mapping.lhs.len() > prefix.len()
+                && mapping.lhs.starts_with(prefix)
+        })
     }
 
     fn set_pending(&mut self, mode: MapMode, keys: Vec<KeyEvent>, _now: Instant) {
@@ -555,11 +898,9 @@ impl MappingEngine {
             self.clear_pending();
             return;
         };
-        while !self.pending.is_empty() && !self.has_prefix(mode, &self.pending) {
+        while !self.pending.is_empty() && !self.has_prefix_any(mode, &self.pending) {
             self.pending.pop();
-            // If a shorter prefix is itself an exact mapping, pending cannot
-            // wait there; drop the whole state so the caller re-resolves.
-            if !self.pending.is_empty() && self.find_exact(mode, &self.pending).is_some() {
+            if !self.pending.is_empty() && self.find_exact_any(mode, &self.pending).is_some() {
                 self.clear_pending();
                 return;
             }
@@ -569,11 +910,29 @@ impl MappingEngine {
         }
     }
 
-    /// Resolve one input key in the given mapping mode.
+    fn find_exact_any(&self, mode: MapMode, keys: &[KeyEvent]) -> Option<&Mapping> {
+        self.mappings.iter().rev().find(|mapping| {
+            mapping.mode == mode && !mapping.native && mapping.lhs.as_slice() == keys
+        })
+    }
+
+    /// Resolve one input key in the given mapping mode using a permissive
+    /// context (all global mappings and mappings without context requirements).
+    pub fn resolve(&mut self, mode: MapMode, key: KeyEvent, now: Instant) -> Resolution {
+        self.resolve_with_context(mode, key, now, &MappingContext::default())
+    }
+
+    /// Resolve one input key in the given mapping mode and runtime context.
     ///
     /// Exact mappings dispatch immediately even if they are also prefixes of
     /// longer mappings. A non-exact prefix waits indefinitely for more keys.
-    pub fn resolve(&mut self, mode: MapMode, key: KeyEvent, now: Instant) -> Resolution {
+    pub fn resolve_with_context(
+        &mut self,
+        mode: MapMode,
+        key: KeyEvent,
+        now: Instant,
+        context: &MappingContext,
+    ) -> Resolution {
         let mut out = Vec::new();
         let mut matched_any = false;
 
@@ -581,15 +940,13 @@ impl MappingEngine {
             let had_pending = !self.pending.is_empty();
             self.clear_pending();
             if had_pending && is_plain_backspace(&key) {
-                // A stale prefix from another mode must be rewound/consumed,
-                // never forwarded as an editing Backspace.
                 return Resolution::Rewound;
             }
         }
 
         if !self.pending.is_empty() && self.pending_mode == Some(mode) && is_plain_backspace(&key) {
             self.pending.pop();
-            while !self.pending.is_empty() && !self.has_prefix(mode, &self.pending) {
+            while !self.pending.is_empty() && !self.has_prefix(mode, &self.pending, context) {
                 self.pending.pop();
             }
             if self.pending.is_empty() {
@@ -612,15 +969,11 @@ impl MappingEngine {
                 combined
             };
 
-            if let Some(mapping) = self.find_exact(mode, &candidate) {
+            if let Some(mapping) = self.find_exact(mode, &candidate, context) {
                 self.pending.clear();
                 self.pending_mode = None;
                 matched_any = true;
                 if mapping.recursive {
-                    // A right-hand side that enters Ex command-line mode (`:...`)
-                    // must keep its command text literal. Expanding those keys in
-                    // the source mode would let Normal-mode mappings (such as a
-                    // leader followed by a letter) corrupt the command line.
                     let enters_ex = matches!(mode, MapMode::Normal | MapMode::Visual)
                         && mapping.rhs.first().is_some_and(|key| {
                             matches!(key.code, KeyCode::Char(':'))
@@ -641,7 +994,7 @@ impl MappingEngine {
                 continue;
             }
 
-            if self.has_prefix(mode, &candidate) {
+            if self.has_prefix(mode, &candidate, context) {
                 self.set_pending(mode, candidate, now);
                 continue;
             }

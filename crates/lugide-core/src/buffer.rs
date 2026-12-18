@@ -106,6 +106,7 @@ impl UndoStack {
         rope: &mut Rope,
         empty_flag: &mut bool,
         count: usize,
+        folded: &mut HashSet<usize>,
     ) -> Option<usize> {
         self.end();
         let mut done = 0;
@@ -115,6 +116,21 @@ impl UndoStack {
                 let inserted_len = delta.inserted.chars().count();
                 let end = (delta.start + inserted_len).min(rope.len_chars());
                 let start = delta.start.min(end);
+                let start_line = rope_line_for_char(rope, start);
+                let removed_newlines = delta
+                    .inserted
+                    .as_bytes()
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count();
+                let inserted_newlines = delta
+                    .removed
+                    .as_bytes()
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count();
+                *folded =
+                    remap_folded_lines(folded, start_line, removed_newlines, inserted_newlines);
                 if start < end {
                     rope.remove(start..end);
                 }
@@ -138,6 +154,7 @@ impl UndoStack {
         rope: &mut Rope,
         empty_flag: &mut bool,
         count: usize,
+        folded: &mut HashSet<usize>,
     ) -> Option<usize> {
         self.end();
         let mut done = 0;
@@ -147,6 +164,21 @@ impl UndoStack {
                 let removed_len = delta.removed.chars().count();
                 let end = (delta.start + removed_len).min(rope.len_chars());
                 let start = delta.start.min(end);
+                let start_line = rope_line_for_char(rope, start);
+                let removed_newlines = delta
+                    .removed
+                    .as_bytes()
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count();
+                let inserted_newlines = delta
+                    .inserted
+                    .as_bytes()
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count();
+                *folded =
+                    remap_folded_lines(folded, start_line, removed_newlines, inserted_newlines);
                 if start < end {
                     rope.remove(start..end);
                 }
@@ -672,9 +704,22 @@ impl Buffer {
         }
     }
 
-    /// Rebuild syntax state from the current rope text (load/reload/undo).
+    /// Rebuild syntax state from the current rope text, resetting fold state.
+    /// Used for load/reload/language changes; undo/redo and ordinary edits keep
+    /// remapped fold state through `rebuild_syntax_keep_folds`.
     pub(crate) fn rebuild_syntax(&mut self) {
         self.folded.clear();
+        self.rebuild_syntax_inner();
+    }
+
+    fn rebuild_syntax_keep_folds(&mut self) {
+        let saved = std::mem::take(&mut self.folded);
+        self.rebuild_syntax_inner();
+        self.folded = saved;
+        self.validate_folds();
+    }
+
+    fn rebuild_syntax_inner(&mut self) {
         if !self.is_text() {
             self.syntax = None;
             self.syntax_source.clear();
@@ -692,6 +737,15 @@ impl Buffer {
         self.syntax_source = source;
     }
 
+    fn validate_folds(&mut self) {
+        let Some(syntax) = self.syntax.as_ref() else {
+            self.folded.clear();
+            return;
+        };
+        let valid: HashSet<usize> = syntax.folds().iter().map(|fold| fold.start_line).collect();
+        self.folded.retain(|line| valid.contains(line));
+    }
+
     /// Replace the char range [start, end) with `new_text`.
     pub(crate) fn edit_range(&mut self, start: usize, end: usize, new_text: &str) {
         let len = self.text.len_chars();
@@ -702,6 +756,9 @@ impl Buffer {
         if removed.is_empty() && inserted.is_empty() {
             return;
         }
+        let start_line = rope_line_for_char(&self.text, start);
+        let removed_newlines = removed.as_bytes().iter().filter(|b| **b == b'\n').count();
+        let inserted_newlines = inserted.as_bytes().iter().filter(|b| **b == b'\n').count();
         let syntax_update = self.syntax.as_ref().map(|_| {
             let start_byte = self.text.char_to_byte(start);
             let old_end_byte = self.text.char_to_byte(end);
@@ -731,6 +788,13 @@ impl Buffer {
         self.set_empty_terminated_flag(flag_after);
         self.edit_serial = self.edit_serial.wrapping_add(1);
         let inserted_owned = inserted.into_owned();
+        let remapped = remap_folded_lines(
+            &self.folded,
+            start_line,
+            removed_newlines,
+            inserted_newlines,
+        );
+        self.folded = remapped;
         if let Some((edit, start_byte, old_end_byte)) = syntax_update {
             if start_byte <= self.syntax_source.len()
                 && old_end_byte <= self.syntax_source.len()
@@ -742,17 +806,15 @@ impl Buffer {
                 if self.syntax_source.len() <= MAX_SYNTAX_BYTES {
                     if let Some(syntax) = self.syntax.as_mut() {
                         syntax.apply_edit(edit, &self.syntax_source);
-                        let valid: HashSet<usize> =
-                            syntax.folds().iter().map(|fold| fold.start_line).collect();
-                        self.folded.retain(|line| valid.contains(line));
                     }
+                    self.validate_folds();
                 } else {
                     self.syntax = None;
                     self.syntax_source.clear();
                     self.folded.clear();
                 }
             } else {
-                self.rebuild_syntax();
+                self.rebuild_syntax_keep_folds();
             }
         }
         self.undo.record(Delta {
@@ -766,26 +828,34 @@ impl Buffer {
 
     pub(crate) fn undo(&mut self, count: usize) -> Option<usize> {
         let mut flag = self.empty_terminated_flag();
+        let mut folded = std::mem::take(&mut self.folded);
         let done = self
             .undo
-            .apply_undo(&mut self.text, &mut flag, count.max(1));
+            .apply_undo(&mut self.text, &mut flag, count.max(1), &mut folded);
         if done.is_some() {
+            self.folded = folded;
             self.set_empty_terminated_flag(flag);
             self.edit_serial = self.edit_serial.wrapping_add(1);
-            self.rebuild_syntax();
+            self.rebuild_syntax_keep_folds();
+        } else {
+            self.folded = folded;
         }
         done
     }
 
     pub(crate) fn redo(&mut self, count: usize) -> Option<usize> {
         let mut flag = self.empty_terminated_flag();
+        let mut folded = std::mem::take(&mut self.folded);
         let done = self
             .undo
-            .apply_redo(&mut self.text, &mut flag, count.max(1));
+            .apply_redo(&mut self.text, &mut flag, count.max(1), &mut folded);
         if done.is_some() {
+            self.folded = folded;
             self.set_empty_terminated_flag(flag);
             self.edit_serial = self.edit_serial.wrapping_add(1);
-            self.rebuild_syntax();
+            self.rebuild_syntax_keep_folds();
+        } else {
+            self.folded = folded;
         }
         done
     }
@@ -904,6 +974,77 @@ impl Buffer {
         })
     }
 
+    /// Closed fold containing `line`, including its header line.
+    pub fn closed_fold_covering(&self, line: usize) -> Option<FoldRange> {
+        self.syntax_folds().into_iter().find(|fold| {
+            self.folded.contains(&fold.start_line)
+                && fold.start_line <= line
+                && line <= fold.end_line
+        })
+    }
+
+    /// Snap a line inside a closed fold to its visible header line.
+    pub fn snap_to_visible_line(&self, line: usize, folds_enabled: bool) -> usize {
+        if !folds_enabled {
+            return line;
+        }
+        self.hidden_fold_covering(line)
+            .map(|fold| fold.start_line)
+            .unwrap_or(line)
+    }
+
+    /// Next visible logical line after `line`, jumping past closed fold bodies.
+    pub fn next_visible_line(&self, line: usize, folds_enabled: bool) -> Option<usize> {
+        let count = self.line_count();
+        if count == 0 {
+            return None;
+        }
+        let next = if folds_enabled {
+            if let Some(fold) = self.closed_fold_at(line) {
+                fold.end_line.saturating_add(1)
+            } else {
+                line.saturating_add(1)
+            }
+        } else {
+            line.saturating_add(1)
+        };
+        if next >= count {
+            None
+        } else {
+            Some(next)
+        }
+    }
+
+    /// Previous visible logical line before `line`, landing on a fold header
+    /// rather than its hidden body.
+    pub fn previous_visible_line(&self, line: usize, folds_enabled: bool) -> Option<usize> {
+        if line == 0 {
+            return None;
+        }
+        let mut prev = line.saturating_sub(1);
+        if folds_enabled {
+            if let Some(fold) = self.hidden_fold_covering(prev) {
+                prev = fold.start_line;
+            }
+        }
+        Some(prev)
+    }
+
+    /// Summary of a folded range's header for the folded-line placeholder.
+    pub fn fold_summary(&self, fold: FoldRange) -> String {
+        let header = self
+            .line(fold.start_line)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let max_chars = 48usize;
+        let mut summary: String = header.chars().take(max_chars).collect();
+        if header.chars().count() > max_chars {
+            summary.push('…');
+        }
+        summary
+    }
+
     pub(crate) fn toggle_fold_at(&mut self, line: usize) -> Option<bool> {
         if self.folded.contains(&line) {
             self.folded.remove(&line);
@@ -948,6 +1089,39 @@ impl Buffer {
             .map(|f| f.start_line)
             .collect();
     }
+}
+
+fn rope_line_for_char(rope: &Rope, char_idx: usize) -> usize {
+    if rope.len_chars() == 0 {
+        return 0;
+    }
+    // Clamp to the last character so an insertion at EOF maps to the final line.
+    rope.char_to_line(char_idx.min(rope.len_chars().saturating_sub(1)))
+}
+
+fn remap_folded_lines(
+    folded: &HashSet<usize>,
+    start_line: usize,
+    removed_newlines: usize,
+    inserted_newlines: usize,
+) -> HashSet<usize> {
+    let delta = inserted_newlines as isize - removed_newlines as isize;
+    let removed_end = start_line.saturating_add(removed_newlines);
+    let mut remapped = HashSet::new();
+    for &line in folded {
+        let mapped = if line <= start_line {
+            Some(line)
+        } else if line > removed_end {
+            let shifted = line as isize + delta;
+            (shifted >= 0).then_some(shifted as usize)
+        } else {
+            None
+        };
+        if let Some(mapped) = mapped {
+            remapped.insert(mapped);
+        }
+    }
+    remapped
 }
 
 /// Load a UTF-8 text file, normalizing CRLF line endings to LF while preserving the format.

@@ -1,6 +1,6 @@
 //! Bounded in-memory notification and message history.
 
-use crate::MessageLevel;
+use crate::{MessageLevel, NotificationClass};
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +10,7 @@ pub const DEFAULT_MESSAGE_CAPACITY: usize = 500;
 pub struct MessageEntry {
     pub seq: u64,
     pub timestamp: SystemTime,
+    pub class: NotificationClass,
     pub level: MessageLevel,
     pub text: String,
     /// Number of identical consecutive notifications coalesced into this entry.
@@ -66,6 +67,15 @@ impl MessageHistory {
     /// entry; at capacity, the oldest non-error entry is evicted first. Error
     /// entries are never silently discarded while an older non-error exists.
     pub fn push(&mut self, level: MessageLevel, text: impl Into<String>) {
+        self.push_class(NotificationClass::UserFacing, level, text);
+    }
+
+    pub fn push_class(
+        &mut self,
+        class: NotificationClass,
+        level: MessageLevel,
+        text: impl Into<String>,
+    ) {
         let text = text.into();
         if let Some(last) = self.entries.back_mut() {
             if last.level == level && last.text == text {
@@ -87,6 +97,7 @@ impl MessageHistory {
         self.entries.push_back(MessageEntry {
             seq,
             timestamp: SystemTime::now(),
+            class,
             level,
             text,
             repeat: 1,
@@ -95,11 +106,19 @@ impl MessageHistory {
 
     /// Render `:messages` style content with timestamps and severity labels.
     pub fn format_for_display(&self) -> String {
-        if self.entries.is_empty() {
+        if !self
+            .entries
+            .iter()
+            .any(|entry| entry.class == NotificationClass::UserFacing)
+        {
             return "No messages".to_string();
         }
         let mut out = String::new();
-        for entry in &self.entries {
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.class == NotificationClass::UserFacing)
+        {
             let label = match entry.level {
                 MessageLevel::Info => "INFO",
                 MessageLevel::Success => "SUCCESS",

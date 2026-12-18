@@ -534,7 +534,6 @@ impl Renderer {
                 .map(|r| (r.window, r.width, render::content_height(r.height)))
                 .collect();
             editor.set_view_sizes(&sizes);
-            render::nudge_wrap_scroll(editor, &first);
             rects = editor.layout(term_w, area_h);
         }
 
@@ -1208,6 +1207,67 @@ fn translate_key(key: CKeyEvent) -> Option<KeyEvent> {
     })
 }
 
+/// Parse xterm CSI key sequences including modifier parameters such as
+/// `ESC[1;2A` (Shift+Up) or `ESC[1;5C` (Ctrl+Right).
+fn parse_csi_event(seq: &[u8]) -> Option<KeyEvent> {
+    if seq.len() < 3 || seq[0] != 0x1b || seq[1] != b'[' {
+        return None;
+    }
+    let final_byte = *seq.last()?;
+    let params_bytes = &seq[2..seq.len() - 1];
+    let params: Vec<u16> = if params_bytes.is_empty() {
+        Vec::new()
+    } else {
+        let text = std::str::from_utf8(params_bytes).ok()?;
+        let mut values = Vec::new();
+        for part in text.split(';') {
+            values.push(if part.is_empty() {
+                0
+            } else {
+                part.parse::<u16>().ok()?
+            });
+        }
+        values
+    };
+    let modifier_raw = params.get(1).copied().unwrap_or(1);
+    let bits = modifier_raw.saturating_sub(1);
+    let modifiers = Modifiers {
+        shift: bits & 1 != 0,
+        alt: bits & 2 != 0,
+        ctrl: bits & 4 != 0,
+    };
+    let code = match final_byte {
+        b'A' => KeyCode::Up,
+        b'B' => KeyCode::Down,
+        b'C' => KeyCode::Right,
+        b'D' => KeyCode::Left,
+        b'H' => KeyCode::Home,
+        b'F' => KeyCode::End,
+        b'Z' => KeyCode::BackTab,
+        b'P' => KeyCode::F(1),
+        b'Q' => KeyCode::F(2),
+        b'R' => KeyCode::F(3),
+        b'S' => KeyCode::F(4),
+        b'~' => {
+            let num = params.first().copied().unwrap_or(0);
+            match num {
+                1 | 7 => KeyCode::Home,
+                2 => KeyCode::Insert,
+                3 => KeyCode::Delete,
+                4 | 8 => KeyCode::End,
+                5 => KeyCode::PageUp,
+                6 => KeyCode::PageDown,
+                11..=15 => KeyCode::F((num - 10) as u8),
+                17..=21 => KeyCode::F((num - 11) as u8),
+                23 | 24 => KeyCode::F((num - 12) as u8),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(KeyEvent { code, modifiers })
+}
+
 fn decode_raw_event(bytes: &mut Vec<u8>) -> Option<TuiEvent> {
     if bytes.is_empty() {
         return None;
@@ -1247,35 +1307,8 @@ fn decode_raw_event(bytes: &mut Vec<u8>) -> Option<TuiEvent> {
             }
             if end <= bytes.len() && (0x40..=0x7e).contains(&bytes[end - 1]) {
                 let seq: Vec<u8> = bytes.drain(..end).collect();
-                let code = match seq.as_slice() {
-                    [0x1b, b'[', b'A'] => KeyCode::Up,
-                    [0x1b, b'[', b'B'] => KeyCode::Down,
-                    [0x1b, b'[', b'C'] => KeyCode::Right,
-                    [0x1b, b'[', b'D'] => KeyCode::Left,
-                    [0x1b, b'[', b'H'] => KeyCode::Home,
-                    [0x1b, b'[', b'F'] => KeyCode::End,
-                    [0x1b, b'[', b'Z'] => KeyCode::BackTab,
-                    _ if seq.len() >= 4 && seq[seq.len() - 1] == b'~' => {
-                        let num = std::str::from_utf8(&seq[2..seq.len() - 1])
-                            .ok()
-                            .and_then(|t| t.parse::<u8>().ok())
-                            .unwrap_or(0);
-                        match num {
-                            1 | 7 => KeyCode::Home,
-                            2 => KeyCode::Insert,
-                            3 => KeyCode::Delete,
-                            4 | 8 => KeyCode::End,
-                            5 => KeyCode::PageUp,
-                            6 => KeyCode::PageDown,
-                            11..=15 => KeyCode::F(num - 10),
-                            17..=21 => KeyCode::F(num - 11),
-                            23 | 24 => KeyCode::F(num - 12),
-                            _ => KeyCode::Esc,
-                        }
-                    }
-                    _ => KeyCode::Esc,
-                };
-                return Some(TuiEvent::Key(KeyEvent::plain(code)));
+                let event = parse_csi_event(&seq).unwrap_or_else(|| KeyEvent::plain(KeyCode::Esc));
+                return Some(TuiEvent::Key(event));
             }
         }
         bytes.remove(0);
@@ -1457,4 +1490,66 @@ fn emit_kitty_placement(
         out.push_str(&spec.z_index.to_string());
     }
     out.push_str(",C=1,q=2\x1b\\");
+}
+
+#[cfg(test)]
+mod input_decode_tests {
+    use super::*;
+
+    #[test]
+    fn raw_csi_modified_arrows_decode_shift_and_ctrl_modifiers() {
+        let mut bytes = b"\x1b[1;2A".to_vec();
+        let Some(TuiEvent::Key(up)) = decode_raw_event(&mut bytes) else {
+            panic!("expected shift-up key event");
+        };
+        assert_eq!(up.code, KeyCode::Up);
+        assert!(up.modifiers.shift && !up.modifiers.ctrl && !up.modifiers.alt);
+        assert!(bytes.is_empty());
+
+        let mut bytes = b"\x1b[1;5C".to_vec();
+        let Some(TuiEvent::Key(right)) = decode_raw_event(&mut bytes) else {
+            panic!("expected ctrl-right key event");
+        };
+        assert_eq!(right.code, KeyCode::Right);
+        assert!(right.modifiers.ctrl && !right.modifiers.shift);
+
+        let mut bytes = b"\x1b[1;2D".to_vec();
+        let Some(TuiEvent::Key(left)) = decode_raw_event(&mut bytes) else {
+            panic!("expected shift-left key event");
+        };
+        assert_eq!(left.code, KeyCode::Left);
+        assert!(left.modifiers.shift);
+
+        let mut bytes = b"\x1b[1;2B".to_vec();
+        let Some(TuiEvent::Key(down)) = decode_raw_event(&mut bytes) else {
+            panic!("expected shift-down key event");
+        };
+        assert_eq!(down.code, KeyCode::Down);
+        assert!(down.modifiers.shift);
+
+        // Unmodified legacy arrows remain unshifted.
+        let mut bytes = b"\x1b[A".to_vec();
+        let Some(TuiEvent::Key(plain_up)) = decode_raw_event(&mut bytes) else {
+            panic!("expected plain up");
+        };
+        assert_eq!(plain_up.code, KeyCode::Up);
+        assert_eq!(plain_up.modifiers, Modifiers::default());
+    }
+
+    #[test]
+    fn crossterm_special_shift_arrows_preserve_shift_while_letters_stay_text() {
+        let shift_up = CKeyEvent::new(CKeyCode::Up, CKeyModifiers::SHIFT);
+        let translated = translate_key(shift_up).expect("shift-up");
+        assert_eq!(translated.code, KeyCode::Up);
+        assert!(translated.modifiers.shift);
+        let shift_right = translate_key(CKeyEvent::new(CKeyCode::Right, CKeyModifiers::SHIFT))
+            .expect("shift-right");
+        assert_eq!(shift_right.code, KeyCode::Right);
+        assert!(shift_right.modifiers.shift);
+        // Uppercase letters are text input, not modified navigation events.
+        let upper = translate_key(CKeyEvent::new(CKeyCode::Char('H'), CKeyModifiers::SHIFT))
+            .expect("uppercase H");
+        assert_eq!(upper.code, KeyCode::Char('H'));
+        assert!(!upper.modifiers.shift && !upper.modifiers.ctrl);
+    }
 }

@@ -180,7 +180,6 @@ pub enum ExCommand {
     Messages {
         clear: bool,
     },
-    Keymaps,
     Resize {
         vertical: bool,
         amount: ResizeAmount,
@@ -252,7 +251,6 @@ enum CommandKind {
     Directory,
     DirectoryCopy,
     Messages,
-    Keymaps,
     Resize,
     Vertical,
 }
@@ -585,11 +583,6 @@ static COMMANDS: &[CommandSpec] = &[
         kind: CommandKind::Messages,
     },
     CommandSpec {
-        name: "keymaps",
-        aliases: &["Keymaps", "whichkey", "WhichKey"],
-        kind: CommandKind::Keymaps,
-    },
-    CommandSpec {
         name: "resize",
         aliases: &["res"],
         kind: CommandKind::Resize,
@@ -856,10 +849,6 @@ pub fn parse(input: &str) -> Result<ExInvocation, ExError> {
                 other => return Err(ExError::InvalidArgument(other.to_string())),
             };
             ExCommand::Messages { clear }
-        }
-        CommandKind::Keymaps => {
-            check_no_args(args, bang, false)?;
-            ExCommand::Keymaps
         }
         CommandKind::Resize => {
             reject_bang(bang)?;

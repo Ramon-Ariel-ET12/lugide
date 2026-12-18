@@ -1,9 +1,13 @@
-//! Which-key style keymap hint computation derived from the live mapping registry
-//! and native editor prefixes.
+//! Which-key style keymap hint computation derived exclusively from the live
+//! effective mapping registry, filtered by the current typed mapping context.
 
 use crate::editor::{Operator, Pending};
+use crate::native_bindings::register_native_bindings;
 use crate::{Editor, Mode};
-use lugide_input::{format_key_event, format_keys, KeyEvent, MapMode, Mapping, MappingEngine};
+use lugide_input::{
+    format_key_event, format_keys, KeyEvent, MapMode, Mapping, MappingBufferType, MappingContext,
+    MappingEngine, MappingSurface,
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,701 +37,6 @@ pub struct MappingConflict {
     pub reason: String,
 }
 
-/// Compute hints for the current pending key prefix using actual mappings.
-/// Returns `None` when there is no pending prefix or no mapping can match it.
-pub fn compute_key_hints(
-    mode: MapMode,
-    pending: &[KeyEvent],
-    mappings: &[Mapping],
-) -> Option<KeyHintState> {
-    if pending.is_empty() {
-        return None;
-    }
-    let mut candidates: Vec<&Mapping> = mappings
-        .iter()
-        .filter(|mapping| {
-            mapping.mode == mode
-                && mapping.lhs.len() > pending.len()
-                && mapping.lhs.starts_with(pending)
-        })
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.sort_by_key(|mapping| format_keys(&mapping.lhs));
-
-    let mut groups: BTreeMap<String, Vec<&Mapping>> = BTreeMap::new();
-    for mapping in candidates {
-        let next_key = format_key_event(&mapping.lhs[pending.len()]);
-        groups.entry(next_key).or_default().push(mapping);
-    }
-    let mut entries = Vec::new();
-    for (next_key, group) in groups {
-        let exact = group
-            .iter()
-            .copied()
-            .find(|mapping| mapping.lhs.len() == pending.len() + 1);
-        let has_deeper = group
-            .iter()
-            .any(|mapping| mapping.lhs.len() > pending.len() + 1);
-        if let Some(mapping) = exact {
-            entries.push(KeyHintEntry {
-                next_key: next_key.clone(),
-                remaining: format_keys(&mapping.lhs[pending.len()..]),
-                description: mapping_description(mapping),
-                group: has_deeper,
-            });
-        } else {
-            let first = group[0];
-            let owned_descriptions: Vec<String> = group
-                .iter()
-                .map(|mapping| mapping_description_owned(mapping))
-                .collect();
-            let descriptions: Vec<&str> = owned_descriptions.iter().map(String::as_str).collect();
-            let description = format!("+{}", group_label(&descriptions));
-            entries.push(KeyHintEntry {
-                next_key,
-                remaining: format_keys(&first.lhs[pending.len()..]),
-                description,
-                group: true,
-            });
-        }
-    }
-    if entries.is_empty() {
-        return None;
-    }
-    Some(KeyHintState {
-        mode,
-        prefix: format_keys(pending),
-        entries,
-    })
-}
-
-/// Native editor root-level bindings that are dispatched directly by the
-/// editor rather than through `MappingEngine`. This single catalogue backs both
-/// the root discovery catalogue and (for prefix continuations) the pending
-/// operator/prefix hints below, so native discovery is not maintained as a
-/// separate renderer-only list.
-struct NativeRootBinding {
-    mode: MapMode,
-    key: &'static str,
-    description: &'static str,
-    group: bool,
-}
-
-const NORMAL_NATIVE_ROOT: &[NativeRootBinding] = &[
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "<C-w>",
-        description: "Window management",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "g",
-        description: "g motions",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "z",
-        description: "Viewport and folds",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "d",
-        description: "Delete operator",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "c",
-        description: "Change operator",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "y",
-        description: "Yank operator",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "\"",
-        description: "Register prefix",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "f",
-        description: "Find character forward",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "F",
-        description: "Find character backward",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "t",
-        description: "Till character forward",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "T",
-        description: "Till character backward",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "r",
-        description: "Replace character",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "q",
-        description: "Record macro",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "@",
-        description: "Replay macro",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "v",
-        description: "Enter Visual mode",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "V",
-        description: "Enter Visual line mode",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "<C-v>",
-        description: "Enter Visual block mode",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "i",
-        description: "Insert before cursor",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "I",
-        description: "Insert at first non-blank",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "a",
-        description: "Insert after cursor",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "A",
-        description: "Insert at line end",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "o",
-        description: "Open line below",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "O",
-        description: "Open line above",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "R",
-        description: "Replace mode",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "x",
-        description: "Delete character",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "X",
-        description: "Delete character before",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "s",
-        description: "Substitute character",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "p",
-        description: "Paste after",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "P",
-        description: "Paste before",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "u",
-        description: "Undo",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "<C-r>",
-        description: "Redo",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: ":",
-        description: "Command line",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "/",
-        description: "Search forward",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "?",
-        description: "Search backward",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "n",
-        description: "Repeat search",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "N",
-        description: "Repeat search backward",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "*",
-        description: "Search word forward",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "#",
-        description: "Search word backward",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: ".",
-        description: "Repeat last change",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "J",
-        description: "Join lines",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Normal,
-        key: "Y",
-        description: "Yank to end of line",
-        group: false,
-    },
-];
-
-const VISUAL_NATIVE_ROOT: &[NativeRootBinding] = &[
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "g",
-        description: "g motions",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "\"",
-        description: "Register prefix",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "f",
-        description: "Find character forward",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "F",
-        description: "Find character backward",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "t",
-        description: "Till character forward",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "T",
-        description: "Till character backward",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "i",
-        description: "Inside text object",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "a",
-        description: "Around text object",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "r",
-        description: "Replace character",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "z",
-        description: "Center cursor",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "v",
-        description: "Visual character mode",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "V",
-        description: "Visual line mode",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "<C-v>",
-        description: "Visual block mode",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "o",
-        description: "Swap selection end",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "O",
-        description: "Swap block corner",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "d",
-        description: "Delete selection",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "x",
-        description: "Delete selection",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "c",
-        description: "Change selection",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "s",
-        description: "Change selection",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "y",
-        description: "Yank selection",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "p",
-        description: "Paste over selection",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "P",
-        description: "Paste before selection",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: "~",
-        description: "Toggle case",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Visual,
-        key: ":",
-        description: "Command line for selection",
-        group: false,
-    },
-];
-
-const INSERT_NATIVE_ROOT: &[NativeRootBinding] = &[
-    NativeRootBinding {
-        mode: MapMode::Insert,
-        key: "<C-r>",
-        description: "Insert register",
-        group: true,
-    },
-    NativeRootBinding {
-        mode: MapMode::Insert,
-        key: "<C-w>",
-        description: "Delete word backward",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Insert,
-        key: "<C-u>",
-        description: "Delete to line start",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Insert,
-        key: "<C-h>",
-        description: "Move left",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Insert,
-        key: "<C-j>",
-        description: "Move down",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Insert,
-        key: "<C-k>",
-        description: "Move up",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Insert,
-        key: "<C-c>",
-        description: "Exit insert mode",
-        group: false,
-    },
-    NativeRootBinding {
-        mode: MapMode::Insert,
-        key: "<C-[>",
-        description: "Exit insert mode",
-        group: false,
-    },
-];
-
-const GLOBAL_NATIVE_ROOT: &[NativeRootBinding] = &[NativeRootBinding {
-    mode: MapMode::Normal,
-    key: "<C-\\>",
-    description: "Toggle floating terminal",
-    group: false,
-}];
-
-fn native_root_bindings(mode: MapMode) -> Vec<(&'static str, &'static str, bool)> {
-    let table = match mode {
-        MapMode::Normal => NORMAL_NATIVE_ROOT,
-        MapMode::Visual => VISUAL_NATIVE_ROOT,
-        MapMode::Insert => INSERT_NATIVE_ROOT,
-        MapMode::Cmdline | MapMode::Terminal => &[],
-    };
-    let mut out: Vec<(&'static str, &'static str, bool)> = table
-        .iter()
-        .filter(|binding| binding.mode == mode)
-        .map(|binding| (binding.key, binding.description, binding.group))
-        .collect();
-    // The global terminal toggle is an application shortcut in every mode;
-    // built-ins also register it in the mapping registry. Discovery adds the
-    // native fallback and deduplicates when the registry exposes the same key.
-    out.push((
-        GLOBAL_NATIVE_ROOT[0].key,
-        GLOBAL_NATIVE_ROOT[0].description,
-        GLOBAL_NATIVE_ROOT[0].group,
-    ));
-    out
-}
-
-/// Native root-level bindings applicable in `mode`, formatted as hint entries.
-/// Used by the unified discovery interface and directly testable without a
-/// renderer.
-pub fn native_root_key_hints(mode: MapMode) -> Vec<KeyHintEntry> {
-    native_root_bindings(mode)
-        .into_iter()
-        .map(|(key, description, group)| KeyHintEntry {
-            next_key: key.to_string(),
-            remaining: key.to_string(),
-            description: description.to_string(),
-            group,
-        })
-        .collect()
-}
-
-/// Root Which-Key catalogue: all effective top-level keys for the current mode,
-/// merging the live MappingEngine effective mappings with native editor root
-/// bindings. Effective registered mappings take precedence for the same key
-/// (single deduplicated entry); native entries fill keys not registered.
-pub fn compute_root_key_hints(mode: MapMode, mappings: &[Mapping]) -> Option<KeyHintState> {
-    compute_root_key_hints_with_leader(mode, mappings, None)
-}
-
-/// Variant that labels the configured leader group accurately at the root.
-pub fn compute_root_key_hints_with_leader(
-    mode: MapMode,
-    mappings: &[Mapping],
-    leader: Option<KeyEvent>,
-) -> Option<KeyHintState> {
-    let mut entries: BTreeMap<String, KeyHintEntry> = BTreeMap::new();
-    let mut native_groups: BTreeMap<String, (String, bool)> = BTreeMap::new();
-    for entry in native_root_key_hints(mode) {
-        native_groups.insert(
-            entry.next_key.clone(),
-            (entry.description.clone(), entry.group),
-        );
-        entries.insert(entry.next_key.clone(), entry);
-    }
-
-    let mut candidates: Vec<&Mapping> = mappings
-        .iter()
-        .filter(|mapping| mapping.mode == mode && !mapping.lhs.is_empty())
-        .collect();
-    candidates.sort_by_key(|mapping| format_keys(&mapping.lhs));
-    let mut groups: BTreeMap<String, Vec<&Mapping>> = BTreeMap::new();
-    for mapping in candidates {
-        let next_key = format_key_event(&mapping.lhs[0]);
-        groups.entry(next_key).or_default().push(mapping);
-    }
-    for (next_key, group) in groups {
-        let exact = group.iter().copied().find(|mapping| mapping.lhs.len() == 1);
-        let has_deeper = group.iter().any(|mapping| mapping.lhs.len() > 1);
-        let mapping_entry = if let Some(mapping) = exact {
-            KeyHintEntry {
-                next_key: next_key.clone(),
-                remaining: format_keys(&mapping.lhs),
-                description: mapping_description(mapping),
-                group: has_deeper,
-            }
-        } else {
-            let first = group[0];
-            let owned: Vec<String> = group
-                .iter()
-                .map(|mapping| mapping_description_owned(mapping))
-                .collect();
-            let descriptions: Vec<&str> = owned.iter().map(String::as_str).collect();
-            let is_leader = leader.is_some_and(|key| key == first.lhs[0]);
-            let description = if is_leader {
-                "Leader mappings".to_string()
-            } else if let Some((native_description, true)) = native_groups.get(&next_key) {
-                // Keep the accurate native group label when a user mapping
-                // layers extra continuations under an existing native prefix.
-                native_description.clone()
-            } else {
-                format!("+{}", group_label(&descriptions))
-            };
-            KeyHintEntry {
-                next_key: next_key.clone(),
-                remaining: format_keys(&first.lhs),
-                description,
-                group: true,
-            }
-        };
-        // Effective mapping wins for this key, avoiding duplicates between
-        // native discovery and registered layers.
-        entries.insert(next_key, mapping_entry);
-    }
-
-    if entries.is_empty() {
-        return None;
-    }
-    Some(KeyHintState {
-        mode,
-        prefix: "(root)".to_string(),
-        entries: entries.into_values().collect(),
-    })
-}
-
-fn editor_map_mode(editor: &Editor) -> MapMode {
-    match editor.mode() {
-        Mode::Normal => MapMode::Normal,
-        Mode::Visual(_) => MapMode::Visual,
-        Mode::Insert | Mode::Replace => MapMode::Insert,
-        Mode::CommandLine => MapMode::Cmdline,
-        Mode::Terminal => MapMode::Terminal,
-    }
-}
-
-/// Unified Which-Key discovery entry point used by the app and tests.
-///
-/// It consumes the actual effective `MappingEngine` registry plus the native
-/// editor prefix/root discovery source, with no renderer-side mapping list.
-/// - a pending mapping sequence shows its live registered continuations;
-/// - an active native prefix/operator shows its native continuations;
-/// - the root view (after Backspace rewinds everything) shows the complete
-///   applicable root catalogue for the current mode.
-pub fn discover_key_hints(
-    editor: &Editor,
-    mappings: &MappingEngine,
-    root_view: bool,
-) -> Option<KeyHintState> {
-    let mode = editor_map_mode(editor);
-    if !mappings.pending_keys().is_empty() && mappings.pending_mode() == Some(mode) {
-        if let Some(hints) = compute_key_hints(mode, mappings.pending_keys(), mappings.mappings()) {
-            return Some(hints);
-        }
-    }
-    if let Some(native) = compute_editor_key_hints(editor) {
-        return Some(native);
-    }
-    if root_view {
-        return compute_root_key_hints_with_leader(mode, mappings.mappings(), mappings.leader());
-    }
-    None
-}
-
 fn mapping_description_owned(mapping: &Mapping) -> String {
     mapping
         .description
@@ -748,41 +57,327 @@ fn group_label(descriptions: &[&str]) -> String {
             .collect();
         words = Some(match words {
             None => own,
-            Some(existing) => {
-                let mut common = Vec::new();
-                for (a, b) in existing.iter().zip(own.iter()) {
-                    if a == b {
-                        common.push(a.clone());
-                    } else {
-                        break;
-                    }
-                }
-                common
-            }
+            Some(previous) => previous
+                .iter()
+                .zip(own.iter())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a.clone())
+                .collect(),
         });
     }
     let common = words.unwrap_or_default();
     if common.is_empty() {
-        "group".to_string()
+        descriptions
+            .first()
+            .map(|description| description.to_ascii_lowercase())
+            .unwrap_or_default()
     } else {
         common.join(" ")
     }
 }
 
-fn native_entry(key: &str, description: &str) -> KeyHintEntry {
-    KeyHintEntry {
-        next_key: key.to_string(),
-        remaining: key.to_string(),
-        description: description.to_string(),
-        group: false,
+fn better_exact(candidate: &&Mapping, current: &&Mapping) -> bool {
+    let candidate_key = (!candidate.native, candidate.context.specificity());
+    let current_key = (!current.native, current.context.specificity());
+    candidate_key > current_key
+}
+
+fn hints_for_prefix(
+    mode: MapMode,
+    pending: &[KeyEvent],
+    mappings: &[Mapping],
+    context: &MappingContext,
+    prompt_hints: &[(String, String)],
+) -> Option<KeyHintState> {
+    if pending.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<&Mapping> = mappings
+        .iter()
+        .filter(|mapping| {
+            mapping.mode == mode
+                && mapping.context.matches(context)
+                && mapping.lhs.len() > pending.len()
+                && mapping.lhs.starts_with(pending)
+        })
+        .collect();
+    candidates.sort_by_key(|mapping| format_keys(&mapping.lhs));
+
+    let mut groups: BTreeMap<String, Vec<&Mapping>> = BTreeMap::new();
+    for mapping in candidates {
+        let next_key = format_key_event(&mapping.lhs[pending.len()]);
+        groups.entry(next_key).or_default().push(mapping);
+    }
+    let mut entries = Vec::new();
+    for (next_key, group) in groups {
+        let exact_candidates: Vec<&Mapping> = group
+            .iter()
+            .copied()
+            .filter(|mapping| mapping.lhs.len() == pending.len() + 1)
+            .collect();
+        let exact =
+            exact_candidates
+                .iter()
+                .copied()
+                .fold(None, |best: Option<&Mapping>, candidate| match best {
+                    Some(current) if !better_exact(&candidate, &current) => Some(current),
+                    _ => Some(candidate),
+                });
+        let has_deeper = group
+            .iter()
+            .any(|mapping| mapping.lhs.len() > pending.len() + 1);
+        if let Some(mapping) = exact {
+            entries.push(KeyHintEntry {
+                next_key: next_key.clone(),
+                remaining: format_keys(&mapping.lhs[pending.len()..]),
+                description: mapping_description(mapping),
+                group: mapping.group || has_deeper,
+            });
+        } else {
+            let first = group[0];
+            let owned_descriptions: Vec<String> = group
+                .iter()
+                .map(|mapping| mapping_description_owned(mapping))
+                .collect();
+            let descriptions: Vec<&str> = owned_descriptions.iter().map(String::as_str).collect();
+            entries.push(KeyHintEntry {
+                next_key,
+                remaining: format_keys(&first.lhs[pending.len()..]),
+                description: format!("+{}", group_label(&descriptions)),
+                group: true,
+            });
+        }
+    }
+    for (key, description) in prompt_hints {
+        if entries.iter().any(|entry| entry.next_key == *key) {
+            continue;
+        }
+        entries.push(KeyHintEntry {
+            next_key: key.clone(),
+            remaining: key.clone(),
+            description: description.clone(),
+            group: false,
+        });
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| a.next_key.cmp(&b.next_key));
+    Some(KeyHintState {
+        mode,
+        prefix: format_keys(pending),
+        entries,
+    })
+}
+
+/// Compute hints for a pending key prefix against all mappings in `mode`.
+pub fn compute_key_hints(
+    mode: MapMode,
+    pending: &[KeyEvent],
+    mappings: &[Mapping],
+) -> Option<KeyHintState> {
+    hints_for_prefix(mode, pending, mappings, &MappingContext::default(), &[])
+}
+
+/// Context-filtered variant used by actual Which-Key discovery.
+pub fn compute_key_hints_with_context(
+    mode: MapMode,
+    pending: &[KeyEvent],
+    mappings: &[Mapping],
+    context: &MappingContext,
+) -> Option<KeyHintState> {
+    hints_for_prefix(mode, pending, mappings, context, &[])
+}
+
+/// Root Which-Key catalogue: all effective top-level keys for the current mode,
+/// derived from the live registry (native descriptors, builtins, config,
+/// runtime, and extension mappings), deduplicated by first key.
+pub fn compute_root_key_hints(mode: MapMode, mappings: &[Mapping]) -> Option<KeyHintState> {
+    compute_root_key_hints_with_leader(mode, mappings, None)
+}
+
+pub fn compute_root_key_hints_with_leader(
+    mode: MapMode,
+    mappings: &[Mapping],
+    leader: Option<KeyEvent>,
+) -> Option<KeyHintState> {
+    let mut entries: BTreeMap<String, KeyHintEntry> = BTreeMap::new();
+    let mut candidates: Vec<(usize, &Mapping)> = mappings
+        .iter()
+        .enumerate()
+        .filter(|(_, mapping)| mapping.mode == mode && !mapping.lhs.is_empty())
+        .collect();
+    candidates.sort_by_key(|(_, mapping)| format_keys(&mapping.lhs));
+    let mut groups: BTreeMap<String, Vec<&Mapping>> = BTreeMap::new();
+    for (_, mapping) in candidates {
+        let next_key = format_key_event(&mapping.lhs[0]);
+        groups.entry(next_key).or_default().push(mapping);
+    }
+    for (next_key, group) in groups {
+        let exact_candidates: Vec<&Mapping> = group
+            .iter()
+            .copied()
+            .filter(|mapping| mapping.lhs.len() == 1)
+            .collect();
+        let exact =
+            exact_candidates
+                .iter()
+                .copied()
+                .fold(None, |best: Option<&Mapping>, candidate| match best {
+                    Some(current) if !better_exact(&candidate, &current) => Some(current),
+                    _ => Some(candidate),
+                });
+        let has_deeper = group.iter().any(|mapping| mapping.lhs.len() > 1);
+        let mapping_entry = if let Some(mapping) = exact {
+            KeyHintEntry {
+                next_key: next_key.clone(),
+                remaining: format_keys(&mapping.lhs),
+                description: mapping_description(mapping),
+                group: mapping.group || has_deeper,
+            }
+        } else {
+            let first = group[0];
+            let owned: Vec<String> = group
+                .iter()
+                .map(|mapping| mapping_description_owned(mapping))
+                .collect();
+            let descriptions: Vec<&str> = owned.iter().map(String::as_str).collect();
+            let is_leader = leader.is_some_and(|key| key == first.lhs[0]);
+            let description = if is_leader {
+                "Leader mappings".to_string()
+            } else {
+                format!("+{}", group_label(&descriptions))
+            };
+            KeyHintEntry {
+                next_key: next_key.clone(),
+                remaining: format_keys(&first.lhs),
+                description,
+                group: true,
+            }
+        };
+        entries.insert(next_key, mapping_entry);
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    Some(KeyHintState {
+        mode,
+        prefix: "(root)".to_string(),
+        entries: entries.into_values().collect(),
+    })
+}
+
+pub fn compute_root_key_hints_with_context(
+    mode: MapMode,
+    mappings: &MappingEngine,
+    leader: Option<KeyEvent>,
+    context: &MappingContext,
+) -> Option<KeyHintState> {
+    let filtered: Vec<Mapping> = mappings
+        .mappings()
+        .iter()
+        .filter(|mapping| mapping.context.matches(context))
+        .cloned()
+        .collect();
+    // Re-run root grouping while keeping leader association through the
+    // original registry lookup.
+    let mut entries: BTreeMap<String, KeyHintEntry> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Vec<&Mapping>> = BTreeMap::new();
+    for mapping in &filtered {
+        if mapping.mode != mode || mapping.lhs.is_empty() {
+            continue;
+        }
+        let next_key = format_key_event(&mapping.lhs[0]);
+        groups.entry(next_key).or_default().push(mapping);
+    }
+    for (next_key, group) in groups {
+        let exact = group
+            .iter()
+            .copied()
+            .filter(|mapping| mapping.lhs.len() == 1)
+            .fold(None, |best: Option<&Mapping>, candidate| match best {
+                Some(current) if !better_exact(&candidate, &current) => Some(current),
+                _ => Some(candidate),
+            });
+        let has_deeper = group.iter().any(|mapping| mapping.lhs.len() > 1);
+        let entry = if let Some(mapping) = exact {
+            KeyHintEntry {
+                next_key: next_key.clone(),
+                remaining: format_keys(&mapping.lhs),
+                description: mapping_description(mapping),
+                group: mapping.group || has_deeper,
+            }
+        } else {
+            let first = group[0];
+            let owned: Vec<String> = group
+                .iter()
+                .map(|mapping| mapping_description_owned(mapping))
+                .collect();
+            let descriptions: Vec<&str> = owned.iter().map(String::as_str).collect();
+            let is_leader = leader.is_some_and(|key| key == first.lhs[0]);
+            KeyHintEntry {
+                next_key: next_key.clone(),
+                remaining: format_keys(&first.lhs),
+                description: if is_leader {
+                    "Leader mappings".to_string()
+                } else {
+                    format!("+{}", group_label(&descriptions))
+                },
+                group: true,
+            }
+        };
+        entries.insert(next_key, entry);
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    Some(KeyHintState {
+        mode,
+        prefix: "(root)".to_string(),
+        entries: entries.into_values().collect(),
+    })
+}
+
+fn editor_map_mode(editor: &Editor) -> MapMode {
+    match editor.mode() {
+        Mode::Normal => MapMode::Normal,
+        Mode::Visual(_) => MapMode::Visual,
+        Mode::Insert | Mode::Replace => MapMode::Insert,
+        Mode::CommandLine => MapMode::Cmdline,
+        Mode::Terminal => MapMode::Terminal,
     }
 }
 
-fn native_hints(mode: MapMode, prefix: Vec<KeyEvent>, entries: Vec<KeyHintEntry>) -> KeyHintState {
-    KeyHintState {
-        mode,
-        prefix: format_keys(&prefix),
-        entries,
+/// Typed context derived from the live editor/buffer state.
+pub fn mapping_context_for_editor(editor: &Editor) -> MappingContext {
+    let buffer = editor.active_buffer();
+    let buffer_type = if buffer.is_directory() {
+        MappingBufferType::Directory
+    } else if buffer.terminal_id().is_some() {
+        MappingBufferType::Terminal
+    } else {
+        MappingBufferType::Text
+    };
+    let surface = if editor.mode() == Mode::Terminal && editor.floating_terminal().is_some() {
+        MappingSurface::FloatingTerminal
+    } else if buffer.is_directory() {
+        MappingSurface::Explorer
+    } else if buffer.terminal_id().is_some() {
+        MappingSurface::Terminal
+    } else {
+        MappingSurface::Editor
+    };
+    let fold_enabled = editor
+        .effective_options(editor.active_window_id())
+        .foldenable;
+    MappingContext {
+        buffer_type: Some(buffer_type),
+        filetype: buffer
+            .is_text()
+            .then(|| buffer.language().name().to_string()),
+        surface: Some(surface),
+        buffer_id: Some(buffer.id()),
+        fold_enabled: Some(fold_enabled),
     }
 }
 
@@ -794,251 +389,126 @@ fn operator_char(operator: Operator) -> char {
     }
 }
 
-fn operator_pending_entries(operator: Operator) -> Vec<KeyHintEntry> {
-    let op = operator_char(operator);
-    let line_desc = match operator {
-        Operator::Delete => "Delete line",
-        Operator::Change => "Change line",
-        Operator::Yank => "Yank line",
+fn native_prefix_state(editor: &Editor) -> Option<(MapMode, Vec<KeyEvent>)> {
+    let mode = editor_map_mode(editor);
+    let operator_prefix = || {
+        editor
+            .input
+            .operator
+            .as_ref()
+            .map(|pending| vec![KeyEvent::char(operator_char(pending.op))])
+            .unwrap_or_default()
     };
-    vec![
-        native_entry(&op.to_string(), line_desc),
-        native_entry("w", "Word forward"),
-        native_entry("W", "WORD forward"),
-        native_entry("b", "Word backward"),
-        native_entry("B", "WORD backward"),
-        native_entry("e", "Word end"),
-        native_entry("E", "WORD end"),
-        native_entry("0", "Line start"),
-        native_entry("^", "First non-blank"),
-        native_entry("$", "Line end"),
-        native_entry("h", "Character left"),
-        native_entry("j", "Line down"),
-        native_entry("k", "Line up"),
-        native_entry("l", "Character right"),
-        native_entry("G", "Go to line"),
-        native_entry("H", "Screen top"),
-        native_entry("M", "Screen middle"),
-        native_entry("L", "Screen bottom"),
-        native_entry("{", "Paragraph backward"),
-        native_entry("}", "Paragraph forward"),
-        native_entry("i", "Inside text object"),
-        native_entry("a", "Around text object"),
-        native_entry("g", "g motions"),
-        native_entry("f", "Find character forward"),
-        native_entry("F", "Find character backward"),
-        native_entry("t", "Till character forward"),
-        native_entry("T", "Till character backward"),
-        native_entry(";", "Repeat find"),
-        native_entry(",", "Repeat find reversed"),
-    ]
-}
-
-fn text_object_entries() -> Vec<KeyHintEntry> {
-    vec![
-        native_entry("w", "Word"),
-        native_entry("\"", "Double-quoted string"),
-        native_entry("'", "Single-quoted string"),
-        native_entry("`", "Backtick string"),
-        native_entry("(", "Parentheses"),
-        native_entry(")", "Parentheses"),
-        native_entry("b", "Parentheses"),
-        native_entry("[", "Brackets"),
-        native_entry("]", "Brackets"),
-        native_entry("{", "Braces"),
-        native_entry("}", "Braces"),
-        native_entry("B", "Braces"),
-        native_entry("<", "Angle brackets"),
-        native_entry(">", "Angle brackets"),
-    ]
-}
-
-fn window_pending_entries() -> Vec<KeyHintEntry> {
-    vec![
-        native_entry("w", "Next window"),
-        native_entry("p", "Previous window"),
-        native_entry("h", "Focus left"),
-        native_entry("j", "Focus down"),
-        native_entry("k", "Focus up"),
-        native_entry("l", "Focus right"),
-        native_entry("c", "Close window"),
-        native_entry("q", "Close window"),
-        native_entry("o", "Close other windows"),
-        native_entry("s", "Split horizontally"),
-        native_entry("v", "Split vertically"),
-        native_entry("+", "Increase height"),
-        native_entry("-", "Decrease height"),
-        native_entry(">", "Increase width"),
-        native_entry("<", "Decrease width"),
-        native_entry("=", "Equalize windows"),
-        native_entry("Left", "Focus left"),
-        native_entry("Right", "Focus right"),
-        native_entry("Up", "Focus up"),
-        native_entry("Down", "Focus down"),
-    ]
-}
-
-fn g_pending_entries(visual: bool) -> Vec<KeyHintEntry> {
-    if visual {
-        vec![native_entry("g", "Go to first line / count")]
-    } else {
-        vec![
-            native_entry("g", "Go to first line / count"),
-            native_entry("J", "Join lines without space"),
-            native_entry("j", "Move down visual row"),
-            native_entry("k", "Move up visual row"),
-        ]
-    }
-}
-
-fn z_pending_entries(fold_enabled: bool) -> Vec<KeyHintEntry> {
-    let mut entries = vec![
-        native_entry("z", "Center cursor"),
-        native_entry("t", "Scroll cursor to top"),
-        native_entry("b", "Scroll cursor to bottom"),
-    ];
-    if fold_enabled {
-        entries.extend([
-            native_entry("a", "Toggle fold"),
-            native_entry("o", "Open fold"),
-            native_entry("c", "Close fold"),
-            native_entry("R", "Open all folds"),
-            native_entry("M", "Close all folds"),
-            native_entry("j", "Next fold"),
-            native_entry("k", "Previous fold"),
-        ]);
-    }
-    entries
-}
-
-/// Compute key hints for native editor prefixes that are not custom mappings.
-///
-/// Covers window management (`Ctrl+w`), `g`/`z` prefixes, operator-pending
-/// motions/text objects, text-object selection, and insert register selection.
-/// Standalone keys with no continuation return `None`.
-pub fn compute_editor_key_hints(editor: &Editor) -> Option<KeyHintState> {
-    let mode = match editor.mode() {
-        Mode::Normal => MapMode::Normal,
-        Mode::Visual(_) => MapMode::Visual,
-        Mode::Insert | Mode::Replace => MapMode::Insert,
-        Mode::CommandLine => MapMode::Cmdline,
-        Mode::Terminal => MapMode::Terminal,
-    };
-    let fold_enabled = editor
-        .effective_options(editor.active_window_id())
-        .foldenable;
-    let operator = editor.input.operator.as_ref().map(|pending| pending.op);
     match &editor.input.pending {
-        Pending::Window => Some(native_hints(
-            MapMode::Normal,
-            vec![KeyEvent::ctrl('w')],
-            window_pending_entries(),
-        )),
+        Pending::Window => Some((MapMode::Normal, vec![KeyEvent::ctrl('w')])),
         Pending::G => {
-            let visual = matches!(editor.mode(), Mode::Visual(_));
-            let mut prefix = Vec::new();
-            if let Some(op) = operator {
-                prefix.push(KeyEvent::char(operator_char(op)));
-            }
+            let mut prefix = operator_prefix();
             prefix.push(KeyEvent::char('g'));
-            Some(native_hints(mode, prefix, g_pending_entries(visual)))
+            Some((mode, prefix))
         }
-        Pending::Z => Some(native_hints(
-            MapMode::Normal,
-            vec![KeyEvent::char('z')],
-            z_pending_entries(fold_enabled),
-        )),
-        Pending::InsertRegister => Some(native_hints(
-            MapMode::Insert,
-            vec![KeyEvent::ctrl('r')],
-            vec![
-                native_entry("a-z", "Insert named register"),
-                native_entry("0-9", "Insert numbered register"),
-                native_entry("+", "Insert system clipboard"),
-                native_entry("*", "Insert selection clipboard"),
-            ],
-        )),
+        Pending::Z => Some((mode, vec![KeyEvent::char('z')])),
+        Pending::InsertRegister => Some((MapMode::Insert, vec![KeyEvent::ctrl('r')])),
         Pending::TextObject { around } => {
-            let mut prefix = Vec::new();
-            if let Some(op) = operator {
-                prefix.push(KeyEvent::char(operator_char(op)));
-            }
+            let mut prefix = operator_prefix();
             prefix.push(KeyEvent::char(if *around { 'a' } else { 'i' }));
-            Some(native_hints(mode, prefix, text_object_entries()))
+            Some((mode, prefix))
         }
         Pending::Find { forward, till } => {
-            let find_key = match (*forward, *till) {
+            let mut prefix = operator_prefix();
+            let key = match (*forward, *till) {
                 (true, false) => 'f',
                 (false, false) => 'F',
                 (true, true) => 't',
                 (false, true) => 'T',
             };
-            let mut prefix = Vec::new();
-            if let Some(op) = operator {
-                prefix.push(KeyEvent::char(operator_char(op)));
-            }
-            prefix.push(KeyEvent::char(find_key));
-            let description = match (*forward, *till) {
-                (true, false) => "Type a character to find forward",
-                (false, false) => "Type a character to find backward",
-                (true, true) => "Type a character to find before",
-                (false, true) => "Type a character to find after",
-            };
-            Some(native_hints(
-                mode,
-                prefix,
-                vec![native_entry("<char>", description)],
+            prefix.push(KeyEvent::char(key));
+            Some((mode, prefix))
+        }
+        Pending::ReplaceChar => Some((mode, vec![KeyEvent::char('r')])),
+        Pending::Register => Some((mode, vec![KeyEvent::char('"')])),
+        Pending::MacroRecord => Some((MapMode::Normal, vec![KeyEvent::char('q')])),
+        Pending::MacroReplay => Some((MapMode::Normal, vec![KeyEvent::char('@')])),
+        Pending::TerminalEscape => None,
+        Pending::None => {
+            let operator = editor.input.operator.as_ref()?;
+            Some((
+                MapMode::Normal,
+                vec![KeyEvent::char(operator_char(operator.op))],
             ))
         }
-        Pending::ReplaceChar => Some(native_hints(
-            mode,
-            vec![KeyEvent::char('r')],
-            vec![native_entry("<char>", "Replacement character")],
-        )),
-        Pending::Register => Some(native_hints(
-            mode,
-            vec![KeyEvent::char('"')],
-            vec![
-                native_entry("a-z", "Named register"),
-                native_entry("A-Z", "Append to named register"),
-                native_entry("0-9", "Numbered register"),
-                native_entry("+", "System clipboard register"),
-                native_entry("*", "Selection clipboard register"),
-                native_entry("_", "Black-hole register"),
-                native_entry("-", "Small-delete register"),
-                native_entry("\"", "Unnamed register"),
-            ],
-        )),
-        Pending::MacroRecord => Some(native_hints(
-            MapMode::Normal,
-            vec![KeyEvent::char('q')],
-            vec![native_entry("a-z", "Record macro in register")],
-        )),
-        Pending::MacroReplay => Some(native_hints(
-            MapMode::Normal,
-            vec![KeyEvent::char('@')],
-            vec![
-                native_entry("a-z", "Replay macro from register"),
-                native_entry("@", "Repeat most recent macro"),
-            ],
-        )),
-        Pending::TerminalEscape => None,
-        Pending::None => operator.map(|op| {
-            native_hints(
-                MapMode::Normal,
-                vec![KeyEvent::char(operator_char(op))],
-                operator_pending_entries(op),
-            )
-        }),
     }
 }
 
-/// Compute hints for the current pending key prefix using actual mappings.
-/// Returns `None` when there is no pending prefix or no mapping can match it.
+fn hints_for_editor_prefix(
+    editor: &Editor,
+    mappings: &MappingEngine,
+    context: &MappingContext,
+) -> Option<KeyHintState> {
+    let native_state = native_prefix_state(editor);
+    let mode = native_state
+        .as_ref()
+        .map(|(mode, _)| *mode)
+        .unwrap_or_else(|| editor_map_mode(editor));
+    let empty = Vec::new();
+    let prefix = if let Some((_, prefix)) = &native_state {
+        prefix
+    } else if !mappings.pending_keys().is_empty() && mappings.pending_mode() == Some(mode) {
+        mappings.pending_keys()
+    } else {
+        &empty
+    };
+    if prefix.is_empty() {
+        return None;
+    }
+    let prompt_hints = mappings.prompt_hints_for(mode, prefix, context);
+    hints_for_prefix(mode, prefix, mappings.mappings(), context, &prompt_hints)
+}
+
+/// Compute hints for native editor prefixes using the default native registry.
+/// Kept for callers/tests that do not hold an application `MappingEngine`.
+pub fn compute_editor_key_hints(editor: &Editor) -> Option<KeyHintState> {
+    let mut engine = MappingEngine::new();
+    register_native_bindings(&mut engine);
+    let context = mapping_context_for_editor(editor);
+    hints_for_editor_prefix(editor, &engine, &context)
+}
+
+/// Unified Which-Key discovery for the current editor context.
+pub fn discover_key_hints(
+    editor: &Editor,
+    mappings: &MappingEngine,
+    root_view: bool,
+) -> Option<KeyHintState> {
+    let context = mapping_context_for_editor(editor);
+    discover_key_hints_with_context(editor, mappings, root_view, &context)
+}
+
+/// Context-aware Which-Key discovery used by the application (where UI
+/// surfaces such as Finder/Overlay/Prompt add typed context).
+pub fn discover_key_hints_with_context(
+    editor: &Editor,
+    mappings: &MappingEngine,
+    root_view: bool,
+    context: &MappingContext,
+) -> Option<KeyHintState> {
+    if let Some(hints) = hints_for_editor_prefix(editor, mappings, context) {
+        return Some(hints);
+    }
+    if root_view {
+        let mode = editor_map_mode(editor);
+        return compute_root_key_hints_with_context(mode, mappings, mappings.leader(), context);
+    }
+    None
+}
+
+/// Detect duplicate or prefix-overlapping user mappings. Native descriptors are
+/// registry metadata for native handlers and intentionally share keys across
+/// contexts, so they are excluded from conflict reporting.
 pub fn find_mapping_conflicts(mappings: &[Mapping]) -> Vec<MappingConflict> {
+    let user: Vec<&Mapping> = mappings.iter().filter(|mapping| !mapping.native).collect();
     let mut conflicts = Vec::new();
-    for (i, first) in mappings.iter().enumerate() {
-        for second in mappings.iter().skip(i + 1) {
+    for (i, first) in user.iter().enumerate() {
+        for second in user.iter().skip(i + 1) {
             if first.mode != second.mode {
                 continue;
             }
@@ -1083,6 +553,10 @@ mod tests {
             recursive: false,
             description: Some(desc.to_string()),
             builtin: true,
+            native: false,
+            group: false,
+            context: MappingContext::default(),
+            origin: lugide_input::MappingOrigin::Builtin,
         }
     }
 
@@ -1163,6 +637,7 @@ mod tests {
     #[test]
     fn root_catalogue_merges_native_and_effective_registry_without_duplicates() {
         let mut engine = MappingEngine::new();
+        register_native_bindings(&mut engine);
         engine
             .set_builtin_mapping(
                 MapMode::Normal,
@@ -1209,11 +684,12 @@ mod tests {
             .unwrap();
         assert!(leader.group);
         // Every effective registry root key is represented exactly once.
+        let editor_context = mapping_context_for_editor(&editor);
         let mut registry_roots = std::collections::BTreeSet::new();
         for mapping in engine
             .mappings()
             .iter()
-            .filter(|m| m.mode == MapMode::Normal)
+            .filter(|m| m.mode == MapMode::Normal && m.context.matches(&editor_context))
         {
             registry_roots.insert(format_key_event(&mapping.lhs[0]));
         }
@@ -1221,9 +697,10 @@ mod tests {
             assert!(keys_seen.contains(&key), "registry root {key} missing");
         }
 
-        // Native discovery alone (no registered mappings) is still complete.
-        let empty_engine = MappingEngine::new();
-        let root = discover_key_hints(&editor, &empty_engine, true).expect("native root");
+        // Native discovery comes from the registered native catalogue.
+        let mut native_engine = MappingEngine::new();
+        register_native_bindings(&mut native_engine);
+        let root = discover_key_hints(&editor, &native_engine, true).expect("native root");
         assert!(root.entries.iter().any(|e| e.next_key == "<C-w>"));
         assert!(root.entries.iter().any(|e| e.next_key == "v"));
         assert!(root.entries.iter().any(|e| e.next_key == "g"));
@@ -1232,6 +709,7 @@ mod tests {
     #[test]
     fn root_catalogue_consumes_all_registered_layers_and_removes_them_live() {
         let mut engine = MappingEngine::new();
+        register_native_bindings(&mut engine);
         engine.set_leader(Some(KeyEvent::char(';')));
         let editor = Editor::new(Options::default(), std::env::temp_dir());
 
@@ -1337,6 +815,7 @@ mod tests {
     #[test]
     fn root_catalogue_is_mode_aware_and_exact_mapping_overrides_native_entry_once() {
         let mut engine = MappingEngine::new();
+        register_native_bindings(&mut engine);
         // Exact user mapping on v overrides the native standalone v entry once.
         engine
             .set_mapping_with_description(
@@ -1405,6 +884,7 @@ mod tests {
     #[test]
     fn native_prefix_navigation_and_mode_change_are_discovered_from_real_editor_state() {
         let mut engine = MappingEngine::new();
+        register_native_bindings(&mut engine);
         engine
             .set_builtin_mapping(
                 MapMode::Normal,

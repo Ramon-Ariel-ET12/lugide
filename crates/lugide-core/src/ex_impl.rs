@@ -214,7 +214,6 @@ impl Editor {
                 self.cmd_messages(clear);
                 Vec::new()
             }
-            ExCommand::Keymaps => vec![EditorAction::ShowKeymaps],
             ExCommand::Resize { vertical, amount } => {
                 self.cmd_resize(vertical, amount);
                 Vec::new()

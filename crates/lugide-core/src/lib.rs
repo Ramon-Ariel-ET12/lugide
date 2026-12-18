@@ -17,6 +17,7 @@ pub mod keyhints;
 mod messages;
 mod motions;
 mod multicursor;
+pub mod native_bindings;
 mod normal;
 mod notifications;
 mod registers;
@@ -157,6 +158,18 @@ pub enum MessageLevel {
     Error,
 }
 
+/// Structured event classification for notifications and message logging.
+///
+/// Only `UserFacing` events are surfaced as toasts and in the user-facing
+/// message log. `UiTransition` and `InternalDiagnostic` events are retained in
+/// the in-memory message history for debugging without creating noise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationClass {
+    UserFacing,
+    UiTransition,
+    InternalDiagnostic,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     pub level: MessageLevel,
@@ -224,7 +237,6 @@ pub enum EditorAction {
     OpenFinder {
         kind: FinderKind,
     },
-    ShowKeymaps,
     ClipboardCopy {
         register: char,
         text: String,

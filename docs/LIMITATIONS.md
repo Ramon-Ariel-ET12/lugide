@@ -8,7 +8,8 @@ limitations of the current milestone.
 ## Editing engine
 
 - Marks (`'a`, `'<`, `'>` jumps), abbreviations, manual folds (`zf`), tab pages,
-  `g`-prefixed variants beyond `gg`/`gj`/`gk`/`J`, sentence motions, `%`
+  `g`-prefixed variants beyond `gg`/`gj`/`gk`/`gJ`/`g<C-j>`/`gH`/`gM`/`gL`,
+  sentence motions, `%`
   bracket jumping, and `>>`/`<<` indent operators are not implemented.
   Matching bracket highlighting is visual only (`showmatch`).
 - Visual block `I`/`A` multi-line insert is not implemented. Visual block `c`
@@ -49,8 +50,17 @@ limitations of the current milestone.
   grammar only.
 - Folds are syntax-node based; manual folds, fold-level options, and fold
   persistence across sessions are not implemented. Closed folds render a
-  placeholder row and hidden lines are skipped by vertical motion. Folding is
-  tracked per buffer and stale fold starts are dropped after edits.
+  distinct row (`▸ [folded: N lines]` plus a concise header summary); hidden
+  lines are skipped by vertical motion and never rendered when the viewport top
+  lies inside a fold. Fold state is independent of viewport/scroll state and is
+  preserved across scrolling, resizing, focus changes, edits, and undo/redo
+  using line-shift remapping and syntax-fold validation; ranges whose syntax
+  vanishes (for example deleting the folded header) are cleaned up safely.
+- `H`/`J`/`K`/`L` and Shift+arrows are configurable jump movement
+  (`jumpstep`, default 5); conventional screen-top/bottom motions remain on
+  `gH`/`gL` (`M`/`gM` = screen middle) and joining remains on `gJ` (no space)
+  and `g<C-j>` (with space). Neovim's default `J` join-with-space and `H`/`L`
+  screen jumps therefore differ by default in Lugide.
 - Highlight capture names map to a fixed set of terminal styles; there are no
   user-defined highlight groups/themes or 24-bit theme configuration yet.
 
@@ -74,18 +84,30 @@ limitations of the current milestone.
 ## Fuzzy finder
 
 - Built-in sources are files, directories, open buffers, recent files, live
-  grep (smartcase regex), git-repository files, and Ex commands. There are no
+  grep (regex with `\<`/`\>`/`\c`/`\C` and editor ignorecase/smartcase),
+  git-repository files, and Ex commands. There are no
   symbols or diagnostics sources because Lugide has no LSP/diagnostic store to
   report honestly, and no hidden-file toggle or frecency scoring.
 - Results are capped (top 200 fuzzy matches; traversal caps 50,000 files /
   20,000 directories; live grep caps 500 matching lines and 512 KiB per file).
   Live grep emits one result per matching line (not every occurrence in a
-  line) with its selected occurrence column; preview highlights all matches on
-  the focused line with the selected occurrence most prominent.
-- Preview is bounded (128 KiB read, 400 lines by default, 512 KiB syntax cap)
-  and supports vertical scrolling, not horizontal preview scrolling or image
-  previews. Preview loads run on a latest-wins worker; open buffers preview
-  their in-memory text.
+  line) with its selected occurrence column and a centered snippet preserving
+  whitespace and mapping every visible occurrence to highlight indices; preview
+  highlights all matches on the focused line with the selected occurrence most
+  prominent. Live grep runs asynchronously and cancels obsolete generations, but
+  results are published after the workspace walk completes rather than streamed
+  in incremental batches; very large searches stay interruptible and never block
+  editor input.
+- Preview is bounded (128 KiB read and 400 lines by default; when a concrete
+  grep line location is requested the loader may scan up to 2 MiB so the target
+  line is focused; 512 KiB syntax cap). Long focused lines automatically scroll
+  horizontally to keep the selected match visible; there is no free horizontal
+  scroll or image preview. Preview loads run on a latest-wins worker; open
+  buffers preview their in-memory text.
+- Finder display paths use one lexical normalizer (workspace-relative, `~/`, or
+  absolute); symlinks are not resolved/canonicalized, and non-UTF-8 path
+  components are displayed lossily. There is no manual hidden-file toggle in the
+  finder (providers follow the ignore/hidden configuration).
 - Search providers are exposed through the public `lugide-finder` Rust API, but
   extension worker RPC does not yet allow extensions to register providers.
 - Recent files are in-memory for the session (max 100) and not persisted.
@@ -146,26 +168,35 @@ limitations of the current milestone.
   the host terminal background; `#rrggbb` colors require true-color host
   support.
 - Wrapping-aware movement covers Normal/Visual `j`/`k`/arrows, `gj`/`gk`,
-  `Ctrl-D`/`Ctrl-U`, PageUp/PageDown, and Insert arrow keys. `H`/`M`/`L` and
-  half-page scrolling still use logical lines for viewport positioning where
-  wrapped folds are collapsed. Smooth scrolling animations are not implemented.
+  `Ctrl-D`/`Ctrl-U`, PageUp/PageDown, and Insert arrow keys. `M`/`gH`/`gM`/`gL`
+  screen motions and half-page scrolling use logical-line targets then clamp to
+  visible fold headers; comfortable `scrolloff` (default 5 lines) and
+  `sidescrolloff` (default 2 columns) are maintained per window with rendered
+  rows accounting for wrapping and fold placeholder rows, clamped safely on
+  short/narrow viewports. Smooth scrolling animations are not implemented.
 - Which-key hints are a transparent full-width bottom panel with a visible
-  border, showing next-key groups and descriptions from the real effective
-  registry plus one native editor binding catalogue (`Ctrl-W`, `g`, `z`,
-  operator groups `d`/`c`/`y`, operator-pending/text objects, Visual `g`, Insert
-  `Ctrl-R`, standalone entries such as `v`). Rewinding to empty shows the
-  complete mode-specific root catalogue (Leader, native groups/standalone
-  bindings, and user/config/runtime/extension mappings, deduplicated); the root
-  view is display-only and the next key dispatches normally. They never hide on
-  an inactivity timer; exact mappings dispatch immediately (deterministic over
-  longer prefixes), non-exact prefixes wait indefinitely until completion or
-  `Esc`. Backspace rewinds active mapping and native prefixes (including counts)
+  border, showing next-key groups and descriptions exclusively from the
+  effective registry: native behaviour descriptors and prompt hints registered
+  through the mapping API (`set_native_mapping`/`set_native_prompt`), builtin,
+  config, runtime, and extension mappings, all carrying typed context metadata
+  (mode, buffer type, filetype, buffer id, focused surface, fold availability).
+  No renderer or keyhints-side mapping list remains. Rewinding to empty shows
+  the complete contextual root catalogue deduplicated; the root view is
+  display-only, the next key dispatches normally, and `Esc` dismisses it
+  cleanly. Hints never hide on an inactivity timer; exact mappings dispatch
+  immediately (deterministic over longer prefixes), non-exact prefixes wait
+  indefinitely until completion or `Esc`. `Esc` cancels pending mappings/native
+  prefixes/operators/counts/prompts/finder/overlay/confirm without mapping
+  errors; Backspace rewinds active mapping/native prefixes (including counts)
   without forwarding keys; normal Backspace resumes once no prefix is active,
-  and stale cross-mode prefixes are cleared. Custom arbitrary grouping trees
-  and `<expr>` conditions are not supported; parameter-taking prompts (`f`,
-  `r`, registers, macros) show a compact `<char>`/register-group hint rather
-  than every possible character. The legacy `timeoutlen` field is accepted for
-  snapshot compatibility but does not flush pending prefixes.
+  and stale cross-mode prefixes/context changes clear pending state. Custom
+  arbitrary grouping trees and `<expr>` conditions are not supported;
+  parameter-taking prompts (`f`, `r`, registers, macros) show a compact
+  `<char>`/register-group hint rather than every possible character. The legacy
+  `timeoutlen` field is accepted for snapshot compatibility but does not flush
+  pending prefixes. The former `<Leader>?` / `:Keymaps` overlay was removed
+  completely (mapping, command, action, and rendering); Which-Key is the single
+  mapping discovery UI.
 - Message history is in-memory (500 entries), coalesces consecutive identical
   messages, preserves multiline text, and is not persisted. Stacked
   notifications default to 4 s for non-errors; errors persist until dismissed
@@ -185,7 +216,11 @@ limitations of the current milestone.
   was removed because native `Ctrl-W c`/`q` already manage windows; no leader
   mappings duplicate native window commands.
 - Native mappings remain primary; leader mappings only cover useful workflows
-  (fuzzy finders, directory buffer, keymaps, save, messages).
+  (fuzzy finders, directory buffer, save, messages). Native behaviour is
+  registered as descriptors in the mapping registry for contextual discovery,
+  while native key handlers dispatch the behaviour; explicit user/config/
+  runtime/extension mappings for the same keys are resolved first by the
+  mapping engine.
 
 ## Configuration
 
@@ -198,7 +233,7 @@ limitations of the current milestone.
   failed builds preserve the previous snapshot/active config. The app's build
   thread itself cannot be cancelled mid-compile on quit and may outlive exit
   until timeout.
-- Options are limited to the 18 documented options plus leader, timeout,
+- Options are limited to the 20 documented options plus leader, timeout,
   extensions_dir, mappings, statusline customization, UI/notification/popup/
   finder/terminal configuration via `config.ui()`, and buffer/window local
   defaults. Runtime `:setlocal` overrides clear when a new configuration is
@@ -220,7 +255,10 @@ limitations of the current milestone.
   excluded from PTY content size, and safe degradation on very small terminals
   (no panel below 8x4 available). Process exit (status 0 or nonzero) closes and
   cleans up the panel and restores previous editor focus; hiding preserves a
-  running process.
+  running process. Opening, hiding, reopening, closing, normal exit status 0,
+  and terminal title changes are classified UI/diagnostic events with no toast
+  noise; nonzero exit status and real spawn/write/resize failures remain
+  user-visible warnings/errors.
 - Terminal emulation uses `vt100` (VT/xterm core, scrollback, alternate screen,
   colors, cursor state), not a full libghostty frontend. Advanced sequences,
   mouse reporting, and OSC requests beyond title/graphics/query responses are

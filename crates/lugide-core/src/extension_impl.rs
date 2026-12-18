@@ -1,8 +1,8 @@
 use crate::editor::{Editor, Pending};
 use crate::{
     Buffer, BufferId, CommandLine, Cursor, EditorAction, EditorEvent, ExtensionActionRequest,
-    ExtensionBufferInfo, ExtensionCommandInfo, ExtensionTextEdit, MessageLevel, Mode, TerminalId,
-    Window, WindowId,
+    ExtensionBufferInfo, ExtensionCommandInfo, ExtensionTextEdit, MessageLevel, Mode,
+    NotificationClass, TerminalId, Window, WindowId,
 };
 use lugide_config::OptionValue;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 impl Editor {
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn input_count_for_test(&self) -> Option<usize> {
+        self.input.count
     }
 
     pub fn current_window(&self) -> &Window {
@@ -55,6 +59,15 @@ impl Editor {
 
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    pub fn search_options(&self) -> lugide_search::SearchOptions {
+        let options = self.active_options();
+        lugide_search::SearchOptions {
+            ignorecase: options.ignorecase,
+            smartcase: options.smartcase,
+            wrapscan: options.wrapscan,
+        }
     }
 
     pub fn recent_files(&self) -> &[PathBuf] {
@@ -233,17 +246,55 @@ impl Editor {
     }
 
     pub fn notify(&mut self, level: MessageLevel, text: impl Into<String>) {
+        self.notify_with_class(NotificationClass::UserFacing, level, text);
+    }
+
+    /// Emit a structured event. Only `UserFacing` events create toasts and
+    /// appear in the user-facing message log; UI transitions and diagnostics
+    /// are retained for debugging without interrupting the user.
+    pub fn notify_with_class(
+        &mut self,
+        class: NotificationClass,
+        level: MessageLevel,
+        text: impl Into<String>,
+    ) {
         let text = text.into();
-        self.message_history.push(level, text.clone());
-        let config = self.ui_config.notifications.clone();
-        self.notifications
-            .push(level, text, &config, std::time::Instant::now());
+        self.message_history.push_class(class, level, text.clone());
+        if class == NotificationClass::UserFacing {
+            let config = self.ui_config.notifications.clone();
+            self.notifications
+                .push_class(class, level, text, &config, std::time::Instant::now());
+        }
+    }
+
+    pub fn log_ui_transition(&mut self, level: MessageLevel, text: impl Into<String>) {
+        self.notify_with_class(NotificationClass::UiTransition, level, text);
+    }
+
+    pub fn log_diagnostic(&mut self, level: MessageLevel, text: impl Into<String>) {
+        self.notify_with_class(NotificationClass::InternalDiagnostic, level, text);
     }
 
     /// Handle terminal process termination. Floating terminal panels are closed
     /// and cleaned up for every exit status (including 0), their buffer/PTY
     /// references are removed, and editor focus returns to the previous window.
     pub fn on_terminal_exit(&mut self, id: TerminalId, status: Option<i32>) -> Vec<EditorAction> {
+        self.handle_terminal_exit(id, status, true)
+    }
+
+    /// Cleanup after the host failed to launch a terminal. The caller already
+    /// reports the real spawn error, so no misleading exit notification is
+    /// emitted.
+    pub fn on_terminal_launch_failure(&mut self, id: TerminalId) -> Vec<EditorAction> {
+        self.handle_terminal_exit(id, None, false)
+    }
+
+    fn handle_terminal_exit(
+        &mut self,
+        id: TerminalId,
+        status: Option<i32>,
+        report_exit: bool,
+    ) -> Vec<EditorAction> {
         if let Some(instance) = self.floating_terminals.find_by_terminal_id(id).cloned() {
             self.floating_terminals.remove(instance.instance);
             if self.mode == Mode::Terminal {
@@ -268,12 +319,18 @@ impl Editor {
             if instance.visible || self.window(self.active_window).is_none() {
                 self.restore_focus_snapshot(instance.previous_window, instance.previous_buffer);
             }
-            let (level, detail) = match status {
-                Some(0) => (MessageLevel::Info, " with status 0".to_string()),
-                Some(code) => (MessageLevel::Warning, format!(" with status {code}")),
-                None => (MessageLevel::Info, String::new()),
-            };
-            self.notify(level, format!("Floating terminal exited{detail}"));
+            if report_exit {
+                match status {
+                    Some(0) | None => self.log_ui_transition(
+                        MessageLevel::Info,
+                        format!("Floating terminal exited{}", status_suffix(status)),
+                    ),
+                    Some(code) => self.notify(
+                        MessageLevel::Warning,
+                        format!("Floating terminal exited with status {code}"),
+                    ),
+                }
+            }
             return vec![EditorAction::CloseTerminal(id)];
         }
         if self.mode == Mode::Terminal && self.current_terminal_id() == Some(id) {
@@ -289,12 +346,18 @@ impl Editor {
                 w.cursor = Cursor { line: 0, col: 0 };
             }
         }
-        let (level, detail) = match status {
-            Some(0) => (MessageLevel::Info, " with status 0".to_string()),
-            Some(code) => (MessageLevel::Warning, format!(" with status {code}")),
-            None => (MessageLevel::Info, String::new()),
-        };
-        self.notify(level, format!("[Terminal {id} exited{detail}]"));
+        if report_exit {
+            match status {
+                Some(0) | None => self.log_ui_transition(
+                    MessageLevel::Info,
+                    format!("[Terminal {id} exited{}]", status_suffix(status)),
+                ),
+                Some(code) => self.notify(
+                    MessageLevel::Warning,
+                    format!("[Terminal {id} exited with status {code}]"),
+                ),
+            }
+        }
         Vec::new()
     }
 
@@ -444,5 +507,12 @@ impl Editor {
             delta: 0,
             to_bottom: true,
         }]
+    }
+}
+
+fn status_suffix(status: Option<i32>) -> String {
+    match status {
+        Some(code) => format!(" with status {code}"),
+        None => String::new(),
     }
 }

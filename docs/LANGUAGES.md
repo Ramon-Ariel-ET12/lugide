@@ -43,7 +43,8 @@ if/loop blocks, tables, sections, markup elements, and similar containers).
 
 Folded ranges are stored per buffer; editing preserves folds whose start line
 still exists and drops stale ones. Closed folds render the first line followed
-by a compact placeholder row (`... N lines folded ...`); hidden lines are
+by a distinct placeholder row (`▸ [folded: N lines]` plus a concise header
+summary); hidden lines are
 skipped by vertical navigation. Folding is syntax-only; manual `zf` folds are
 not implemented.
 

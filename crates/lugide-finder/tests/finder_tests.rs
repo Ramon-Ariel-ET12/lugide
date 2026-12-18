@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lugide_finder::{
-    load_preview, DirectoryProvider, FileProvider, FinderItem, FinderKind, FinderLocation,
-    FinderSession, GrepProvider, PreviewRequest, PreviewSession, PreviewStatus, SearchProvider,
-    StaticProvider,
+    format_path, load_preview, DirectoryProvider, FileProvider, FinderItem, FinderKind,
+    FinderLocation, FinderSession, GitFilesProvider, GrepProvider, PathFormatContext,
+    PreviewRequest, PreviewSession, PreviewStatus, SearchProvider, StaticProvider,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -583,4 +583,263 @@ fn preview_session_is_latest_wins_and_nonblocking() {
     assert!(!session.is_loading());
     drop(session);
     let _ = published_version;
+}
+
+#[test]
+fn path_formatter_applies_workspace_home_absolute_priority_and_lexical_rules() {
+    let home = Path::new("/home/alice");
+    let workspace = Path::new("/home/alice/projects/lugide");
+    // Workspace-relative takes priority over home-relative.
+    assert_eq!(
+        format_path(
+            Path::new("/home/alice/projects/lugide/crates/core/src/window.rs"),
+            Some(workspace),
+            Some(home)
+        ),
+        "crates/core/src/window.rs"
+    );
+    // Outside workspace but inside home uses ~/.
+    assert_eq!(
+        format_path(
+            Path::new("/home/alice/other-project/src/main.rs"),
+            Some(workspace),
+            Some(home)
+        ),
+        "~/other-project/src/main.rs"
+    );
+    // Outside home stays absolute.
+    assert_eq!(
+        format_path(
+            Path::new("/opt/shared/config/app.toml"),
+            Some(workspace),
+            Some(home)
+        ),
+        "/opt/shared/config/app.toml"
+    );
+    // Lexical normalization collapses . / .. without touching the filesystem.
+    assert_eq!(
+        format_path(
+            Path::new("/home/alice/projects/lugide/./crates/../crates/./lugide-core/src/lib.rs"),
+            Some(workspace),
+            Some(home)
+        ),
+        "crates/lugide-core/src/lib.rs"
+    );
+    // Spaces are preserved; separators are normalized.
+    assert_eq!(
+        format_path(
+            Path::new("/home/alice/projects/lugide/my dir/file name.txt"),
+            Some(workspace),
+            Some(home)
+        ),
+        "my dir/file name.txt"
+    );
+    // Prefix sibling with a shared string prefix must not be stripped.
+    assert_eq!(
+        format_path(
+            Path::new("/home/alice/projects/lugide-other/file.rs"),
+            Some(workspace),
+            Some(home)
+        ),
+        "~/projects/lugide-other/file.rs"
+    );
+    let _ = &home;
+    assert_eq!(
+        format_path(
+            Path::new("/opt/elsewhere/lugide-other/file.rs"),
+            Some(workspace),
+            Some(home)
+        ),
+        "/opt/elsewhere/lugide-other/file.rs"
+    );
+    // Symlinks are not canonicalized: the presented path is normalized only.
+    assert_eq!(
+        format_path(
+            Path::new("/home/alice/projects/lugide/linked-out/docs/readme.md"),
+            Some(workspace),
+            Some(home)
+        ),
+        "linked-out/docs/readme.md"
+    );
+    // Missing workspace root: still falls back to ~/ or absolute predictably.
+    assert_eq!(
+        format_path(Path::new("/home/alice/notes/todo.md"), None, Some(home)),
+        "~/notes/todo.md"
+    );
+    assert_eq!(
+        format_path(Path::new("/var/tmp/data.bin"), None, Some(home)),
+        "/var/tmp/data.bin"
+    );
+    // A filesystem root as workspace is too broad to turn absolute paths into
+    // misleading relative paths.
+    assert_eq!(
+        format_path(Path::new("/etc/hosts"), Some(Path::new("/")), Some(home)),
+        "/etc/hosts"
+    );
+    // Workspace root itself and home itself format predictably.
+    assert_eq!(format_path(workspace, Some(workspace), Some(home)), ".");
+    assert_eq!(format_path(home, Some(workspace), Some(home)), "~");
+    // PathFormatContext mirrors the same rules.
+    let ctx = PathFormatContext::new(Some(workspace.to_path_buf()), Some(home.to_path_buf()));
+    assert_eq!(
+        ctx.format(Path::new("/home/alice/projects/lugide/src/main.rs")),
+        "src/main.rs"
+    );
+}
+
+#[test]
+fn providers_display_formatted_path_once_and_git_files_respect_active_workspace() {
+    let dir = TempDir::new("path-providers");
+    dir.mkdir(".git");
+    dir.write("outside.txt", "outside\n");
+    dir.write("workspace/src/main.rs", "fn main() {}\n");
+    dir.write("workspace/readme.md", "readme\n");
+
+    let files = FileProvider::new(dir.path().join("workspace")).collect(&AtomicBool::new(false));
+    let main_item = files
+        .iter()
+        .find(|item| item.title == "src/main.rs")
+        .expect("workspace-relative file title");
+    assert_eq!(main_item.subtitle, "file");
+    assert!(
+        !main_item.subtitle.contains("src/main.rs"),
+        "path must not be repeated in subtitle"
+    );
+    assert_eq!(
+        main_item.path.as_deref(),
+        Some(dir.path().join("workspace/src/main.rs").as_path())
+    );
+
+    // Git provider walks the whole git root but formats display paths relative to
+    // the active workspace (`start`), never exposing the git root as prefix.
+    let git = GitFilesProvider::new(dir.path().join("workspace")).collect(&AtomicBool::new(false));
+    let inside = git
+        .iter()
+        .find(|item| {
+            item.path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("workspace/src/main.rs"))
+        })
+        .expect("git file inside workspace");
+    assert_eq!(inside.title, "src/main.rs");
+    assert_eq!(inside.subtitle, "git file");
+    let outside = git
+        .iter()
+        .find(|item| {
+            item.path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("outside.txt"))
+        })
+        .expect("git file outside workspace");
+    assert!(
+        outside.title.starts_with('/'),
+        "file outside active workspace must stay absolute (or ~-relative), got {}",
+        outside.title
+    );
+    assert!(!outside.title.contains("workspace/"));
+    assert!(!outside.subtitle.contains("outside.txt"));
+}
+
+#[test]
+fn grep_pattern_options_snippets_errors_limit_and_preview_focus() {
+    let dir = TempDir::new("grep-advanced");
+    let long_line = format!("{}needle middle needle{}", "x".repeat(180), "y".repeat(40));
+    dir.write(
+        "src/main.rs",
+        &format!("fn main() {{\n\tlet Needle = 1;\n    let needle = 2;\n{long_line}\n}}\n"),
+    );
+    let provider = GrepProvider::new(dir.path());
+    let cancel = AtomicBool::new(false);
+
+    // Vim-compatible search translation: word boundaries and explicit case flags.
+    let word = provider
+        .search_query_result(r"\<needle\>", &cancel)
+        .unwrap();
+    assert_eq!(word.len(), 2);
+    let explicit_insensitive = provider.search_query_result(r"\cNEEDLE", &cancel).unwrap();
+    assert_eq!(explicit_insensitive.len(), 3);
+    let explicit_sensitive = provider.search_query_result(r"\Cneedle", &cancel).unwrap();
+    assert_eq!(explicit_sensitive.len(), 2);
+    let case_sensitive = GrepProvider::new(dir.path())
+        .ignorecase(false)
+        .search_query_result("needle", &cancel)
+        .unwrap();
+    assert_eq!(case_sensitive.len(), 2);
+
+    // Long snippets centre on the first match and retain accurate highlight offsets.
+    let long_match = explicit_sensitive
+        .iter()
+        .find(|found| found.item.location.unwrap().line == 3)
+        .expect("long line match");
+    let snippet = long_match.item.snippet.as_deref().unwrap();
+    assert!(snippet.contains("needle"));
+    assert!(snippet.chars().count() <= 162);
+    assert!(snippet.starts_with('…') || snippet.starts_with('x'));
+    assert!(snippet.ends_with('…') || snippet.ends_with('y'));
+    let subtitle_chars: Vec<char> = long_match.item.subtitle.chars().collect();
+    let highlighted: String = long_match
+        .subtitle_indices
+        .iter()
+        .filter_map(|index| subtitle_chars.get(*index as usize).copied())
+        .collect();
+    assert!(
+        highlighted.contains("needle"),
+        "highlighted={highlighted:?}"
+    );
+    // Whitespace-preserving snippet: a match on leading whitespace stays highlighted.
+    let ws_provider = GrepProvider::new(dir.path());
+    dir.write("ws.txt", "    needle\n");
+    let ws = ws_provider.search_query("^    needle$", &cancel);
+    assert_eq!(ws.len(), 1);
+    assert_eq!(ws[0].item.subtitle, "1:1      needle");
+
+    // Invalid regex returns a structured error and the session exposes it with no stale results.
+    let err = provider.search_query_result("(", &cancel).unwrap_err();
+    assert!(err.contains("Invalid pattern") || err.contains("E55"));
+    let mut session = FinderSession::new(Box::new(GrepProvider::new(dir.path())));
+    session.set_query("(");
+    assert!(wait_until(&mut session, |s| {
+        !s.is_loading() && s.query_error().is_some()
+    }));
+    assert!(session.results().is_empty());
+    assert!(!session.results_are_current("("));
+    session.set_query("needle");
+    assert!(!session.results_are_current("needle"));
+    assert!(wait_until(&mut session, |s| {
+        s.results_are_current("needle") && s.results().len() == 4
+    }));
+    assert!(!session.results_are_current("other"));
+
+    // Query-driven results also obey the session limit.
+    let limited = FinderSession::with_limit(Box::new(GrepProvider::new(dir.path())), 1);
+    let mut limited = limited;
+    limited.set_query("needle");
+    assert!(wait_until(&mut limited, |s| {
+        s.results_are_current("needle")
+    }));
+    assert_eq!(limited.results().len(), 1);
+
+    // Preview focuses a match far beyond the normal 128 KiB read budget.
+    let mut big = String::new();
+    for i in 0..5000 {
+        if i == 4500 {
+            big.push_str("target needle here\n");
+        } else {
+            big.push_str(&format!("filler line {i:04} ........................\n"));
+        }
+    }
+    dir.write("big.txt", &big);
+    let request = PreviewRequest::file(dir.path().join("big.txt"))
+        .with_location(FinderLocation::new(4500, 7))
+        .with_query(r"\Cneedle", true)
+        .with_context_lines(2)
+        .with_max_bytes(4096);
+    let preview = load_preview(&request, &cancel);
+    assert_eq!(preview.status, PreviewStatus::Ready);
+    assert_eq!(preview.lines.len(), 5);
+    let focus = &preview.lines[preview.focused_line.unwrap()];
+    assert_eq!(focus.number, 4501);
+    assert!(focus.text.contains("needle"));
+    assert_eq!(focus.matches, vec![(7, 13)]);
+    assert_eq!(preview.selected_match, Some((7, 13)));
 }

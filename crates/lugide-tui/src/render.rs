@@ -542,62 +542,6 @@ pub(crate) fn render_frame(
     RenderOutput { cursor, placements }
 }
 
-pub(crate) fn nudge_wrap_scroll(editor: &mut Editor, rects: &[WindowRect]) {
-    for r in rects {
-        let content_w = r.width as usize;
-        let content_h = content_height(r.height) as usize;
-        if content_w == 0 || content_h == 0 {
-            continue;
-        }
-        let opts = editor.effective_options(r.window);
-        if !opts.wrap {
-            continue;
-        }
-        let tabstop = opts.tabstop.max(1);
-        let mut target_line: Option<usize> = None;
-        {
-            if let Some(win) = editor.window(r.window) {
-                let cursor = win.cursor();
-                let top = win.top_line();
-                let buffer_id = win.buffer_id();
-                if let Some(buffer) = editor.buffer(buffer_id) {
-                    if buffer.terminal_id().is_none() {
-                        let line_count = buffer.line_count();
-                        if line_count > 0 && cursor.line < line_count && cursor.line >= top {
-                            let mut visual_row = 0usize;
-                            let mut overflow = false;
-                            for idx in top..cursor.line {
-                                let line = buffer.line(idx).unwrap_or_default();
-                                visual_row = visual_row
-                                    .saturating_add(line_visual_rows(&line, content_w, tabstop));
-                                if visual_row >= content_h {
-                                    overflow = true;
-                                    break;
-                                }
-                            }
-                            let need = if overflow {
-                                true
-                            } else {
-                                let line = buffer.line(cursor.line).unwrap_or_default();
-                                let (vrow, _x) = cursor_cell_in_line(
-                                    &line, cursor.col, true, 0, content_w, tabstop,
-                                );
-                                visual_row.saturating_add(vrow) >= content_h
-                            };
-                            if need {
-                                target_line = Some(cursor.line);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(line) = target_line {
-            editor.set_window_scroll(r.window, line, 0);
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_editor(
     buf: &mut RenderBuffer,
@@ -1397,6 +1341,9 @@ fn render_text(
     let mut row_cursor: u16 = 0;
     let mut cursor_line_start: Option<u16> = None;
     let mut line_idx = top_line;
+    if folds_enabled {
+        line_idx = buffer.snap_to_visible_line(line_idx, true);
+    }
 
     while row_cursor < content.height && line_idx < line_count {
         let current_line = line_idx;
@@ -1613,11 +1560,19 @@ fn render_text(
             let hidden = fold.end_line.saturating_sub(fold.start_line);
             if row_cursor < content.height {
                 let y = content.y.saturating_add(row_cursor);
-                let placeholder = format!(" ... {hidden:>3} lines folded ...");
-                let style = Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::DIM);
-                write_str(buf, text_x, y, text_w, &placeholder, style);
+                let marker = format!("  ▸ [folded: {hidden} lines]");
+                let marker_style = Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD);
+                let marker_w = write_str(buf, text_x, y, text_w, &marker, marker_style);
+                let summary = buffer.fold_summary(fold);
+                if !summary.is_empty() && marker_w < text_w {
+                    let remaining = text_w - marker_w;
+                    let summary_text = format!("  {summary}");
+                    let summary_style = Style::default().fg(Color::Gray);
+                    let x = text_x.saturating_add(marker_w as u16);
+                    write_str(buf, x, y, remaining, &summary_text, summary_style);
+                }
                 row_cursor = row_cursor.saturating_add(1);
             }
         }
@@ -2156,6 +2111,38 @@ fn write_indexed_text(
     }
 }
 
+/// Keep the selected match visible on long lines by scrolling horizontally
+/// around the focused occurrence instead of truncating it off-screen.
+fn preview_horizontal_skip(
+    line: &crate::FinderPreviewLine,
+    selected_match: Option<(usize, usize)>,
+    max_width: usize,
+) -> usize {
+    let Some((start, end)) = selected_match else {
+        return 0;
+    };
+    if max_width == 0 {
+        return 0;
+    }
+    let total = line.text.chars().count();
+    let start = start.min(total);
+    let end = end.min(total);
+    if end <= max_width {
+        return 0;
+    }
+    let budget = max_width.saturating_sub(1);
+    if budget == 0 {
+        return start;
+    }
+    let match_len = end.saturating_sub(start).max(1).min(budget);
+    let before = (budget.saturating_sub(match_len)) / 4;
+    let mut skip = start.saturating_sub(before);
+    if end.saturating_sub(skip) > budget {
+        skip = end.saturating_sub(budget);
+    }
+    skip.min(start)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_preview_text(
     buf: &mut RenderBuffer,
@@ -2168,8 +2155,17 @@ fn render_preview_text(
     palette: &UiPalette,
     bg: Color,
 ) {
+    let skip = preview_horizontal_skip(line, selected_match, max_width);
     let mut used = 0usize;
+    if skip > 0 && max_width > 0 {
+        let ellipsis_style = Style::default().fg(palette.muted).bg(bg);
+        ui::put_text(buf, area, x, y, 1, "…", ellipsis_style);
+        used = 1;
+    }
     for (char_index, ch) in line.text.chars().enumerate() {
+        if char_index < skip {
+            continue;
+        }
         let chars_to_draw: Vec<char> = if ch == '\t' { vec![' '; 4] } else { vec![ch] };
         let syntax_group = line
             .syntax
@@ -2849,41 +2845,6 @@ fn cursor_cell_in_line(
     }
 }
 
-fn line_visual_rows(line: &str, wrap_w: usize, tabstop: usize) -> usize {
-    if wrap_w == 0 {
-        return 1;
-    }
-    let tabstop = tabstop.max(1);
-    let mut vrow = 0usize;
-    let mut cell_x = 0usize;
-    let mut disp_col = 0usize;
-    for g in UnicodeSegmentation::graphemes(line, true) {
-        if g == "\t" {
-            let tw = tabstop - (disp_col % tabstop);
-            for _ in 0..tw {
-                if cell_x >= wrap_w {
-                    vrow += 1;
-                    cell_x = 0;
-                }
-                cell_x += 1;
-            }
-            disp_col = disp_col.saturating_add(tw);
-        } else {
-            let w = UnicodeWidthStr::width(g);
-            if w == 0 {
-                continue;
-            }
-            if cell_x + w > wrap_w && cell_x > 0 {
-                vrow += 1;
-                cell_x = 0;
-            }
-            cell_x += w;
-            disp_col = disp_col.saturating_add(w);
-        }
-    }
-    vrow.saturating_add(1)
-}
-
 fn digits(mut n: usize) -> usize {
     let mut d = 1;
     while n >= 10 {
@@ -2905,20 +2866,29 @@ fn paint_grapheme(buf: &mut RenderBuffer, x: u16, y: u16, g: &str, width: usize,
     buf.set_stringn(x, y, g, width, style);
 }
 
-fn write_str(buf: &mut RenderBuffer, x: u16, y: u16, max_width: usize, text: &str, style: Style) {
+fn write_str(
+    buf: &mut RenderBuffer,
+    x: u16,
+    y: u16,
+    max_width: usize,
+    text: &str,
+    style: Style,
+) -> usize {
     if max_width == 0 {
-        return;
+        return 0;
     }
     let area = buf.area;
     if x < area.left() || x >= area.right() || y < area.top() || y >= area.bottom() {
-        return;
+        return 0;
     }
     let available = (area.right() - x) as usize;
     let limit = max_width.min(available);
     if limit == 0 {
-        return;
+        return 0;
     }
+    let written = UnicodeWidthStr::width(text).min(limit);
     buf.set_stringn(x, y, text, limit, style);
+    written
 }
 
 fn fill_row(buf: &mut RenderBuffer, area: Rect, y: u16, x: u16, width: u16, style: Style) {
@@ -4491,5 +4461,137 @@ mod tests {
             && b.x < a.x.saturating_add(a.width)
             && a.y < b.y.saturating_add(b.height)
             && b.y < a.y.saturating_add(a.height)
+    }
+    #[test]
+    fn folded_lines_render_distinct_indicator_summary_and_never_unfold_when_scrolled() {
+        let dir = std::env::temp_dir().join(format!(
+            "lugide-tui-fold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fold_demo.rs");
+        let source = "fn main() {\n    let hidden_one = 1;\n    let hidden_two = 2;\n    let hidden_three = 3;\n}\nlet after = 4;\n";
+        std::fs::write(&path, source).unwrap();
+        let mut editor = Editor::new(lugide_config::Options::default(), dir.clone());
+        editor.open_files(std::slice::from_ref(&path));
+        editor.set_view_sizes(&[(editor.active_window_id(), 80, 17)]);
+        editor.handle_key(KeyEvent::char('z'));
+        editor.handle_key(KeyEvent::char('c'));
+        assert!(editor.current_buffer().closed_fold_at(0).is_some());
+
+        let draw = |editor: &mut Editor| -> RenderBuffer {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+            let terminals = TerminalManager::new();
+            let rects = editor.layout(80, 19);
+            let sizes: Vec<_> = rects
+                .iter()
+                .map(|r| (r.window, r.width, content_height(r.height)))
+                .collect();
+            editor.set_view_sizes(&sizes);
+            let editor_ref: &Editor = &*editor;
+            terminal
+                .draw(|frame| {
+                    let _ = render_frame(
+                        frame, editor_ref, &terminals, None, None, None, &rects, None, false,
+                    );
+                })
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+
+        let buf = draw(&mut editor);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("fn main() {"),
+            "fold header must stay visible: {text}"
+        );
+        assert!(
+            text.contains("▸ [folded: 4 lines]"),
+            "fold placeholder must show indicator and count: {text}"
+        );
+        assert!(
+            text.contains("fn main() {"),
+            "folded placeholder should include a concise summary of the header"
+        );
+        assert!(!text.contains("hidden_one"));
+        // The fold marker is visually distinct: bright bold, not dim gray.
+        let mut marker_cell = None;
+        for y in 0..20u16 {
+            for x in 0..80u16 {
+                if buf.cell((x, y)).map(|c| c.symbol()) == Some("▸") {
+                    marker_cell = Some(buf.cell((x, y)).unwrap().clone());
+                }
+            }
+        }
+        let marker = marker_cell.expect("fold marker cell");
+        assert_eq!(marker.fg, Color::LightCyan);
+        assert!(marker.modifier.contains(Modifier::BOLD));
+        assert!(!marker.modifier.contains(Modifier::DIM));
+
+        // Scrolling the viewport top into the hidden body must never render the
+        // hidden lines or change fold state.
+        let wid = editor.active_window_id();
+        editor.set_window_scroll(wid, 2, 0);
+        assert!(editor.current_buffer().closed_fold_at(0).is_some());
+        let scrolled = draw(&mut editor);
+        let scrolled_text = buffer_text(&scrolled);
+        assert!(scrolled_text.contains("▸ [folded: 4 lines]"));
+        assert!(!scrolled_text.contains("hidden_one"));
+        assert!(!scrolled_text.contains("hidden_two"));
+        assert!(editor.current_buffer().closed_fold_at(0).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_preview_line_scrolls_selected_match_into_view_with_highlight() {
+        let config = UiConfig::default();
+        let palette = UiPalette::from_ui(&config);
+        let mut text = "x".repeat(200);
+        text.push_str("needle");
+        let line = crate::FinderPreviewLine {
+            number: 1,
+            text,
+            syntax: Vec::new(),
+            matches: vec![(200, 206)],
+            is_focus: true,
+        };
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buffer = RenderBuffer::empty(area);
+        render_preview_text(
+            &mut buffer,
+            area,
+            0,
+            0,
+            20,
+            &line,
+            Some((200, 206)),
+            &palette,
+            Color::Reset,
+        );
+        let rendered = buffer_text(&buffer);
+        assert!(
+            rendered.contains('…'),
+            "scrolled preview needs ellipsis: {rendered}"
+        );
+        assert!(
+            rendered.contains("needle"),
+            "selected match must be visible: {rendered}"
+        );
+        let mut selected_cell = None;
+        for x in 0..20u16 {
+            if buffer.cell((x, 0)).map(|c| c.symbol()) == Some("n") {
+                selected_cell = Some(buffer.cell((x, 0)).unwrap().clone());
+            }
+        }
+        let cell = selected_cell.expect("visible match cell");
+        assert_eq!(cell.bg, palette.warning);
+        assert_eq!(cell.fg, palette.selection_fg);
+        assert!(cell.modifier.contains(Modifier::BOLD));
     }
 }

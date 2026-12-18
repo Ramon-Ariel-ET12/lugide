@@ -1,5 +1,6 @@
 use crate::editor::{Editor, FindRepeat, Operator, Pending};
 use crate::motions::{find_text_object, MotionSpec, OpRange};
+use crate::normal::JumpDirection;
 use crate::{Cursor, EditorAction, Mode, VisualKind, VisualSelection};
 use lugide_input::{KeyCode, KeyEvent};
 
@@ -170,11 +171,27 @@ impl Editor {
         let plain = !key.modifiers.ctrl && !key.modifiers.alt;
         match key.code {
             KeyCode::Esc => self.exit_visual(false),
-            KeyCode::Left => self.move_motion(&MotionSpec::CharLeft, count.unwrap_or(1)),
-            KeyCode::Right => self.move_motion(&MotionSpec::CharRight, count.unwrap_or(1)),
+            KeyCode::Left => {
+                let count = count.unwrap_or(1);
+                if key.modifiers.shift {
+                    self.jump_move(JumpDirection::Left, count);
+                } else {
+                    self.move_motion(&MotionSpec::CharLeft, count);
+                }
+            }
+            KeyCode::Right => {
+                let count = count.unwrap_or(1);
+                if key.modifiers.shift {
+                    self.jump_move(JumpDirection::Right, count);
+                } else {
+                    self.move_motion(&MotionSpec::CharRight, count);
+                }
+            }
             KeyCode::Down => {
                 let count = count.unwrap_or(1);
-                if self.active_options().wrap
+                if key.modifiers.shift {
+                    self.jump_move(JumpDirection::Down, count);
+                } else if self.active_options().wrap
                     && self.active_buffer().is_text()
                     && self.move_visual_vertical(count as isize)
                 {
@@ -184,7 +201,9 @@ impl Editor {
             }
             KeyCode::Up => {
                 let count = count.unwrap_or(1);
-                if self.active_options().wrap
+                if key.modifiers.shift {
+                    self.jump_move(JumpDirection::Up, count);
+                } else if self.active_options().wrap
                     && self.active_buffer().is_text()
                     && self.move_visual_vertical(-(count as isize))
                 {
@@ -244,9 +263,11 @@ impl Editor {
                     self.input.pending = Pending::G;
                     self.input.count = count;
                 }
-                'H' => self.move_motion(&MotionSpec::ScreenTop, count.unwrap_or(1)),
+                'H' => self.jump_move(JumpDirection::Left, count.unwrap_or(1)),
+                'J' => self.jump_move(JumpDirection::Down, count.unwrap_or(1)),
+                'K' => self.jump_move(JumpDirection::Up, count.unwrap_or(1)),
+                'L' => self.jump_move(JumpDirection::Right, count.unwrap_or(1)),
                 'M' => self.move_motion(&MotionSpec::ScreenMiddle, 1),
-                'L' => self.move_motion(&MotionSpec::ScreenBottom, count.unwrap_or(1)),
                 '{' => self.move_motion(&MotionSpec::ParagraphBackward, 1),
                 '}' => self.move_motion(&MotionSpec::ParagraphForward, 1),
                 'f' => {
@@ -397,14 +418,29 @@ impl Editor {
             .unwrap_or(22)
             .max(1);
         let cursor = self.active_cursor();
+        let folds = self.active_options().foldenable;
         let max_top = self.active_buffer().line_count().saturating_sub(height);
-        if let Some(w) = self.window_mut(self.active_window) {
-            if direction > 0 {
-                w.top_line = (w.top_line + count).min(cursor.line);
+        let mut line = self
+            .window(self.active_window)
+            .map(|w| w.top_line)
+            .unwrap_or(0);
+        for _ in 0..count.max(1) {
+            let next = if direction > 0 {
+                self.active_buffer().next_visible_line(line, folds)
             } else {
-                w.top_line = w.top_line.saturating_sub(count);
+                self.active_buffer().previous_visible_line(line, folds)
+            };
+            if let Some(next) = next {
+                line = next;
             }
-            w.top_line = w.top_line.min(max_top);
+        }
+        if direction > 0 {
+            line = line.min(cursor.line);
+        }
+        line = line.min(max_top);
+        line = self.active_buffer().snap_to_visible_line(line, folds);
+        if let Some(w) = self.window_mut(self.active_window) {
+            w.top_line = line;
         }
     }
 

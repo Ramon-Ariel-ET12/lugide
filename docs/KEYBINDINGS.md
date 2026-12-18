@@ -16,7 +16,6 @@ User configuration can override any of them.
 | `<Leader>fr` | Recent-files fuzzy finder (`:FindRecent`) |
 | `<Leader>fd` | Directories fuzzy finder (`:FindDirectories`) |
 | `<Leader>e` | Open editable directory buffer |
-| `<Leader>?` | Show all available keymaps |
 | `<Leader>w` | Save current buffer |
 | `<Leader>m` | Show message history |
 | `Ctrl-\` (every editor mode) | Toggle the centered floating terminal |
@@ -41,9 +40,13 @@ root catalogue for the current mode — Leader, native `Ctrl-W`/`g`/`z`/`d`/
 `c`/`y` groups, standalone native bindings such as `v`, and registered user/
 config/runtime/extension mappings — without duplicates. The root view is
 display-only and does not consume the next key, so `Ctrl-W`, `g`, `d`, or `v`
-still dispatch normally. Runtime `:map`/`:nmap`/`:unmap`, Rust-configuration
-rebuilds (including leader changes), mode changes, and extension mappings update
-hints automatically.
+still dispatch normally (except `Esc`, which dismisses the root view as the
+topmost cancelable surface and is consumed). Runtime `:map`/`:nmap`/`:unmap`,
+Rust-configuration rebuilds (including leader changes), buffer/focus/mode/
+filetype changes, and extension mappings update hints automatically. The same
+context filtering applies to the root view: a directory buffer shows explorer
+mappings, source buffers show editor mappings plus filetype-/buffer-specific
+registrations, and a focused floating terminal shows terminal/panel mappings.
 
 ## Modes
 
@@ -59,11 +62,25 @@ hints automatically.
 | `/` / `?` | Forward / backward search |
 | `Ctrl-\` | Toggle floating terminal globally (Normal, Insert, Visual, operator-pending, Command-line, Terminal) |
 
+## Cancellation
+
+`Esc` is the universal cancellation key. With a pending mapping prefix it
+cancels the entire sequence immediately (never forwarding Esc or producing a
+mapping error); with an active native prefix/operator/count/macro/register/
+search prompt it clears that interaction completely. `Esc` dismisses the
+display-only Which-Key root view first without leaking to the editor, closes
+Find/Overlay/Confirm/prompt surfaces in modal priority order, and otherwise
+keeps normal mode behavior (Visual exits Visual, Insert exits Insert,
+Command-line cancels the prompt). `Backspace` remains distinct: it rewinds one
+pending key at a time.
+
 ## Normal mode motions
 
 | Key | Action |
 |---|---|
 | `h` `j` `k` `l`, arrows | Move left / down / up / right |
+| `H` / `J` / `K` / `L` | Jump left / down / up / right by `jumpstep` (default 5; counts scale) |
+| `Shift+Left/Down/Up/Right` | Same configurable jump movement (Normal and Visual) |
 | `gj` / `gk` | Move by visual display rows (also works with wrap) |
 | `0` / `^` / `$` | Column 0 / first non-blank / end of line |
 | `w` `W` `b` `B` `e` `E` | Word / WORD motions |
@@ -72,7 +89,7 @@ hints automatically.
 | `t{char}` `T{char}` | Till before/after character |
 | `;` / `,` | Repeat last character find / in opposite direction |
 | `{` / `}` | Previous / next paragraph boundary |
-| `H` `M` `L` | Top / middle / bottom visible line |
+| `M`, `gH` / `gM` / `gL` | Middle / top / middle / bottom visible line (conventional screen motions preserved) |
 | `Ctrl-D` / `Ctrl-U` | Move half a viewport in visual rows |
 | `PageDown` / `PageUp` | Move one viewport of visual rows |
 | `zz` / `zt` / `zb` | Center / top / bottom cursor line in viewport |
@@ -93,7 +110,7 @@ lines. Toggling the terminal size keeps the cursor visible.
 | `d` `c` `y` + motion | Delete / change / yank motion |
 | `dd` `cc` `yy` | Linewise delete / change / yank |
 | `p` / `P` | Put after/before cursor (linewise puts below/above) |
-| `J` | Join lines with a space |
+| `gJ` / `g<C-j>` | Join lines without / with a space (`J` is jump down) |
 | `u` / `Ctrl-R` | Undo / redo |
 | `.` | Repeat last Normal/Insert change |
 | `Y` | Yank to end of line |
@@ -146,8 +163,12 @@ Syntax folds come from Tree-sitter nodes and require `foldenable` (default on).
 | `zR` / `zM` | Open all / close all folds |
 | `zj` / `zk` | Jump to next / previous fold start |
 
-Closed folds show a placeholder line (`... N lines folded ...`); hidden lines
-are skipped by vertical motion.
+Closed folds show a distinct placeholder row (`▸ [folded: N lines]` plus a
+concise header summary); hidden lines are skipped by vertical motion and
+never rendered when scrolling. Fold state is independent of the viewport:
+scrolling, resizing, focus changes, and cursor movement never open a fold, and
+collapsed ranges are remapped across edits and undo/redo. Open all folds with
+`zR`.
 
 ## Insert and Replace mode
 
@@ -175,7 +196,9 @@ are skipped by vertical motion.
 | `i`/`a` + object | Select a text object |
 | `:` | Ex command line prefilled with `'<,'>` |
 
-`j`/`k` in Visual mode are wrapping-aware when `wrap` is on.
+`j`/`k` in Visual mode are wrapping-aware when `wrap` is on. `H/J/K/L` and
+`Shift+arrows` jump while keeping the selection anchor and extending the
+selection head; uppercase letters typed in Insert mode remain literal text.
 
 ## Editable directory buffers
 
@@ -195,6 +218,11 @@ motions still work on the listing text.
 | `.` | Toggle hidden files |
 | `q` / `Esc` | Close directory buffer |
 
+When a directory buffer owns focus, Which-Key shows this explorer mapping set
+instead of ordinary source-buffer mappings; switching back to a source buffer
+restores source mappings (and filetype/buffer-specific mappings filter by the
+active context).
+
 `:w` validates and applies the listing as one transaction. Deletions require
 `y`/`n` confirmation; `:w!` applies without confirmation. See
 [Directory buffers](DIRECTORY.md).
@@ -213,6 +241,13 @@ Press `Ctrl-W` then:
 | `+` / `-` | Increase / decrease height |
 | `>` / `<` | Increase / decrease width |
 | `=` | Equalize window sizes |
+| `x` | Swap current window with next layout slot |
+
+Directional navigation (`h/j/k/l` or arrows) uses the actual rendered pane
+rectangles after separator gaps: it only selects panes strictly in the requested
+direction, prefers orthogonal overlap and nearest edge distance, and retains
+focus at boundaries instead of jumping diagonally. `H/J/K/L`/Shift+arrows in
+Normal mode are jump movement, not window movement (`Ctrl-W` owns windows).
 
 ## Command-line keys
 

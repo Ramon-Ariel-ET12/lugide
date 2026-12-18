@@ -241,6 +241,7 @@ pub(crate) fn move_vertical(
 
 /// Compute a `top_line` that keeps the cursor visible with wrapping and
 /// `scrolloff` measured in visual rows.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_visible_top(
     lines: &[String],

@@ -128,7 +128,7 @@ acting on the editor.
 
 Extension-registered mappings are real entries in the same mapping registry as
 built-in and user mappings: they appear in which-key hints (with an
-`Extension: <name>` description), `:map`, and `:Keymaps`, and can be overridden
+`Extension: <name>` description), `:map`, and Which-Key discovery, and can be overridden
 by user configuration. Extension notifications go through the same bounded
 message history shown by `:messages`.
 

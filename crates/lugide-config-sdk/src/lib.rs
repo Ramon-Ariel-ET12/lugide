@@ -325,8 +325,6 @@ pub enum Action {
     OpenDirectory,
     /// Show message history.
     Messages,
-    /// Show available keymaps.
-    Keymaps,
     /// Run an Ex command (a leading `:` is supplied automatically).
     Command(String),
     /// Emit an arbitrary key sequence.
@@ -364,7 +362,6 @@ impl Action {
             Action::FindCommands => ":FindCommands<CR>".to_string(),
             Action::OpenDirectory => ":Directory<CR>".to_string(),
             Action::Messages => ":Messages<CR>".to_string(),
-            Action::Keymaps => ":Keymaps<CR>".to_string(),
             Action::Command(command) => format!(":<C-u>{command}<CR>"),
             Action::Keys(sequence) => sequence.as_str().to_string(),
         }
@@ -575,7 +572,7 @@ fn key_notation_error(specification: &str) -> Option<String> {
     None
 }
 
-/// Builder for the 14 global editor options.
+/// Builder for the 20 global editor options.
 ///
 /// All setters are chainable. Defaults match Lugide's built-in defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -592,6 +589,8 @@ pub struct OptionsBuilder {
     expandtab: bool,
     autoindent: bool,
     scrolloff: usize,
+    sidescrolloff: usize,
+    jumpstep: usize,
     showmode: bool,
     ruler: bool,
     syntax: bool,
@@ -614,7 +613,9 @@ impl Default for OptionsBuilder {
             shiftwidth: 4,
             expandtab: true,
             autoindent: true,
-            scrolloff: 3,
+            scrolloff: 5,
+            sidescrolloff: 2,
+            jumpstep: 5,
             showmode: true,
             ruler: true,
             syntax: true,
@@ -698,6 +699,18 @@ impl OptionsBuilder {
         self
     }
 
+    /// Set horizontal scroll margin (`sidescrolloff`).
+    pub fn sidescrolloff(&mut self, value: usize) -> &mut Self {
+        self.sidescrolloff = value;
+        self
+    }
+
+    /// Set jump movement step (`jumpstep`).
+    pub fn jumpstep(&mut self, value: usize) -> &mut Self {
+        self.jumpstep = value;
+        self
+    }
+
     /// Set `showmode`.
     pub fn showmode(&mut self, value: bool) -> &mut Self {
         self.showmode = value;
@@ -772,6 +785,10 @@ impl OptionsBuilder {
         output.push_str(bool_text(self.autoindent));
         push_json_key(output, &mut first, "scrolloff");
         output.push_str(&self.scrolloff.to_string());
+        push_json_key(output, &mut first, "sidescrolloff");
+        output.push_str(&self.sidescrolloff.to_string());
+        push_json_key(output, &mut first, "jumpstep");
+        output.push_str(&self.jumpstep.to_string());
         push_json_key(output, &mut first, "showmode");
         output.push_str(bool_text(self.showmode));
         push_json_key(output, &mut first, "ruler");
@@ -805,6 +822,8 @@ pub struct LocalOptionsBuilder {
     expandtab: Option<bool>,
     autoindent: Option<bool>,
     scrolloff: Option<usize>,
+    sidescrolloff: Option<usize>,
+    jumpstep: Option<usize>,
     showmode: Option<bool>,
     ruler: Option<bool>,
     syntax: Option<bool>,
@@ -886,6 +905,18 @@ impl LocalOptionsBuilder {
         self
     }
 
+    /// Override `sidescrolloff`.
+    pub fn sidescrolloff(&mut self, value: usize) -> &mut Self {
+        self.sidescrolloff = Some(value);
+        self
+    }
+
+    /// Override `jumpstep`.
+    pub fn jumpstep(&mut self, value: usize) -> &mut Self {
+        self.jumpstep = Some(value);
+        self
+    }
+
     /// Override `showmode`.
     pub fn showmode(&mut self, value: bool) -> &mut Self {
         self.showmode = Some(value);
@@ -936,6 +967,8 @@ impl LocalOptionsBuilder {
             && self.expandtab.is_none()
             && self.autoindent.is_none()
             && self.scrolloff.is_none()
+            && self.sidescrolloff.is_none()
+            && self.jumpstep.is_none()
             && self.showmode.is_none()
             && self.ruler.is_none()
             && self.syntax.is_none()
@@ -1004,6 +1037,14 @@ impl LocalOptionsBuilder {
         }
         if let Some(value) = self.scrolloff {
             push_json_key(output, &mut first, "scrolloff");
+            output.push_str(&value.to_string());
+        }
+        if let Some(value) = self.sidescrolloff {
+            push_json_key(output, &mut first, "sidescrolloff");
+            output.push_str(&value.to_string());
+        }
+        if let Some(value) = self.jumpstep {
+            push_json_key(output, &mut first, "jumpstep");
             output.push_str(&value.to_string());
         }
         if let Some(value) = self.showmode {
@@ -3065,6 +3106,5 @@ mod tests {
         );
         assert_eq!(Action::OpenDirectory.to_notation(), ":Directory<CR>");
         assert_eq!(Action::Messages.to_notation(), ":Messages<CR>");
-        assert_eq!(Action::Keymaps.to_notation(), ":Keymaps<CR>");
     }
 }

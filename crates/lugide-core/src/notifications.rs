@@ -1,6 +1,6 @@
 //! Stacked native notifications with configurable durations and dismissal.
 
-use crate::{Editor, MessageLevel};
+use crate::{Editor, MessageLevel, NotificationClass};
 use lugide_config::{NotificationsUiConfig, UiConfig};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ const MAX_NOTIFICATION_ENTRIES: usize = 64;
 #[derive(Clone, Debug)]
 pub struct Notification {
     pub seq: u64,
+    pub class: NotificationClass,
     pub level: MessageLevel,
     pub text: String,
     pub created: Instant,
@@ -80,7 +81,18 @@ impl NotificationCenter {
         config: &NotificationsUiConfig,
         now: Instant,
     ) {
-        if !config.enabled {
+        self.push_class(NotificationClass::UserFacing, level, text, config, now);
+    }
+
+    pub fn push_class(
+        &mut self,
+        class: NotificationClass,
+        level: MessageLevel,
+        text: impl Into<String>,
+        config: &NotificationsUiConfig,
+        now: Instant,
+    ) {
+        if !config.enabled || class != NotificationClass::UserFacing {
             return;
         }
         let text = text.into();
@@ -99,6 +111,7 @@ impl NotificationCenter {
         self.next_seq = self.next_seq.saturating_add(1);
         self.entries.push_back(Notification {
             seq,
+            class,
             level,
             text,
             created: now,

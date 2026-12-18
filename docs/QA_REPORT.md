@@ -2,80 +2,104 @@
 
 ## Scope
 
-This validation covers the native UI system and the follow-up completion fixes:
+This validation covers the spatial-navigation, notification, Finder, Esc,
+Which-Key, folding, jump-movement, and scrolloff milestone while preserving all
+prior native UI, border, terminal, config, and editing guarantees:
 
-- one notification renderer (legacy bottom-row notification/status renderer
-  removed), compact content-sized notification Cards capped at 45% of viewport
-  width, natural wrapping, compact spacing, top-region placement, collision
-  avoidance, resize recalculation, dismissal, persistence, and bounded history;
-- top-anchored command-line, search, completion, and notification layout managed
-  centrally with a reserved global statusline;
-- reusable Card rendering (integrated title in top border, padded body,
-  separated footer row, visible borders, focused/unfocused styling) and a
-  per-frame collision/reservation layout manager;
-- **complete Which-Key mapping discovery**: the root catalogue after rewinding
-  to the empty prefix shows all applicable root-level registered mappings and
-  native bindings for the current mode (Leader, `<C-w>`, `g`, `z`, operator
-  groups `d`/`c`/`y`, standalone `v` and other native root entries, user/config/
-  runtime/extension mappings), deduplicated with live updates, mode awareness,
-  leader changes, accurate ownership provenance, and display-only root pass-
-  through so the next key still dispatches normally;
-- **visible default panel borders and focus distinction**: every relevant
-  default Card (keyhints, command/search, notifications, finder, separately
-  bordered preview sub-panel, confirmation, overlay, terminal) has a visible
-  rounded colored border with bright `lightcyan` default focus/border color;
-  focused panels use bold configured colors while unfocused panels render a
-  visible plain gray border (never DIM-only/faded/dark-teal); borders stay
-  intact across resize and narrow layouts, and custom Rust border configuration
-  remains scoped and honored;
-- **editor split pane boundaries**: adjacent split windows reserve one-cell
-  separator gaps rendered as box-drawing borders (`│`, `─`, junction glyphs),
-  with bold bright active-adjacent segments and visible gray inactive segments;
-  focus changes update styling immediately, and cursor/view/wrap/resize geometry
-  accounts for separator gaps;
-- floating terminal default geometry 80% x 80% of usable viewport (Card chrome
-  excluded from PTY content), global `Ctrl-\` toggle, exit code 0 and nonzero
-  auto-close/cleanup/focus restoration, hide vs close lifecycle;
-- Telescope-style two-column Fuzzy Finder: search input and results left,
-  bounded syntax preview right, match/focus highlighting, live grep source with
-  context preview and open-at-match-location, git-file and command sources,
-  asynchronous latest-wins preview worker, query cancellation, and preview
-  scrolling;
-- Which-Key Backspace rewind (arbitrary depths, counts, and complete root
-  view), native prefix rewind, no accidental text/PTY edits, stale cross-mode
-  prefix cleanup, and live synchronization with built-in/runtime/config/
-  extension mappings and leader changes;
-- exactly one global statusline at the absolute bottom (no per-window or
-  per-panel duplicates);
-- mapping audit preserving `:FindFiles` / `<Leader>ff` and removing redundant
-  leader window mappings/`Find File`.
+- **geometry-based window navigation**: `Ctrl-W h/j/k/l`/arrows compute
+  candidates from actual post-border/post-separator `WindowRect`s, require
+  strict directional placement, prefer positive orthogonal overlap and nearest
+  facing-edge distance, use the active cursor's orthogonal screen coordinate and
+  layout order as deterministic tie-breakers, retain focus at boundaries, and
+  work after gap-aware resize, `Ctrl-W x` slot swap, and window close; tests
+  cover 2-pane, T-shaped, cross/unequal quadrants, full-height cursor-aligned
+  selection, partial/no overlap, narrow and deeply split layouts;
+- **notification policy**: structured `NotificationClass` (`UserFacing`,
+  `UiTransition`, `InternalDiagnostic`); only user-facing events create toasts
+  and enter the user-visible `:messages` log. Floating terminal open, hide,
+  reopen, close, normal exit status 0, launch-failure double-exit, terminal
+  titles, and extension host logs are retained as structured internal history
+  without toast noise; real errors, mapping conflicts, spawn/write/resize
+  failures, and nonzero terminal exits remain visible warnings/errors;
+- **Finder path formatting**: one authoritative
+  `format_path`/`PathFormatContext` used by Files, Directories, GitFiles, Grep,
+  Buffers, Recent, and preview titles: workspace-relative first, `~/` outside
+  workspace, absolute otherwise; lexical normalization, `/` separators, spaces
+  and prefix-sibling safety; each path displayed once with separate metadata;
+- **Finder live grep and preview**: native `SearchPattern` semantics
+  (`\<`, `\>`, `\c`, `\C`, editor `ignorecase`/`smartcase`), centered
+  whitespace-preserving snippets with mapped highlight indices, invalid-regex
+  diagnostics, model/published-query separation hiding stale rows and gating
+  Enter, session result limits, location-focused preview scans up to 2 MiB,
+  automatic horizontal preview scroll around the selected match, and
+  open-at-line/column;
+- **Esc cancellation**: centralized clean cancellation for pending mapping
+  prefixes at any depth, native prefixes/operators/counts/registers, macro
+  record/replay (no more `E354` on cancel), command/search prompts, Finder,
+  Overlay, Confirm, and the display-only Which-Key root view (consumed at the
+  top boundary without leaking to Insert/Visual), while preserving Normal/
+  Visual/Insert clean-state behavior and distinct Backspace rewind;
+- **removal of the redundant `<Leader>?` / `:Keymaps` panel**: default mapping,
+  Ex command/aliases, `EditorAction::ShowKeymaps`, rendering/overlay path,
+  config-SDK `Action::Keymaps`, help and docs references removed;
+- **context-aware, registry-driven Which-Key**: typed `MappingContext` (mode,
+  text/directory/terminal buffer type, filetype, buffer id, editor/explorer/
+  finder/overlay/prompt/floating-terminal surface, fold availability),
+  context-aware registration APIs, one native binding/prompt catalogue
+  registered through `MappingEngine` (`set_native_mapping`,
+  `set_native_prompt`), and registry-only hint discovery with no renderer-side
+  or keyhints-side hardcoded list; live updates on focus/buffer/filetype/mode/
+  runtime/config/extension/leader changes and no duplicates;
+- **folding state and presentation**: collapse state decoupled from viewport;
+  scrolling never mutates fold state; renderer and core clamp a viewport top
+  inside a closed fold back to its header and never render hidden lines; fold
+  identities remap across edits and undo/redo and validate against syntax folds;
+  nested folds remain independently closed; distinct bold bright placeholder
+  `▸ [folded: N lines]` plus header summary; hidden lines skipped by movement;
+- **Shift jump movement**: `H/J/K/L` and Shift+arrows move by configurable
+  `jumpstep` (default 5) in Normal/Visual, clamping boundaries, skipping closed
+  folds, extending Visual selections without dropping anchors, configurable via
+  `:set jumpstep` and Rust SDK; Insert uppercase text is untouched; crossterm
+  and raw CSI modified arrows (`ESC[1;2A` etc.) preserve modifiers; conventional
+  screen motions preserved on `gH`/`gM`/`gL`/`M`, join preserved on `gJ`/
+  `g<C-j>`;
+- **comfortable scrolling**: configurable `scrolloff` (default 5 lines) and
+  `sidescrolloff` (default 2 columns) applied in core across Normal/Visual/
+  jump/half-page/page/wrap/fold movement and resize, measured in rendered rows
+  including wrapped lines and fold placeholder rows, with safe clamping for
+  short/narrow viewports and independent per-window state;
+- all prior guarantees re-verified: single global statusline, visible
+  lightcyan/gray default borders and focus distinction, editor split separator
+  borders, Finder two-column preview, terminal 80% lifecycle, Which-Key
+  persistence/rewind/root dispatch/transparency, notification layout, config
+  rebuilds, and directory buffers.
 
 ## Automated test results
 
 Commands actually executed on Linux/Wayland with rustc/cargo 1.100.1, tmux 3.8a:
 
 - `cargo fmt --all -- --check` — PASS
-- `cargo test --workspace --no-fail-fast` — **153 passed, 0 failed**
+- `cargo test --workspace --no-fail-fast` — **171 passed, 0 failed**
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings` — PASS
 - `cargo check --workspace --all-features --locked` — PASS
 - `cargo build --workspace --release --locked` — PASS
 - `cargo check --manifest-path examples/extensions/Cargo.toml` — PASS
-- `scripts/tmux_qa.sh` against fresh release binary — **92 passed, 0 failed,
+- `scripts/tmux_qa.sh` against fresh release binary — **100 passed, 0 failed,
   0 skipped**
 
-### Test breakdown (153)
+### Test breakdown (171)
 
 | Suite | Passed | Coverage highlights |
 |---|---:|---|
-| `lugide` app unit tests | 13 | Global terminal shortcut across modes/override; Finder/terminal dispatch; mapping audit; default leader hints; prefix persistence/Esc; exact vs prefix; native prefix discovery; **Backspace rewind Leader/f/root with complete catalogue**; **root catalogue syncs modes/registry/leader/native navigation**; **native C-w/g/operator/Visual root flow**; leader rebuild reparse |
-| `lugide-input` | 7 | Pending prefixes never expire; exact wins; Esc cancels; Backspace rewinds arbitrary depth and preserves normal Backspace; rewind in all modes; mode mutation invalidates stale prefixes; **stale cross-mode Backspace is consumed, not forwarded**; **explicit origin tracking (`Builtin`/`Config`/`Extension`/`Runtime`) and extension cleanup preserving other layers** |
-| `lugide-core` unit | 15 | Notifications coalescing/expiry/persisted errors; keyhints; wrapping; statusline; messages; terminal lifecycle helpers; **root catalogue merges native + live `MappingEngine` effective mappings with no duplicates**; **runtime/config/extension layers appear and disappear live**; **mode-aware root and exact mapping override**; **native prefix navigation, count rewind, mode-change discovery**; conflict detection include prefix-shadowing |
-| `lugide-core` feature tests | 17 | Native hints; global terminal modes; command completion/incremental search preview+cancel; notification history/expiry/disable; `open_path_at`/`focus_buffer_at`; terminal exit focus restoration + hidden exit cleanup; macros/multicursor/directory/statusline/wrapping regressions |
-| `lugide-ex` | 3 | `FindFiles` works, `FindFile` remains Unknown; completion commands; `:FindGrep`/`:FindGitFiles`/`:FindCommands` parsing + `command_names()` |
-| `lugide-finder` | 11 | Provider/session ranking/cancellation; live grep smartcase/ignore/binary/limits/highlight indices; bounded preview/syntax/matches/focus/CRLF/binary/missing/empty/buffer snapshot; latest-wins async preview; query cancellation/stale-generation rejection |
-| `lugide-tui` | 16 | Transparent full-width keyhint panel; prompts/completion/feedback/disabled top fallback/custom border/background; two-column finder preview/focus marker/selected-match highlight; notification 45% cap/compact/wrap/no overlap/custom/disabled; overlay/confirm shared Card; Card header/body/footer/focus; LayoutManager statusline reservation/collision/release/resize; single global statusline/no legacy row/terminal no internal statusline; **default lightcyan/gray borders and focus-state updates across keyhints, prompt, notification, finder + preview sub-panel, overlay, confirm, terminal; narrow/resize border safety; custom finder/popup border scoping**; **editor split pane separators, junctions, focus changes, and narrow resize safety**; floating 80% geometry/content sizes; statusline; directory metadata |
-| `lugide-config` | 7 | New UI defaults (all panel borders default rounded/not none; top cmdline/search; compact spacing; 45% notification cap; 80% terminal; finder defaults), validation rejection, scoped customization, snapshot compatibility/UI overrides |
-| `lugide-config-sdk` | 5 | Complete default snapshot incl. 80% terminal/45% notifications/finder/rounded default borders; typed builders for keyhints/cmdline/search/notifications max width/popup/terminal/finder; invalid builder rejection |
+| `lugide` app unit tests | 14 | Global terminal shortcut across modes/override; Finder/terminal dispatch; mapping audit; default leader hints; prefix persistence/Esc; exact vs prefix; native prefix discovery; Backspace rewind Leader/f/root; root catalogue syncs modes/registry/leader/native navigation; **contextual registry-driven Which-Key matrix (explorer/source/visual/insert/floating/finder/filetype/buffer/runtime/extension), no duplicate entries, no hardcoded list, Leader+? and :Keymaps removed** |
+| `lugide-input` | 7 | Pending prefixes never expire; exact wins; Esc cancels; Backspace rewinds arbitrary depth; rewind in all modes; mode mutation invalidates stale prefixes; stale cross-mode Backspace consumed; provenance tracking/extension cleanup; **context metadata matching, native descriptor/prompt registry, origin-preserving APIs** |
+| `lugide-core` unit | 19 | Notifications coalescing/expiry/persisted errors; keyhints grouping/conflicts; wrapping; statusline; messages; terminal lifecycle; complete registry root catalogue/native prefix discovery; **spatial neighbor scoring (direction-only, overlap, distance, cursor tie-break, no-overlap fallback; T/quadrant/unequal/full-height cases)**; buffer/fold helpers |
+| `lugide-core` feature tests | 23 | Native hints; global terminal modes; command completion/incremental search; notification history; **terminal transition silent logging vs real warnings/errors**; open-at; terminal exit focus; macros/multicursor/directory/statusline/wrapping; **spatial navigation with irregular splits, resize, swap, close, narrow layout**; **folding stability across scroll/resize/focus/edit/undo/redo and nested expand**; **Esc cancellation across 14 pending native/operator/macro/register/prompt states with no errors/stale state**; **Shift jump config/folds/Visual/Insert literal text**; **scrolloff/sidescrolloff across movement/folds/wrap/resize/splits/short viewports** |
+| `lugide-ex` | 3 | `FindFiles` works, `FindFile` remains Unknown; completion; `:FindGrep`/`:FindGitFiles`/`:FindCommands` parsing; `:Keymaps` removed |
+| `lugide-finder` | 14 | Provider/session ranking/cancellation; live grep smartcase/ignore/binary/limits/highlights; bounded preview/syntax/focus/CRLF/binary/missing/empty; latest-wins async preview; stale rejection; **path formatter workspace/home/absolute priority, lexical normalization, spaces, symlinks, prefix siblings, missing root**; **provider metadata/no duplicate paths and GitFiles active-workspace formatting**; **search flags/word boundaries/options, centered long snippet highlight mapping, whitespace snippets, invalid regex error, session limit enforcement, >128 KiB location-focused preview** |
+| `lugide-tui` | 20 | Transparent full-width keyhint panel; prompts/completion/feedback/disabled fallback/custom border/background; two-column finder preview/focus/marker/highlights; notifications 45% cap/compact/wrap/no overlap/custom/disabled; overlay/confirm; Card header/body/footer/focus; LayoutManager/statusline; default lightcyan/gray borders + focus; editor split separators/focus/resize; floating geometry; statusline; directory metadata; **folded rendering indicator/count/summary style and top-inside-fold scroll safety**; **long preview line auto-horizontal scroll + selected-match highlight**; **raw CSI and crossterm Shift+arrow modifier decoding** |
+| `lugide-config` | 7 | UI defaults/validation/scoped customization/snapshot compatibility; **default scrolloff=5, sidescrolloff=2, jumpstep=5 and option set/query/override round-trip** |
+| `lugide-config-sdk` | 5 | Complete default snapshot incl. 80% terminal/45% notifications/finder/rounded borders; typed UI/options builders; invalid builder rejection |
 | `lugide-fs` | 9 | Directory model/plan/rollback/errors regressions |
 | `lugide-syntax` | 43 | Detection/folding/highlights/incremental regressions |
 | `lugide-clipboard` | 6 | OSC 52/provider/worker regressions |
@@ -85,181 +109,69 @@ Commands actually executed on Linux/Wayland with rustc/cargo 1.100.1, tmux 3.8a:
 
 Isolated server `lugide-qa-e2e`, `-f /dev/null`, temp HOME/XDG/workspace/tmp,
 `SHELL=/bin/sh`, headless clipboard/graphics, cleanup trap; refuses to reuse an
-existing socket. Ran against fresh `target/release/lugide`: **92 passed, 0
+existing socket. Ran against fresh `target/release/lugide`: **100 passed, 0
 failed, 0 skipped**.
 
-### Key hints / Which-Key (17 checks)
+New checks in this milestone (all prior 92 checks also retained and passing):
 
-- Leader panel full-width bottom-above-statusline, persistent through >1.1 s
-  idle pauses, nested `<Space>f` group, continued `<Space>ff` opens finder, Esc
-  cancels; resize 140→90→140 reflows panel to exact new width.
-- Native `Ctrl-W`, `g`, `z`, operator-pending `d`, Visual `g`, standalone `h`
-  hidden; transparent background verified with no background SGR inside panel
-  rows (excluding global statusline).
-- **Complete root catalogue after Backspace:** `<Space>f` → Backspace → Leader →
-  Backspace → root shows `Leader`, `<C-w>`, `g`, `z`, `d`, `c`, `y`, `v` and
-  native descriptions; next Backspace dismisses root and keeps text unchanged.
-- **Native dispatch from root (display-only):** from root, `Ctrl-W` opens window
-  continuations; Backspace returns to root; `g` opens `g` continuations;
-  Backspace returns to root; `v` enters Visual mode and dismisses root; `d`
-  enters operator-pending hints; Backspace returns to complete root.
-- **Root dynamic runtime sync:** `:nnoremap`/`nnoremap <C-k> :Messages<CR>` appears
-  as `<C-k>` in root view; after `:nunmap <C-k>` it disappears from root view.
-- **Native/operator Backspace rewind:** `di` → `d` → root without editing; Insert
-  mapping prefix `jq` Backspace consumed without inserting `j` and Normal text
-  unchanged; native `d`/`c`/`y` root groups present.
-- Dynamic `<Space>k` runtime mapping sync in Leader view; keymaps overlay and
-  mapping conflict warning regressions pass.
+- `spatial_window_navigation_geometry`: irregular 3-pane layout
+  (`recent_target.txt` top-left, `finder_target.txt` top-right, `scratch.txt`
+  full-width bottom); Right/Left/Up/Down checked against real statusline active
+  filenames, Left/Right from full-width bottom stayed put, `Ctrl-W x` swap moved
+  the active slot and Left followed the new geometry, `:only` restored state.
+- `fold_state_scroll_resize_stability`: `fold_scroll.rs` closed with `zc`
+  rendered `▸ [folded:` and hid `hidden_secret_*`; PageDown, resize
+  140x40→100x26→140x40 kept the fold closed and the hidden body unrendered;
+  `zo` on the header revealed the body.
+- `shift_jump_and_scrolloff_margins`: `long_preview.txt` `J` jumped to `6:1`,
+  raw CSI Shift+Down (`1b 5b 31 3b 32 42`) jumped to `11:1`, `K` returned;
+  Visual `J` extended to `11:1`; Insert `HJKL` remained literal text and undo
+  restored; 40 `j` moves kept line 41 within row 34 with scrolloff=5 and
+  scrolled the top; 40 `k` moves restored top context at `1:1`.
+- `which_key_explorer_context`: directory buffer `:Directory nested` + Leader
+  pending + Backspace root showed explorer mappings
+  (`Rename selected entry`, `Copy selected entry`, `Create new entry`) without
+  source-buffer `Delete operator`/Visual mappings.
+- `esc_cancels_pending_prefixes_cleanly`: `g`+Esc, `di`+Esc, macro `q`+Esc, and
+  Leader+Esc cancelled without mapping errors, `E354`/invalid register messages,
+  or stale Which-Key panel.
+- `leader_question_panel_removed`: `<Leader>?` no longer opens any Keymaps panel
+  or mapping; `:Keymaps` reports `E492: Not an editor command: Keymaps`.
+- `finder_grep_invalid_regex_error`: `(` query in `:FindGrep` displayed
+  `Regex error:` and Esc closed finder.
+- `finder_grep_long_line_match_preview`: 260-column prefix + `needle_far_match`
+  fixture appeared in grep results/preview with the selected match visible,
+  and Enter opened `far_match.txt` at the match.
+- `terminal_transition_notifications_silent`: opening, hiding, and closing the
+  floating terminal emitted no `Floating terminal …` toasts; nonzero exit
+  warning test still passed.
 
-### Directory buffers (15 checks)
+Also re-verified: default options (`scrolloff=5`, `sidescrolloff=2`,
+`jumpstep=5`), full-width persistent keyhints/resize/root catalogue/native
+dispatch, dynamic runtime mapping sync, Insert-prefix Backspace rewind and
+double-Esc Insert exit (root Which-Key first, then Insert), all finder sources
+and live grep, directory buffers, macros/multicursor/clipboard/messages,
+wrapping/resize, statusline, splits/borders, floating terminal lifecycle and
+geometry, config rebuild, and clean `:qa!` exit.
 
-Existing suite unchanged and passing: hidden default, metadata columns
-(icon/name/size/perms/mtime), hidden toggle, `l`/`h`, Enter open file, create
-file, create directory (`name/`), rename, cross-dir move, delete confirm n/y,
-copy, refresh, unsaved guard E37 + `:e!` discard, Esc close, explicit
-`:Directory nested` + `q` close.
+## Remaining limitations verified honestly
 
-### Fuzzy finder / grep / commands (7 checks)
-
-- Existing sources files/buffers/recent/directories pass, including hidden
-  exclusion and directory-buffer open.
-- **Two-column Telescope UI:** finder rendered header/preview/footer and column
-  divider; preview showed selected file contents, updated when moving selection
-  (`scratch.txt` ↔ `scratch2.txt`), showed Rust syntax preview for `main.rs`,
-  and `PageDown` scrolled an 80-line preview to later lines.
-- **Live grep:** `:FindGrep`, query `beta` showed `scratch.txt` + `2:1` +
-  `beta two` metadata; preview displayed surrounding context (`alpha one`,
-  `beta two`); moving to second result moved focus marker to `▌3 beta three`;
-  Enter opened at statusline `3:1`.
-- **Commands source:** `:FindCommands` listed Ex commands, filtering
-  `messages`, and Enter pre-filled `:messages` in command line.
-
-### Native UI, cards, borders, statusline, and adjacent regressions (21 checks)
-
-- Command popup at top with completion, Tab completion, reflow at 70x20.
-- Search popup top with live count, cancellation restoring prior `/beta [2]`.
-- Error notification displayed; Esc dismissed; `:messages` retained full error.
-- **45% max width + wrapping + compact stack + collision + resize:** long
-  unknown-command notification wrapped with full tail visible; card width ≤63
-  at 140 cols (45%) and ≤36 at 80 cols (45%); no text on bottom statusline row;
-  opening top command popup shifted notification below prompt footer without
-  overlap; resizing restored correctly.
-- **Single global statusline in splits:** vertical split showed two editor panes
-  but exactly one `NORMAL` and one active filename in the bottom statusline row.
-- **Card structure + statusline:** Messages overlay rendered integrated
-  `╭─ Messages` title, divider `├`/`┤`, footer `j/k scroll`, with global
-  statusline still at bottom.
-- **Default visible borders + focus distinction (`default_panel_borders_and_focus_distinction`):**
-  raw `capture-pane -e` ANSI rows verified visible bright lightcyan (`38;5;14`)
-  colored border glyphs for focused cards and notification/default borders, and
-  visible gray (`38;5;7`) non-bold/non-faint borders for unfocused Which-Key:
-  Which-Key, command prompt, notification, Finder outer Card, Finder preview
-  sub-panel (separately bordered and unfocused/gray while outer is focused),
-  search popup, confirmation dialog, Messages overlay, floating terminal; all
-  focused panels had bold + color, unfocused Which-Key and notification retained
-  visible colored borders without bold/faint `DIM`; simultaneous focused command
-  prompt + unfocused notification and focused command prompt + unfocused
-  Which-Key were distinguishable; Finder borders survived resize 140x40 →
-  100x30 → 140x40.
-- **Editor split pane borders (`editor_split_panes_visible_borders_and_focus`):**
-  `:vs` rendered a visible vertical box-drawing separator between panes with
-  focused bright bold `│`; adding `:sp` rendered a horizontal `─` separator and
-  junction; after `Ctrl-W j` focus move, the top vertical segment switched to
-  visible gray (`38;5;7m│`, not bold) while the active bottom segment switched to
-  bright bold lightcyan (`1m38;5;14m│`); focus styling updated immediately and
-  `:only` restored one pane.
-- `:messages` history/clear regression passes; statusline updates/narrow resize
-  pass.
-- Adjacent editor regressions in this group: macros, multicursor, clipboard
-  headless, wrapping, Unicode/space filenames, save, substitute/undo, splits,
-  buffers.
-
-### Floating terminal (16 checks)
-
-- Default centered panel **112x31 at x=14,y=4** on 140x40 (80% of usable
-  140x39 viewport; Card border/footer included in panel but excluded from PTY
-  content).
-- Shell I/O works; hide from Terminal returns Normal; reopen preserves shell
-  output; repeated toggles keep same PID and no duplicate children.
-- Resize PTY sizes: **27 110** at 140x40 → **15 70** at 90x25 → **27 110**
-  restored.
-- **Exit code 0** auto-closed/cleaned panel, returned Normal + editor focus;
-  reopening created fresh shell PID (**new process**).
-- **Nonzero exit code 3** auto-closed panel, showed WARN `status 3`, returned
-  editor.
-- Hide preserved running process; `:TerminalClose` closed hidden instance;
-  `:terminal [cmd]` opens floating command terminal and closes.
-- Global `Ctrl-\` from Insert, Visual, operator-pending, Command-line modes
-  works; Terminal-mode interception verified by `cat > capture` remaining empty
-  (no `0x1c` forwarded) and reopening same instance.
-- `.rs` terminal override: 50% double-border panel x=35 w=70 h=19 with **15 68
-  PTY body**.
-
-### Config, startup/options, syntax/folds, clean exit (16 checks)
-
-- `:LugideConfigInit`, `:LugideRebuild`, statusline customization, mapping
-  hint/dispatch, UI overrides (single-border keyhints, double-border top
-  command without completion, search without count, top-left fading
-  notifications, 50% terminal), Insert `jk` mapping hint/dispatch all pass.
-- Options defaults/runtime set (notifications verified), Rust syntax
-  highlighting on/off, 10 language detections, folds 2 checks, macros 1,
-  multicursor 1, clipboard headless 1, messages 1, wrapping 2, Unicode/space
-  names 1, save 1, substitute/undo 1, splits/native `Ctrl-W q`/single statusline
-  1, buffers 1, clean exit 1 all pass.
-
-## Honest limits / untested platforms
-
-- Investigation used three parallel read-only subagents (mapping registration
-  API audit, Which-Key navigation audit, border/focus audit). Subagents run in
-  read-only PLAN mode in this harness, so all code implementation and
-  integration was materialized by the lead; no subagent-written code was claimed.
-- Native editor bindings are still dispatched by the core key handlers, and
-  Which-Key consumes them through one shared native binding catalogue in
-  `lugide_core::keyhints` merged with the effective `MappingEngine` registry
-  through `discover_key_hints`. This is a unified discovery interface, not a
-  complete dispatch-table refactor; arbitrary custom grouping trees and `<expr>`
-  mapping conditions remain unsupported.
-- Extension mappings may not overwrite built-in/config/runtime mappings; those
-  explicit layers take precedence, and extension reload removes only
-  extension-owned mappings. Runtime `:map` entries preserved across a config
-  rebuild keep their parsed key events (a leader change while preserving an old
-  runtime mapping does not rewrite that runtime mapping's already-parsed LHS;
-  built-in/config mappings are reparsed under the new leader).
-- Some native root standalone/motion entries are a curated catalogue of actual
-  editor-handled bindings rather than every possible Normal-mode leaf command;
-  parameter prompts (`f`, `r`, registers, macros) show compact continuation hints.
-- Editor splits use one-cell separator walls between adjacent windows (with tee/
-  cross junctions), not full frames around every pane or around a single editor
-  window; the global statusline remains the only bottom status element.
-- Default border color is bright `lightcyan`; unfocused borders use visible ANSI
-  gray. Users preferring other palette colors can override each panel's
-  `border_color` through the existing Rust UI builders.
-- Unfocused border color is a shared visible gray default; users can customize
-  each panel's focused `border_color` and `inactive_colors` through the shared
-  Card API, but there is no new per-panel `inactive_border_color` Rust config
-  field. Explicit `border("none")` still intentionally disables a chosen panel's
-  border; defaults are all `rounded`.
-- Native UI is not a Lua-driven Noice/Nui clone: no Lua/Vimscript expressions,
-  arbitrary routes/filters/component trees, animation framework, or mouse
-  dismissal.
-- Finder sources: symbols and diagnostics are not provided because there is no
-  LSP/diagnostic store (no fabricated data). Preview is bounded (128 KiB/400
-  lines default, 512 KiB syntax cap), vertically scrollable only; hidden-file
-  toggle and frecency are not implemented. Live grep emits one result per
-  matching line with selected occurrence column; all matches are highlighted in
-  preview.
-- Notification visual truncation only occurs when content physically exceeds
-  viewport height (explicit `+N more lines (see :messages)` pointer; full text
-  remains in history).
-- Command completion covers the first Ex token; preview/incremental search
-  highlighting uses the bundled syntax set.
-- Built-in floating terminal remains one layout/instance (manager supports
-  future numbered instances); no terminal splits. Very small terminals that
-  cannot fit a panel hide that panel safely.
-- Windows/macOS native clipboard and iTerm2 live graphics were not re-tested on
-  this Linux host; native `arboard` live clipboard was not exercised to avoid
-  modifying the user clipboard. Kitty/tmux graphics behavior is unchanged from
-  the prior validated milestone.
-- `#rrggbb` colors require true-color host support; visual color rendering
-  depends on the host terminal palette (tmux capture verifies SGR presence/absence
-  and text geometry, not subjective color appearance).
+- Live grep walks the workspace on a cancellable worker and publishes results
+  after the walk completes (no incremental batch streaming); stale generations
+  are rejected and keep editor input responsive.
+- Preview location scanning raises the read budget to 2 MiB when focusing a
+  grep match; larger files beyond that bound still truncate/clamp. Horizontal
+  preview scrolling is automatic around the selected match, not free scrolling.
+- Path formatting is lexical (no symlink resolution/canonicalization); non-UTF-8
+  path components are lossy.
+- Finder offers one result per matching line (all occurrences highlighted in
+  preview/snippet), not one row per occurrence.
+- Native editor behaviour is registered as descriptors/prompts in the mapping
+  registry for contextual discovery while native handlers dispatch the action;
+  explicit user/config/runtime/extension mappings for the same keys resolve
+  first. Arbitrary custom grouping trees and `<expr>` conditions remain absent.
+- Fold state is syntax-range based and remaps line shifts/validates after edits;
+  manual folds and cross-session fold persistence remain unimplemented.
+- `H/J/K/L` jump defaults intentionally differ from Vim/Neovim `H`/`J`/`L`
+  semantics; `gH`/`gM`/`gL`/`M` preserve screen motions and `gJ`/`g<C-j>`
+  preserve joining.

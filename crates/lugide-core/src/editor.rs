@@ -836,11 +836,17 @@ impl Editor {
         let is_bool = is_boolean_option(canonical).unwrap_or(false);
         let is_global = matches!(
             canonical,
-            "ignorecase" | "smartcase" | "hlsearch" | "wrapscan" | "showmode" | "ruler"
+            "ignorecase"
+                | "smartcase"
+                | "hlsearch"
+                | "wrapscan"
+                | "showmode"
+                | "ruler"
+                | "jumpstep"
         );
         let is_window = matches!(
             canonical,
-            "number" | "relativenumber" | "wrap" | "scrolloff"
+            "number" | "relativenumber" | "wrap" | "scrolloff" | "sidescrolloff"
         );
         let is_buffer = matches!(
             canonical,
@@ -961,105 +967,132 @@ impl Editor {
         let opts = self.effective_options_map(window_id);
         let height = self.windows[widx].view_height.max(1);
         let width = self.windows[widx].view_width.max(1);
-        let (cursor, mut top, mut left) = {
-            let w = &self.windows[widx];
-            (w.cursor, w.top_line, w.left_col)
-        };
-        if opts.wrap {
-            let lines: Vec<String> =
-                (0..self.buffer(buffer_id).map(|b| b.line_count()).unwrap_or(0))
-                    .map(|line| {
-                        self.buffer(buffer_id)
-                            .and_then(|b| b.line(line))
-                            .unwrap_or_default()
-                    })
-                    .collect();
-            let gutter = if opts.number || opts.relativenumber {
-                digits_for_count(lines.len()) + 1
-            } else {
-                0
-            };
-            let wrap_width = width.saturating_sub(gutter).max(1);
-            let cursor = self
-                .buffer(buffer_id)
-                .map(|buf| {
-                    if matches!(self.mode, Mode::Insert | Mode::Replace) {
-                        buf.clamp_insert(cursor)
-                    } else {
-                        buf.clamp_normal(cursor)
-                    }
-                })
-                .unwrap_or(cursor);
-            let new_top = crate::wrap_nav::ensure_visible_top(
-                &lines,
-                top,
-                cursor.line,
-                cursor.col,
-                wrap_width,
-                height,
-                opts.tabstop,
-                true,
-                opts.scrolloff,
-            );
-            if let Some(w) = self.windows.get_mut(widx) {
-                w.top_line = new_top;
-                w.left_col = 0;
-                w.cursor = cursor;
-            }
-            return;
-        }
-        let (line_count, line_len, cursor_display_col) = {
-            let Some(buf) = self.buffer(buffer_id) else {
-                return;
-            };
-            let cursor = if matches!(self.mode, Mode::Insert | Mode::Replace) {
-                buf.clamp_insert(cursor)
-            } else {
-                buf.clamp_normal(cursor)
-            };
-            let display_col = cursor_display_column(buf, cursor, opts.tabstop);
-            (buf.line_count(), buf.line_len(cursor.line), display_col)
-        };
-        let _ = line_len;
-        let scrolloff = opts.scrolloff.min(height.saturating_sub(1) / 2);
-        if cursor.line < top + scrolloff {
-            top = cursor.line.saturating_sub(scrolloff);
-        }
-        if cursor.line + scrolloff >= top + height {
-            top = (cursor.line + scrolloff + 1).saturating_sub(height);
-        }
-        let last_line = line_count.saturating_sub(1);
-        if top > last_line {
-            top = last_line;
-        }
-        if last_line + 1 < height && top > 0 && scrolloff == 0 {
-            // Keep view anchored when buffer fits; leave top as set when cursor moved.
-            if cursor.line + 1 < height {
-                top = 0;
-            }
-        }
-        if opts.wrap {
-            left = 0;
-        } else {
-            if cursor_display_col < left {
-                left = cursor_display_col;
-            }
-            if cursor_display_col >= left + width {
-                left = cursor_display_col + 1 - width;
-            }
-        }
         let raw_cursor = self.windows[widx].cursor;
-        let new_cursor = match self.buffer(buffer_id) {
-            Some(buf) if matches!(self.mode, Mode::Insert | Mode::Replace) => {
-                buf.clamp_insert(raw_cursor)
+        let current_top = self.windows[widx].top_line;
+        let current_left = self.windows[widx].left_col;
+        let insert = matches!(self.mode, Mode::Insert | Mode::Replace);
+        let Some(buffer) = self.buffer(buffer_id) else {
+            return;
+        };
+        let mut cursor = if insert {
+            buffer.clamp_insert(raw_cursor)
+        } else {
+            buffer.clamp_normal(raw_cursor)
+        };
+        let folds = opts.foldenable;
+        if folds {
+            if let Some(fold) = buffer.hidden_fold_covering(cursor.line) {
+                cursor.line = fold.start_line;
+                cursor.col = 0;
             }
-            Some(buf) => buf.clamp_normal(raw_cursor),
-            None => raw_cursor,
+        }
+        let line_count = buffer.line_count().max(1);
+        let gutter = if opts.number || opts.relativenumber {
+            digits_for_count(line_count) + 1
+        } else {
+            0
+        };
+        let text_width = width.saturating_sub(gutter).max(1);
+        let wrap_width = text_width;
+        let tabstop = opts.tabstop.max(1);
+        let cursor_display_col = cursor_display_column(buffer, cursor, tabstop);
+        let subrow = if opts.wrap && buffer.is_text() {
+            let line = buffer.line(cursor.line).unwrap_or_default();
+            crate::wrap_nav::cursor_cell(&line, cursor.col, wrap_width, tabstop).0
+        } else {
+            0
+        };
+        let mut top = current_top.min(line_count.saturating_sub(1));
+        top = buffer.snap_to_visible_line(top, folds);
+        if top > cursor.line {
+            top = cursor.line;
+        }
+        let scrolloff = opts.scrolloff.min(height.saturating_sub(1) / 2);
+        let mut guard = 0usize;
+        let max_guard = line_count.saturating_mul(4).saturating_add(32);
+        loop {
+            guard += 1;
+            if guard > max_guard {
+                break;
+            }
+            if top > cursor.line {
+                top = cursor.line;
+            }
+            let mut rows_before = 0usize;
+            let mut line = top;
+            let mut reached = line == cursor.line;
+            let mut inner_guard = 0usize;
+            while line < cursor.line {
+                rows_before = rows_before.saturating_add(buffer_display_rows(
+                    buffer, line, opts.wrap, wrap_width, tabstop, folds,
+                ));
+                let Some(next) = buffer.next_visible_line(line, folds) else {
+                    break;
+                };
+                if next <= line {
+                    break;
+                }
+                line = next;
+                inner_guard += 1;
+                if inner_guard > line_count.saturating_add(2) {
+                    break;
+                }
+                if line == cursor.line {
+                    reached = true;
+                    break;
+                }
+            }
+            if !reached && top != cursor.line {
+                top = buffer.snap_to_visible_line(cursor.line, folds);
+                continue;
+            }
+            let cursor_row = rows_before.saturating_add(subrow);
+            if cursor_row < scrolloff && top > 0 {
+                if let Some(prev) = buffer.previous_visible_line(top, folds) {
+                    if prev < top {
+                        top = prev;
+                        continue;
+                    }
+                }
+            }
+            if cursor_row + scrolloff >= height && top < cursor.line {
+                if let Some(next) = buffer.next_visible_line(top, folds) {
+                    if next <= cursor.line && next > top {
+                        top = next;
+                        continue;
+                    }
+                }
+            }
+            if cursor_row >= height && top < cursor.line {
+                if let Some(next) = buffer.next_visible_line(top, folds) {
+                    if next <= cursor.line && next > top {
+                        top = next;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        let left = if opts.wrap {
+            0
+        } else {
+            let mut left = current_left;
+            let side_margin = opts.sidescrolloff.min(text_width.saturating_sub(1) / 2);
+            if cursor_display_col < left.saturating_add(side_margin) {
+                left = cursor_display_col.saturating_sub(side_margin);
+            }
+            if cursor_display_col.saturating_add(side_margin) >= left.saturating_add(text_width) {
+                left = cursor_display_col
+                    .saturating_add(side_margin)
+                    .saturating_add(1)
+                    .saturating_sub(text_width);
+            }
+            left
         };
         let w = &mut self.windows[widx];
         w.top_line = top;
         w.left_col = left;
-        w.cursor = new_cursor;
+        w.cursor = cursor;
     }
 
     pub fn set_view_sizes(&mut self, sizes: &[(WindowId, u16, u16)]) {
@@ -1083,8 +1116,14 @@ impl Editor {
                     .map(|b| b.line_count().saturating_sub(1))
             })
             .unwrap_or(0);
+        let folds_enabled = self.effective_options_map(window).foldenable;
+        let top_line = self
+            .window(window)
+            .and_then(|win| self.buffer(win.buffer))
+            .map(|buffer| buffer.snap_to_visible_line(top_line.min(max_line), folds_enabled))
+            .unwrap_or_else(|| top_line.min(max_line));
         if let Some(win) = self.window_mut(window) {
-            win.top_line = top_line.min(max_line);
+            win.top_line = top_line;
             win.left_col = left_col;
         }
     }
@@ -1111,20 +1150,35 @@ impl Editor {
         dir: SplitDir,
         buffer: Option<BufferId>,
     ) -> WindowId {
+        let mut current = self.active_window;
+        if !self.layout.contains(current) || self.window(current).is_none() {
+            let mut leaves = Vec::new();
+            self.layout.leaves(&mut leaves);
+            if let Some(found) = leaves.into_iter().find(|id| self.window(*id).is_some()) {
+                current = found;
+                self.active_window = found;
+            } else if let Some(first) = self.windows.first().map(|w| w.id) {
+                current = first;
+                self.active_window = first;
+                self.layout = LayoutNode::leaf(first);
+            } else {
+                return current;
+            }
+        }
         let new_id = self.next_window_id;
+        if !self.layout.split_leaf(current, new_id, dir, true) {
+            return current;
+        }
         self.next_window_id += 1;
         let bid = buffer.unwrap_or_else(|| self.active_buffer_id());
         self.windows.push(Window::new(new_id, bid));
-        let current = self.active_window;
-        let new_first = true;
-        self.layout.split_leaf(current, new_id, dir, new_first);
         self.active_window = new_id;
         self.ensure_cursor_visible(new_id);
         new_id
     }
 
     pub(crate) fn focus_window(&mut self, id: WindowId) {
-        if self.window(id).is_some() {
+        if self.window(id).is_some() && self.layout.contains(id) {
             self.active_window = id;
             self.input.visual_anchor = None;
             self.input.pending = Pending::None;
@@ -1132,6 +1186,29 @@ impl Editor {
             self.input.count = None;
             self.input.register = None;
             self.ensure_cursor_visible(id);
+        }
+    }
+
+    /// Exchange the active window's geometric slot with the next layout leaf.
+    /// The layout tree keeps the same shape; subsequent directional navigation
+    /// must follow the new geometry.
+    pub(crate) fn swap_active_with_next_window(&mut self) {
+        let mut order = Vec::new();
+        self.layout.leaves(&mut order);
+        if order.len() < 2 {
+            return;
+        }
+        let Some(pos) = order.iter().position(|w| *w == self.active_window) else {
+            return;
+        };
+        let next = order[(pos + 1) % order.len()];
+        if self.layout.swap_leaves(self.active_window, next) {
+            self.input.visual_anchor = None;
+            self.input.pending = Pending::None;
+            self.input.operator = None;
+            self.input.count = None;
+            self.input.register = None;
+            self.ensure_cursor_visible(self.active_window);
         }
     }
 
@@ -1149,38 +1226,38 @@ impl Editor {
 
     pub(crate) fn focus_direction(&mut self, dir: SplitDir, forward: bool) {
         let (w, h) = self.last_area;
-        let rects = self.layout(w, h.saturating_sub(1).max(1));
-        let Some(active_rect) = rects.iter().find(|r| r.window == self.active_window) else {
+        let all_rects = self.layout(w, h.saturating_sub(1).max(1));
+        let rects: Vec<WindowRect> = all_rects
+            .into_iter()
+            .filter(|r| self.window(r.window).is_some())
+            .collect();
+        if rects.is_empty() {
+            return;
+        }
+        let Some(active_rect) = rects
+            .iter()
+            .find(|r| r.window == self.active_window)
+            .copied()
+        else {
+            if let Some(first) = rects.first() {
+                self.focus_window(first.window);
+            }
             return;
         };
-        let acx = active_rect.x as i32 * 2 + active_rect.width as i32;
-        let acy = active_rect.y as i32 * 2 + active_rect.height as i32;
-        let mut best: Option<(WindowId, i32)> = None;
-        for r in &rects {
-            if r.window == self.active_window {
-                continue;
-            }
-            let rcx = r.x as i32 * 2 + r.width as i32;
-            let rcy = r.y as i32 * 2 + r.height as i32;
-            let (dx, dy) = (rcx - acx, rcy - acy);
-            let ok = match (dir, forward) {
-                (SplitDir::Vertical, true) => dx > 0,
-                (SplitDir::Vertical, false) => dx < 0,
-                (SplitDir::Horizontal, true) => dy > 0,
-                (SplitDir::Horizontal, false) => dy < 0,
-            };
-            if !ok {
-                continue;
-            }
-            let dist = dx.abs() + dy.abs();
-            if match best {
-                Some((_, best_dist)) => dist < best_dist,
-                None => true,
-            } {
-                best = Some((r.window, dist));
-            }
-        }
-        if let Some((id, _)) = best {
+        let cursor_screen = self.window(self.active_window).map(|win| {
+            let row = win.cursor.line.saturating_sub(win.top_line);
+            let col = win.cursor.col.saturating_sub(win.left_col);
+            (
+                active_rect
+                    .x
+                    .saturating_add(col.min(active_rect.width.saturating_sub(1) as usize) as u16),
+                active_rect
+                    .y
+                    .saturating_add(row.min(active_rect.height.saturating_sub(1) as usize) as u16),
+            )
+        });
+        let target = spatial_neighbor(&rects, self.active_window, dir, forward, cursor_screen);
+        if let Some(id) = target {
             self.focus_window(id);
         }
     }
@@ -1221,7 +1298,11 @@ impl Editor {
         if was_active {
             let mut order = Vec::new();
             self.layout.leaves(&mut order);
-            if let Some(&next) = order.last() {
+            if let Some(next) = order
+                .into_iter()
+                .rev()
+                .find(|id| self.window(*id).is_some())
+            {
                 self.active_window = next;
             }
         }
@@ -1331,6 +1412,31 @@ impl Editor {
     }
 }
 
+fn buffer_display_rows(
+    buffer: &Buffer,
+    line: usize,
+    wrap: bool,
+    wrap_width: usize,
+    tabstop: usize,
+    folds_enabled: bool,
+) -> usize {
+    if folds_enabled && buffer.closed_fold_at(line).is_some() {
+        let header_rows = if wrap {
+            let text = buffer.line(line).unwrap_or_default();
+            crate::wrap_nav::line_visual_rows(&text, wrap_width.max(1), tabstop).max(1)
+        } else {
+            1
+        };
+        return header_rows.saturating_add(1);
+    }
+    if wrap {
+        let text = buffer.line(line).unwrap_or_default();
+        crate::wrap_nav::line_visual_rows(&text, wrap_width.max(1), tabstop).max(1)
+    } else {
+        1
+    }
+}
+
 pub(crate) fn digits_for_count(n: usize) -> usize {
     let mut n = n.max(1);
     let mut d = 1;
@@ -1384,4 +1490,265 @@ fn is_dot_repeat_sequence(keys: &[KeyEvent]) -> bool {
         }
     }
     false
+}
+
+/// Deterministic geometry-based directional neighbor selection.
+///
+/// Only candidates strictly in the requested direction are considered. Candidates
+/// with positive orthogonal overlap win over non-overlapping ones; within each
+/// group we prefer the nearest facing edge, then larger overlap, then the
+/// smallest offset from the active cursor's orthogonal screen coordinate, then
+/// center distance, with layout order as the stable final tie-breaker.
+pub(crate) fn spatial_neighbor(
+    rects: &[WindowRect],
+    active: WindowId,
+    dir: SplitDir,
+    forward: bool,
+    cursor_screen: Option<(u16, u16)>,
+) -> Option<WindowId> {
+    let active_rect = rects.iter().find(|r| r.window == active)?;
+    let ax = active_rect.x as i32;
+    let ay = active_rect.y as i32;
+    let aw = active_rect.width as i32;
+    let ah = active_rect.height as i32;
+    let aright = ax + aw;
+    let abottom = ay + ah;
+
+    type SpatialKey = (u8, i32, i32, i32, i32, usize);
+    let mut best: Option<(WindowId, SpatialKey)> = None;
+    for (order, r) in rects.iter().enumerate() {
+        if r.window == active {
+            continue;
+        }
+        let rx = r.x as i32;
+        let ry = r.y as i32;
+        let rw = r.width as i32;
+        let rh = r.height as i32;
+        let rright = rx + rw;
+        let rbottom = ry + rh;
+        let (directional, gap, overlap, cursor_offset) = match (dir, forward) {
+            (SplitDir::Vertical, true) => {
+                if rx < aright {
+                    continue;
+                }
+                let overlap = overlap_len(ay, abottom, ry, rbottom);
+                let cursor_offset =
+                    cursor_orthogonal_offset(cursor_screen.map(|c| c.1), ry, rbottom);
+                (true, rx - aright, overlap, cursor_offset)
+            }
+            (SplitDir::Vertical, false) => {
+                if rright > ax {
+                    continue;
+                }
+                let overlap = overlap_len(ay, abottom, ry, rbottom);
+                let cursor_offset =
+                    cursor_orthogonal_offset(cursor_screen.map(|c| c.1), ry, rbottom);
+                (true, ax - rright, overlap, cursor_offset)
+            }
+            (SplitDir::Horizontal, true) => {
+                if ry < abottom {
+                    continue;
+                }
+                let overlap = overlap_len(ax, aright, rx, rright);
+                let cursor_offset =
+                    cursor_orthogonal_offset(cursor_screen.map(|c| c.0), rx, rright);
+                (true, ry - abottom, overlap, cursor_offset)
+            }
+            (SplitDir::Horizontal, false) => {
+                if rbottom > ay {
+                    continue;
+                }
+                let overlap = overlap_len(ax, aright, rx, rright);
+                let cursor_offset =
+                    cursor_orthogonal_offset(cursor_screen.map(|c| c.0), rx, rright);
+                (true, ay - rbottom, overlap, cursor_offset)
+            }
+        };
+        if !directional {
+            continue;
+        }
+        let phase = if overlap > 0 { 0u8 } else { 1u8 };
+        let orth_center = if matches!(dir, SplitDir::Vertical) {
+            ((ay * 2 + ah) - (ry * 2 + rh)).abs()
+        } else {
+            ((ax * 2 + aw) - (rx * 2 + rw)).abs()
+        };
+        let key = (phase, gap, -overlap, cursor_offset, orth_center, order);
+        if best.as_ref().is_none_or(|(_, best_key)| key < *best_key) {
+            best = Some((r.window, key));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+fn overlap_len(a_start: i32, a_end: i32, b_start: i32, b_end: i32) -> i32 {
+    (a_end.min(b_end) - a_start.max(b_start)).max(0)
+}
+
+fn cursor_orthogonal_offset(cursor: Option<u16>, cand_start: i32, cand_end: i32) -> i32 {
+    let Some(cursor) = cursor else {
+        return 0;
+    };
+    let c = cursor as i32;
+    if c < cand_start {
+        cand_start - c
+    } else if c >= cand_end {
+        c - cand_end + 1
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod spatial_tests {
+    use super::*;
+
+    fn rect(window: WindowId, x: u16, y: u16, width: u16, height: u16) -> WindowRect {
+        WindowRect {
+            window,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn direction_navigation_is_geometric_and_never_diagonal() {
+        // T-shape: top row A | B, bottom full-width C.
+        let rects = vec![
+            rect(1, 0, 0, 49, 19),
+            rect(2, 50, 0, 50, 19),
+            rect(3, 0, 20, 100, 19),
+        ];
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Vertical, true, None),
+            Some(2)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 2, SplitDir::Vertical, false, None),
+            Some(1)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Horizontal, true, None),
+            Some(3)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 2, SplitDir::Horizontal, true, None),
+            Some(3)
+        );
+        // C spans the whole width: neither left nor right pane is to its left/right.
+        assert_eq!(
+            spatial_neighbor(&rects, 3, SplitDir::Vertical, false, None),
+            None
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 3, SplitDir::Vertical, true, None),
+            None
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Vertical, false, None),
+            None
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Horizontal, false, None),
+            None
+        );
+    }
+
+    #[test]
+    fn unequal_quadrants_prefer_overlap_then_axis_gap_then_offset() {
+        let rects = vec![
+            rect(1, 0, 0, 30, 12),
+            rect(2, 31, 0, 69, 12),
+            rect(3, 0, 13, 30, 17),
+            rect(4, 31, 13, 69, 17),
+        ];
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Horizontal, true, None),
+            Some(3)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 2, SplitDir::Horizontal, true, None),
+            Some(4)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 3, SplitDir::Horizontal, false, None),
+            Some(1)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Vertical, true, None),
+            Some(2)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 4, SplitDir::Vertical, false, None),
+            Some(3)
+        );
+        // Partial vertical overlap still picks the nearest overlapping candidate.
+        let partial = vec![
+            rect(1, 0, 0, 20, 10),
+            rect(2, 21, 0, 20, 5),
+            rect(3, 21, 6, 20, 4),
+            rect(4, 42, 0, 20, 10),
+        ];
+        assert_eq!(
+            spatial_neighbor(&partial, 1, SplitDir::Vertical, true, None),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn full_height_pane_uses_cursor_row_for_right_split_tiebreak() {
+        let rects = vec![
+            rect(1, 0, 0, 49, 40),
+            rect(2, 50, 0, 50, 19),
+            rect(3, 50, 21, 50, 19),
+        ];
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Vertical, true, Some((10, 2))),
+            Some(2)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Vertical, true, Some((10, 30))),
+            Some(3)
+        );
+        let equal = vec![
+            rect(10, 0, 0, 20, 20),
+            rect(20, 21, 0, 20, 9),
+            rect(30, 21, 11, 20, 9),
+        ];
+        assert_eq!(
+            spatial_neighbor(&equal, 10, SplitDir::Vertical, true, None),
+            Some(20)
+        );
+        assert_eq!(
+            spatial_neighbor(&equal, 10, SplitDir::Vertical, true, None),
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn no_overlap_fallback_uses_predictable_distance_and_never_crosses_direction() {
+        let rects = vec![rect(1, 0, 20, 20, 10), rect(2, 21, 0, 20, 10)];
+        assert_eq!(
+            spatial_neighbor(&rects, 2, SplitDir::Vertical, false, None),
+            Some(1)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 2, SplitDir::Vertical, true, None),
+            None
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 2, SplitDir::Horizontal, true, None),
+            Some(1)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Horizontal, false, None),
+            Some(2)
+        );
+        assert_eq!(
+            spatial_neighbor(&rects, 1, SplitDir::Horizontal, true, None),
+            None
+        );
+    }
 }

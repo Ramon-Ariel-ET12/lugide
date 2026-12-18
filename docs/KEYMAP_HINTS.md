@@ -8,25 +8,28 @@ It is a polished keybinding guide, not a small centered popup, and it keeps a
 transparent background by default: foreground text only, with no opaque filled
 surface.
 
-- Hints are discovered from two live sources merged through one discovery
-  interface (`lugide_core::keyhints::discover_key_hints`) and consumed directly
-  by the app/renderer without a separate renderer-side mapping list:
-  - the effective `MappingEngine` registry: built-in defaults, `.rs`
-    configuration mappings, runtime `:map`/`:unmap`, and extension mappings.
-    Provenance (`Builtin`/`Config`/`Extension`/`Runtime`) is tracked by the
-    engine so overrides, rebuilds, and extension reloads resolve ownership
-    correctly;
-  - native editor root bindings and prefixes that are dispatched directly by
-    the editor: `Ctrl-w` window management, `g` and `z` prefixes, operator
-    groups `d`/`c`/`y` (then motions and `i`/`a` text objects), Visual `g`,
-    Insert `Ctrl-r` register selection, parameter prompts (`"` registers,
-    `f`/`F`/`t`/`T` character lookup, `r` replace character, `q` macro record,
-    `@` macro replay), global `Ctrl-\`, and standalone root actions such as
-    `v` (Visual mode). Parameter prompts show a compact continuation hint
-    (for example `<char>` or register groups) rather than every character.
-  Nothing is invented to fill groups; every displayed next key is an actual
-  native or registered continuation. Effective registered mappings take
-  precedence for the same key, preventing duplicates.
+- Hints are discovered exclusively from the effective `MappingEngine` registry
+  through `lugide_core::keyhints::discover_key_hints_with_context` and consumed
+  by app/renderer without any renderer-side mapping list:
+  - `Builtin` mappings (leader finder/save/messages/terminal defaults),
+    `.rs` configuration mappings, runtime `:map`/`:unmap`, and extension
+    mappings, all with explicit provenance tracked by the registry;
+  - native editor descriptors registered through the mapping registration API
+    (`set_native_mapping` / `set_native_prompt`) by the app's single native
+    catalogue: `Ctrl-W` window management, `g`/`z` prefixes, operator groups
+    `d`/`c`/`y` plus motions/text objects, Visual `g`, Insert `Ctrl-R`, jump
+    keys/arrows, parameter prompts (`"` registers, `f`/`F`/`t`/`T`, `r`, `q`,
+    `@`), global `Ctrl-\\`, and standalone root actions such as `v`.
+  Every mapping carries typed `MappingContext` metadata (mapping mode, text/
+  directory/terminal buffer type, filetype, buffer id, active surface
+  editor/explorer/finder/overlay/prompt/floating terminal, and fold availability).
+  Discovery filters by the live context every frame: directory buffers show
+  explorer mappings (`h`,`l`,`a`,`d`,`r`,`C`,`R`,`.`,`q`) without source-buffer
+  Visual/operator mappings; source buffers show their normal mappings plus
+  filetype- and buffer-specific registrations; Visual/Insert modes show their
+  own mappings; floating-terminal focus shows terminal/panel mappings.
+  Effective registered mappings take precedence for the same key, preventing
+  duplicates. Nothing is invented to fill groups.
 - The panel header shows the current mode, the pending prefix, and the number
   of available next keys. Rows show the next key, its description, and a `▸`
   marker for nested groups whose continuations appear after pressing that key.
@@ -44,14 +47,15 @@ surface.
   panel shows the complete applicable root-level catalogue for the current
   mode, not just Leader. It includes Leader (using the configured leader key),
   every other registered root mapping/group from the effective registry
-  (user/config/runtime/extension), native mapping groups (`<C-w>`, `g`, `z`,
-  `d`, `c`, `y`, parameter groups), standalone native bindings such as `v`
-  (without fabricating prefix trees for leaves), and the global terminal
-  toggle. Entries are deduplicated by next key with accurate descriptions and
+  (user/config/runtime/extension), registered native groups (`<C-w>`, `g`, `z`,
+  `d`, `c`, `y`, jump keys, parameter groups), standalone native bindings such
+  as `v`, and the global terminal toggle. Entries are filtered by the active
+  context and deduplicated by next key with accurate descriptions and
   ownership. The root view is display-only: the next key is not consumed and
   dispatches normally, so pressing `<C-w>`, `g`, `d`, or `v` from the root view
   enters the real native prefix/mode and shows its continuations where
-  applicable.
+  applicable. `Esc` dismisses the root view as the topmost cancelable surface
+  without leaking to the editor; the next key starts fresh.
 - **Backspace rewinds:** while a mapping or native prefix is active, plain
   `Backspace` removes the last pending key instead of being forwarded to the
   editor or terminal, recomputes the available mappings, and can be repeated
@@ -85,24 +89,38 @@ complete mapping that is also a prefix of a longer mapping). Adding a runtime
 mapping that conflicts emits a warning notification with both key sequences and
 the reason; execution remains deterministic (exact mapping wins).
 
-`<Leader>?` or `:Keymaps` opens a full keymap list overlay with mode, keys, and
-description/RHS.
+The redundant `<Leader>?` mapping and `:Keymaps`/`:whichkey` overlay command
+are removed; Which-Key is the single mapping discovery UI. Pressing the old
+`<Leader>?` sequence does not open a mapping panel, and `:Keymaps` reports an
+unknown command.
 
 ### Limitations
 
 - Hints show next-key groups/catalogue entries, not a rendered key tree with
   arbitrary custom grouping.
-- Built-in descriptions exist for default mappings; runtime `:map` mappings
-  show their RHS unless registered with a description by an extension.
-- Native bindings are exposed from one core native binding catalogue covering
-  keys the editor actually handles; parameter prompts show a compact
+- Runtime `:map` mappings show their RHS unless registered with a description
+  by an extension; context-aware runtime/extension APIs exist
+  (`set_mapping_with_context`, `set_config_mapping_with_context`,
+  `set_extension_mapping_with_context`) while the `.rs` SDK mapping builders
+  configure global mappings.
+- Native behaviour descriptors are registered from one catalogue covering keys
+  the editor actually handles; parameter prompts show a compact
   `<char>`/register-group hint instead of every possible character. There is
   no arbitrary key tree or `<expr>` mapping condition support.
 
 ## Notification and message history
 
-Every notification/status message becomes a native stacked notification and is
-recorded in a bounded in-memory history (see [Native UI](UI.md)):
+Messages carry a structured `NotificationClass`: only `UserFacing` events become
+stacked toasts and appear in the user-visible `:messages` log. Obvious UI
+transitions (`UiTransition`: floating terminal open/hide/reopen/close, normal
+exit status 0, launch-failure exit-routing) and `InternalDiagnostic` events
+(terminal OSC titles, extension host log lines) remain available in the
+in-memory structured history for debugging without toast noise. Real errors,
+warnings (including nonzero terminal exit status), failed operations, and
+relevant user events remain visible toasts.
+
+Every user-facing message becomes a native stacked notification and is recorded
+in bounded in-memory history (see [Native UI](UI.md)):
 
 - Levels: info, success, warning, and error; each has configurable colors.
 - Notifications render in the top region (default top-right), use compact

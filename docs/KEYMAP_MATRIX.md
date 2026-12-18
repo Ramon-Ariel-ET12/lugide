@@ -16,7 +16,6 @@ directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
 | Normal | `<Leader>fr` | Recent-files fuzzy finder (`:FindRecent`) | `finder_recent`; opened `recent_target.txt` | PASS |
 | Normal | `<Leader>fd` | Directory fuzzy finder (`:FindDirectories`) | `finder_directories`; opened `nested/deep [dir]` | PASS |
 | Normal | `<Leader>e` | Open editable directory buffer (`:Directory`) | `directory_open_hidden_default`, `directory_*` | PASS |
-| Normal | `<Leader>?` | Show all active keymaps with descriptions | `keymaps_overlay`; registry rows shown, Esc closes | PASS |
 | Normal | `<Leader>w` | Save current buffer (`:w`) | `leader_save`; file written | PASS |
 | Normal | `<Leader>m` | Open message history overlay (`:Messages`) | `messages_history_and_clear` | PASS |
 | Normal, Insert, Visual, Cmdline, Terminal | `<C-\>` / `Ctrl-\` | Global floating terminal toggle; Terminal intercepts before shell forwarding | `terminal_toggle_*_mode`, `terminal_toggle_intercepts_shortcut`, app `global_terminal_shortcut_intercepts_all_modes_before_terminal_forwarding` | PASS |
@@ -73,7 +72,9 @@ directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
 | Normal | `/` `?` `n` `N` `*` `#` | Search and repeat | Search popup tests, `statusline_updates`, core tests | PASS |
 | Normal | `i` `I` `a` `A` `o` `O` `R` | Insert/Replace with smart indent | `smart_indent_*`, `directory_create`, `macros_*` | PASS |
 | Normal | `x` `X` `r{char}` `s` `S` `R` `d` `c` `y` | Character/line edits, operators, text objects | Existing editing tests; native operator hints | PASS |
-| Normal | `u` / `<C-r>` / `.` / `p` `P` `Y` `J` `gJ` | Undo/redo/repeat/put/join | `substitute_undo_redo`, feature tests | PASS |
+| Normal | `u` / `<C-r>` / `.` / `p` `P` `Y` `gJ` `g<C-j>` | Undo/redo/repeat/put/join | `substitute_undo_redo`, feature tests | PASS |
+| Normal/Visual | `H` `J` `K` `L`, Shift+arrows | Configurable jump movement (`jumpstep=5`); folds skipped; Visual extends selection; Insert uppercase unaffected; raw CSI Shift+arrows decoded | `shift_jump_and_scrolloff_margins`; core `shift_hjkl_and_shift_arrows_jump_with_config_folds_visual_and_safe_insert_text`; TUI decode tests | PASS |
+| Normal/Visual | `M`, `gH` `gM` `gL` | Conventional screen middle/top/bottom preserved | Core native prefix tests, jump tests | PASS |
 | Normal | `"a`..`"z`, `"A`..`"Z`, `"0`, `"_`, `""` | Registers | Existing register behavior | PASS |
 | Normal | `"+yy`, `"+p`, `"+P` | Clipboard: async copy, paste/unsupported error | `clipboard_plus_copy_paste_headless`; OSC 52 emitted, paste unsupported error shown in notifications/history | PASS |
 | Visual | `v` `V` `<C-v>`, `o`/`O`, operators, `:` | Visual modes/selection/operators | `statusline_updates` (`VISUAL`, `1L`), core tests | PASS |
@@ -85,7 +86,8 @@ directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
 | Normal | `q{reg}` / `q` / `@{reg}` / `N@{reg}` / `@@` | Record/stop/replay/count/repeat | `macros_record_play_repeat_undo`, `macros_record_playback_count_repeat_recursion_and_undo_group` | PASS |
 | Normal | recursive `@b` inside `b`, invalid register | E223 rejection, E354/E748; no hang | Core macro tests | PASS |
 | Normal | `<C-n>` / `<C-p>` / `i` typing / `u` | Multicursor select/remove/replace/undo | `multicursor_ctrl_n_ctrl_p_replace_undo` | PASS |
-| Normal | `za` `zo` `zc` `zR` `zM` `zj` `zk` | Fold toggle/open/close/all/jump | `fold_commands_zc_zo_zM_zR_zj_zk`, `fold_toggle_hide_reveal`, core folding test | PASS |
+| Normal | `za` `zo` `zc` `zR` `zM` `zj` `zk` | Fold toggle/open/close/all/jump; placeholder `▸ [folded: N lines]` + summary | `fold_commands_zc_zo_zM_zR_zj_zk`, `fold_toggle_hide_reveal`, TUI fold rendering test | PASS |
+| Normal | close fold, PageDown/PageUp, resize, focus/edit/undo/redo | Fold remains collapsed; scroll never mutates state; hidden lines never rendered; ranges remap across edits/undo | `fold_state_scroll_resize_stability`; core `folding_state_stays_collapsed_across_scroll_resize_focus_edits_and_undo_redo`; TUI fold test | PASS |
 
 ## Directory buffers
 
@@ -99,6 +101,7 @@ directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
 | Dir Normal | `C` + destination + Enter | Copy via `:DirectoryCopy` | `directory_copy` | PASS |
 | Dir Normal | `R`, `.`, `r`, `q`/`Esc` | Refresh, hidden toggle, rename insert, close | `directory_refresh`, `directory_hidden_toggle`, core rename, `directory_close_esc` | PASS |
 | Dir Normal | metadata columns / narrow fallback | Icon, name, size, permissions, mtime; read-only columns | `directory_columns`; TUI `directory_buffer_renders_metadata_columns_and_narrow_fallback` | PASS |
+| Dir Normal | Which-Key while explorer focused | Root catalogue shows explorer mappings (`h l a d r C R . q`), not source-buffer `d`/Visual mappings; switching buffers updates context | `which_key_explorer_context`; app `which_key_is_contextual_registry_driven_and_redundant_leader_panel_is_gone` | PASS |
 | Dir Normal | unsaved guard + `:e!`, collisions/invalid/permission failures | E37 guard; discard; errors preserve pending edits | `directory_discard_and_guard`; FS tests; core extra test | PASS |
 
 ## Native UI: finder, prompts, notifications, messages
@@ -106,7 +109,9 @@ directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
 | Finder | Text, Left/Right/Home/End/Backspace/Delete/Ctrl-W/Ctrl-U, Up/Down/Tab/Ctrl-P/N, PageUp/PageDown, Enter, Esc | Live filter, cursor editing, selection, preview scroll, open, cancel | All `finder_*`; `finder_two_column_preview_and_scroll`; TUI two-column preview test | PASS |
-| Finder | `:FindGrep` `:FindGitFiles` `:FindCommands` | Live smartcase grep with context/occurrence preview and open-at-location; git files; commands prefill | `finder_live_grep_preview_and_open_at`, `finder_commands_source`; finder crate grep/preview tests; ex command tests | PASS |
+| Finder | `:FindGrep` `:FindGitFiles` `:FindCommands` | Live grep with search-pattern options, invalid-regex diagnostic, path/line/snippet display, context/occurrence preview, horizontal match scroll, open-at-location; git files; commands prefill | `finder_live_grep_preview_and_open_at`, `finder_grep_invalid_regex_error`, `finder_grep_long_line_match_preview`, `finder_commands_source`; finder TUI/core tests | PASS |
+| Finder | all sources | Single authoritative path formatting: workspace-relative, `~/`, or absolute; each path displayed once; metadata separate | Finder crate path/provider tests; finder tmux suite | PASS |
+| Finder | query change while running | Stale results hidden and Enter gated; obsolete query cancels; session limit enforced | Finder `grep_pattern_options_snippets_errors_limit_and_preview_focus`, existing query-driven cancellation tests | PASS |
 | Command | `:` opens popup, type `mes`, `Tab`, `Esc` | Popup title/prefix/cursor, completion suggestions, Tab completion, horizontal scroll, resize reflow | `command_popup_completion_and_resize`; TUI `command_and_search_prompts_use_shared_popup_layer_with_completion_and_feedback` | PASS |
 | Command | `.rs` disabled cmdline/search popup | Falls back to top-anchored inline prompt (never a bottom row) | TUI disabled-popup assertions; `command_and_search_prompts_use_shared_popup_layer_with_completion_and_feedback` | PASS |
 | Search | `/` / `?`, typing, count, Enter, Esc | Popup with live query/count, incremental preview/highlights, Enter commits from origin, Esc restores prior cursor/pattern/suppression | `search_popup_feedback_cancel`, core `cmdline_completion_and_incremental_search_preview`, TUI prompt test | PASS |
@@ -119,14 +124,18 @@ directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
 | Notifications | config override | Position/border/background/color/max_visible/durations/max width honored (top region; legacy bottom maps top) | TUI notifications test; `config_ui_customization` | PASS |
 | Messages | `:messages`, `j/k/PgUp/PgDn/g/G`, `q`/Esc; `:messages clear` | Wrapped scrollable history; long/multiline messages accessible; clear empties history and visible notifications; no legacy status row | `messages_history_and_clear`; TUI overlay wrap test; core long-message test | PASS |
 | Confirm | `:w` on staged directory delete, `:s/.../c` | Shared centered confirm dialog; y/n/q keys work | `directory_delete_confirm_n_y`; TUI overlay/confirm shared-config test | PASS |
-| Command | `:Keymaps` / `:whichkey` | Shared popup list of active mappings; Esc closes | `keymaps_overlay`; TUI overlay test | PASS |
+| Normal/Command | `<Leader>?` / `:Keymaps` | Redundant manual keybinding panel removed completely; `:Keymaps` is unknown; Which-Key remains single discovery UI | `leader_question_panel_removed`; app `which_key_is_contextual_registry_driven_and_redundant_leader_panel_is_gone` | PASS |
 | Config | `.rs` UI overrides after `:LugideRebuild` | Keyhint single border, top double-border cmdline without completion, search without count, top-left notifications with 1.5s expiry, 50% double-border terminal | `config_ui_customization`, `config_terminal_geometry_override` | PASS |
+
+| Interactions | `Esc` pending native/mapping/operator/macro/root surfaces | Cancels complete pending state without mapping errors or stale Which-Key; root view Esc does not leak; next key fresh | `esc_cancels_pending_prefixes_cleanly`; core `escape_cancels_all_pending_native_sequences_without_errors_or_stale_state`; input/app tests | PASS |
+| Notifications | floating terminal open/hide/close, nonzero exit | Normal transitions silent (no toast/history noise); nonzero exit still warns; real errors remain visible | `terminal_transition_notifications_silent`, `terminal_float_exit_nonzero_closes`; core `terminal_ui_transitions_are_logged_without_user_toasts_but_failures_warn` | PASS |
+| Scrolling | 40 `j` moves, scroll back, resize, folds, wrap, splits | `scrolloff=5`/`sidescrolloff=2` keep rendered-row context; short/narrow viewports clamp; per-window behavior | `shift_jump_and_scrolloff_margins`; core `scrolloff_and_sidescrolloff_keep_comfortable_context_across_moves_folds_wrap_resize_and_splits` | PASS |
 
 ## Windows, buffers, terminal
 
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
-| Normal | `<C-w>` then `w p h j k l c q o s v + - > < =` | Native window management | `keyhints_native_ctrl_w`, `splits_and_ctrl_w_close`; app active native entries | PASS |
+| Normal | `<C-w>` then `w p h j k l c q o s v + - > < = x` | Native window management, geometry-based focus selection, swap slot | `keyhints_native_ctrl_w`, `splits_and_ctrl_w_close`, `spatial_window_navigation_geometry`; core spatial tests | PASS |
 | Command | `:sp` / `:vs` / `:only` / `:close` | Split/focus/only/close | `splits_and_ctrl_w_close`; 2/3 windows verified | PASS |
 | Command | `:bnext` / `:bprevious` | Cycle buffers | `buffers_bnext_bprevious` | PASS |
 | Normal/Insert/Visual/Operator/Cmdline | `Ctrl-\` | Open terminal in one toggle, hide back to Normal, no leftover modal state | `terminal_toggle_insert_mode`, `terminal_toggle_visual_mode`, `terminal_toggle_operator_pending_mode`, `terminal_toggle_cmdline_mode`; core mode test | PASS |

@@ -9,6 +9,14 @@ use crate::{
 };
 use lugide_input::{KeyCode, KeyEvent};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JumpDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 impl Editor {
     pub(crate) fn handle_normal_key(&mut self, key: KeyEvent) -> Vec<EditorAction> {
         let mut actions = Vec::new();
@@ -106,6 +114,20 @@ impl Editor {
                 }
             }
         }
+        // Esc cancels any active native prefix, operator, count, or register
+        // prompt as a single complete cancellation and never reports a mapping
+        // error or leaves stale operator state behind.
+        if key.code == KeyCode::Esc
+            && !key.modifiers.ctrl
+            && !key.modifiers.alt
+            && (self.input.pending != Pending::None
+                || self.input.operator.is_some()
+                || self.input.count.is_some()
+                || self.input.register.is_some())
+        {
+            self.clear_normal_state();
+            return actions;
+        }
         match self.input.pending {
             Pending::Register => {
                 if let KeyCode::Char(c) = key.code {
@@ -130,6 +152,21 @@ impl Editor {
                 } else if matches!(key.code, KeyCode::Char('J')) {
                     let count = self.input.count.take().unwrap_or(2);
                     self.join_lines_no_space(count);
+                } else if key.modifiers.ctrl
+                    && !key.modifiers.alt
+                    && matches!(key.code, KeyCode::Char('j'))
+                {
+                    let count = self.input.count.take().unwrap_or(2);
+                    self.join_lines(count, true);
+                } else if matches!(key.code, KeyCode::Char('H')) {
+                    let count = self.input.count.take().unwrap_or(1);
+                    self.move_motion(&MotionSpec::ScreenTop, count);
+                } else if matches!(key.code, KeyCode::Char('M')) {
+                    self.input.count = None;
+                    self.move_motion(&MotionSpec::ScreenMiddle, 1);
+                } else if matches!(key.code, KeyCode::Char('L')) {
+                    let count = self.input.count.take().unwrap_or(1);
+                    self.move_motion(&MotionSpec::ScreenBottom, count);
                 } else if matches!(key.code, KeyCode::Char('j' | 'k')) {
                     let count = self.input.count.take().unwrap_or(1) as isize;
                     let delta = if matches!(key.code, KeyCode::Char('j')) {
@@ -153,20 +190,31 @@ impl Editor {
                     .unwrap_or(22);
                 let fold_enabled = self.active_options().foldenable;
                 let mut move_to: Option<usize> = None;
+                let max_line = self.active_buffer().line_count().saturating_sub(1);
                 match key.code {
                     KeyCode::Char('z') => {
+                        let top = cursor.line.saturating_sub(height / 2).min(max_line);
+                        let top = self.active_buffer().snap_to_visible_line(top, fold_enabled);
                         if let Some(w) = self.window_mut(self.active_window) {
-                            w.top_line = cursor.line.saturating_sub(height / 2);
+                            w.top_line = top;
                         }
                     }
                     KeyCode::Char('t') => {
+                        let top = self
+                            .active_buffer()
+                            .snap_to_visible_line(cursor.line, fold_enabled);
                         if let Some(w) = self.window_mut(self.active_window) {
-                            w.top_line = cursor.line;
+                            w.top_line = top;
                         }
                     }
                     KeyCode::Char('b') => {
+                        let top = cursor
+                            .line
+                            .saturating_sub(height.saturating_sub(1))
+                            .min(max_line);
+                        let top = self.active_buffer().snap_to_visible_line(top, fold_enabled);
                         if let Some(w) = self.window_mut(self.active_window) {
-                            w.top_line = cursor.line.saturating_sub(height.saturating_sub(1));
+                            w.top_line = top;
                         }
                     }
                     KeyCode::Char('a') if fold_enabled => {
@@ -405,19 +453,35 @@ impl Editor {
             }
             KeyCode::Left => {
                 let count = self.input.count.take().unwrap_or(1);
-                self.move_motion(&MotionSpec::CharLeft, count);
+                if key.modifiers.shift {
+                    self.jump_move(JumpDirection::Left, count);
+                } else {
+                    self.move_motion(&MotionSpec::CharLeft, count);
+                }
             }
             KeyCode::Right => {
                 let count = self.input.count.take().unwrap_or(1);
-                self.move_motion(&MotionSpec::CharRight, count);
+                if key.modifiers.shift {
+                    self.jump_move(JumpDirection::Right, count);
+                } else {
+                    self.move_motion(&MotionSpec::CharRight, count);
+                }
             }
             KeyCode::Up => {
                 let count = self.input.count.take().unwrap_or(1);
-                self.move_vertical(-1, count as isize);
+                if key.modifiers.shift {
+                    self.jump_move(JumpDirection::Up, count);
+                } else {
+                    self.move_vertical(-1, count as isize);
+                }
             }
             KeyCode::Down => {
                 let count = self.input.count.take().unwrap_or(1);
-                self.move_vertical(1, count as isize);
+                if key.modifiers.shift {
+                    self.jump_move(JumpDirection::Down, count);
+                } else {
+                    self.move_vertical(1, count as isize);
+                }
             }
             KeyCode::Home => {
                 self.input.count = None;
@@ -472,9 +536,11 @@ impl Editor {
                         self.input.pending = Pending::Z;
                         self.input.count = count;
                     }
-                    'H' => self.move_motion(&MotionSpec::ScreenTop, count.unwrap_or(1)),
+                    'H' => self.jump_move(JumpDirection::Left, count.unwrap_or(1)),
+                    'J' => self.jump_move(JumpDirection::Down, count.unwrap_or(1)),
+                    'K' => self.jump_move(JumpDirection::Up, count.unwrap_or(1)),
+                    'L' => self.jump_move(JumpDirection::Right, count.unwrap_or(1)),
                     'M' => self.move_motion(&MotionSpec::ScreenMiddle, 1),
-                    'L' => self.move_motion(&MotionSpec::ScreenBottom, count.unwrap_or(1)),
                     '{' => self.move_motion(&MotionSpec::ParagraphBackward, 1),
                     '}' => self.move_motion(&MotionSpec::ParagraphForward, 1),
                     'f' => {
@@ -602,9 +668,6 @@ impl Editor {
                     'p' | 'P' => {
                         let before = c == 'P';
                         self.paste(before, count.unwrap_or(1), &mut actions);
-                    }
-                    'J' => {
-                        self.join_lines(count.unwrap_or(2), true);
                     }
                     'u' => {
                         let n = count.unwrap_or(1);
@@ -877,6 +940,84 @@ impl Editor {
         self.ensure_cursor_visible(self.active_window);
     }
 
+    pub(crate) fn jump_move(&mut self, direction: JumpDirection, count: usize) {
+        if !self.active_buffer().is_text() {
+            return;
+        }
+        let options = self.active_options();
+        let step = options.jumpstep.max(1).saturating_mul(count.max(1));
+        let cursor = self.active_cursor();
+        match direction {
+            JumpDirection::Left | JumpDirection::Right => {
+                let max_col = {
+                    let len = self.active_buffer().line_len(cursor.line);
+                    if matches!(self.mode, Mode::Insert | Mode::Replace) {
+                        len
+                    } else if len == 0 {
+                        0
+                    } else {
+                        len - 1
+                    }
+                };
+                let target_col = match direction {
+                    JumpDirection::Left => cursor.col.saturating_sub(step),
+                    JumpDirection::Right => cursor.col.saturating_add(step).min(max_col),
+                    _ => unreachable!(),
+                };
+                if let Some(window) = self.window_mut(self.active_window) {
+                    window.cursor.col = target_col;
+                    window.desired_col = None;
+                }
+            }
+            JumpDirection::Up | JumpDirection::Down => {
+                let folds = options.foldenable;
+                let desired = self
+                    .window(self.active_window)
+                    .and_then(|window| window.desired_col)
+                    .unwrap_or(cursor.col);
+                let mut line = self
+                    .active_buffer()
+                    .snap_to_visible_line(cursor.line, folds);
+                let mut moved = 0usize;
+                let guard = self.active_buffer().line_count().saturating_add(2);
+                while moved < step {
+                    let next = if direction == JumpDirection::Down {
+                        self.active_buffer().next_visible_line(line, folds)
+                    } else {
+                        self.active_buffer().previous_visible_line(line, folds)
+                    };
+                    let Some(next_line) = next else {
+                        break;
+                    };
+                    if next_line == line {
+                        break;
+                    }
+                    line = next_line;
+                    moved += 1;
+                    if moved > guard {
+                        break;
+                    }
+                }
+                let len = self.active_buffer().line_len(line);
+                let max_col = if matches!(self.mode, Mode::Insert | Mode::Replace) {
+                    len
+                } else if len == 0 {
+                    0
+                } else {
+                    len - 1
+                };
+                if let Some(window) = self.window_mut(self.active_window) {
+                    window.cursor = Cursor {
+                        line,
+                        col: desired.min(max_col),
+                    };
+                    window.desired_col = Some(desired);
+                }
+            }
+        }
+        self.ensure_cursor_visible(self.active_window);
+    }
+
     pub(crate) fn visual_content_width(&self, window_id: WindowId) -> usize {
         let Some(w) = self.window(window_id) else {
             return 80;
@@ -1131,11 +1272,20 @@ impl Editor {
             .map(|b| b.line_count().saturating_sub(1))
             .unwrap_or(0);
         let cursor = self.active_cursor();
-        let target_line = if direction > 0 {
+        let mut target_line = if direction > 0 {
             (cursor.line + half).min(last)
         } else {
             cursor.line.saturating_sub(half)
         };
+        if self.active_options().foldenable {
+            if let Some(fold) = self.active_buffer().hidden_fold_covering(target_line) {
+                target_line = if direction >= 0 {
+                    fold.end_line.saturating_add(1).min(last)
+                } else {
+                    fold.start_line
+                };
+            }
+        }
         let max_col = self
             .buffer(bid)
             .map(|b| {
@@ -1178,11 +1328,20 @@ impl Editor {
             .map(|b| b.line_count().saturating_sub(1))
             .unwrap_or(0);
         let cursor = self.active_cursor();
-        let target_line = if direction > 0 {
+        let mut target_line = if direction > 0 {
             (cursor.line + step).min(last)
         } else {
             cursor.line.saturating_sub(step)
         };
+        if self.active_options().foldenable {
+            if let Some(fold) = self.active_buffer().hidden_fold_covering(target_line) {
+                target_line = if direction >= 0 {
+                    fold.end_line.saturating_add(1).min(last)
+                } else {
+                    fold.start_line
+                };
+            }
+        }
         let len = self
             .buffer(bid)
             .map(|b| b.line_len(target_line))
@@ -1318,6 +1477,7 @@ impl Editor {
             KeyCode::Char('l') | KeyCode::Right => self.focus_direction(SplitDir::Vertical, true),
             KeyCode::Char('j') | KeyCode::Down => self.focus_direction(SplitDir::Horizontal, true),
             KeyCode::Char('k') | KeyCode::Up => self.focus_direction(SplitDir::Horizontal, false),
+            KeyCode::Char('x') => self.swap_active_with_next_window(),
             KeyCode::Char('c') | KeyCode::Char('q') => {
                 let wid = self.active_window;
                 if self.windows.len() <= 1 {

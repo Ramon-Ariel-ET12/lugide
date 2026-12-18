@@ -880,6 +880,8 @@ pub struct Options {
     pub expandtab: bool,
     pub autoindent: bool,
     pub scrolloff: usize,
+    pub sidescrolloff: usize,
+    pub jumpstep: usize,
     pub showmode: bool,
     pub ruler: bool,
     pub syntax: bool,
@@ -902,7 +904,9 @@ impl Default for Options {
             shiftwidth: 4,
             expandtab: true,
             autoindent: true,
-            scrolloff: 3,
+            scrolloff: 5,
+            sidescrolloff: 2,
+            jumpstep: 5,
             showmode: true,
             ruler: true,
             syntax: true,
@@ -928,6 +932,8 @@ pub fn canonical_option_name(name: &str) -> Option<&'static str> {
         "expandtab" | "et" => Some("expandtab"),
         "autoindent" | "ai" => Some("autoindent"),
         "scrolloff" | "so" => Some("scrolloff"),
+        "sidescrolloff" | "sso" => Some("sidescrolloff"),
+        "jumpstep" => Some("jumpstep"),
         "showmode" | "smd" => Some("showmode"),
         "ruler" | "ru" => Some("ruler"),
         "syntax" | "syn" => Some("syntax"),
@@ -976,6 +982,8 @@ impl Options {
             "expandtab",
             "autoindent",
             "scrolloff",
+            "sidescrolloff",
+            "jumpstep",
             "showmode",
             "ruler",
             "syntax",
@@ -1000,6 +1008,8 @@ impl Options {
             "expandtab" => OptionValue::Bool(self.expandtab),
             "autoindent" => OptionValue::Bool(self.autoindent),
             "scrolloff" => OptionValue::Int(self.scrolloff),
+            "sidescrolloff" => OptionValue::Int(self.sidescrolloff),
+            "jumpstep" => OptionValue::Int(self.jumpstep),
             "showmode" => OptionValue::Bool(self.showmode),
             "ruler" => OptionValue::Bool(self.ruler),
             "syntax" => OptionValue::Bool(self.syntax),
@@ -1026,6 +1036,8 @@ impl Options {
             ("expandtab", OptionValue::Bool(v)) => self.expandtab = v,
             ("autoindent", OptionValue::Bool(v)) => self.autoindent = v,
             ("scrolloff", OptionValue::Int(v)) => self.scrolloff = v,
+            ("sidescrolloff", OptionValue::Int(v)) => self.sidescrolloff = v,
+            ("jumpstep", OptionValue::Int(v)) => self.jumpstep = v.max(1),
             ("showmode", OptionValue::Bool(v)) => self.showmode = v,
             ("ruler", OptionValue::Bool(v)) => self.ruler = v,
             ("syntax", OptionValue::Bool(v)) => self.syntax = v,
@@ -1073,6 +1085,10 @@ pub struct OptionsOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scrolloff: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidescrolloff: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jumpstep: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub showmode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ruler: Option<bool>,
@@ -1101,6 +1117,8 @@ impl OptionsOverrides {
             && self.expandtab.is_none()
             && self.autoindent.is_none()
             && self.scrolloff.is_none()
+            && self.sidescrolloff.is_none()
+            && self.jumpstep.is_none()
             && self.showmode.is_none()
             && self.ruler.is_none()
             && self.syntax.is_none()
@@ -1146,6 +1164,12 @@ impl OptionsOverrides {
         }
         if let Some(value) = self.scrolloff {
             options.scrolloff = value;
+        }
+        if let Some(value) = self.sidescrolloff {
+            options.sidescrolloff = value;
+        }
+        if let Some(value) = self.jumpstep {
+            options.jumpstep = value.max(1);
         }
         if let Some(value) = self.showmode {
             options.showmode = value;
@@ -1205,6 +1229,12 @@ impl OptionsOverrides {
         }
         if let Some(value) = self.scrolloff {
             pairs.push(("scrolloff".to_string(), OptionValue::Int(value)));
+        }
+        if let Some(value) = self.sidescrolloff {
+            pairs.push(("sidescrolloff".to_string(), OptionValue::Int(value)));
+        }
+        if let Some(value) = self.jumpstep {
+            pairs.push(("jumpstep".to_string(), OptionValue::Int(value)));
         }
         if let Some(value) = self.showmode {
             pairs.push(("showmode".to_string(), OptionValue::Bool(value)));
@@ -1448,6 +1478,10 @@ struct SnapshotOptions {
     expandtab: bool,
     autoindent: bool,
     scrolloff: usize,
+    #[serde(default = "default_sidescrolloff")]
+    sidescrolloff: usize,
+    #[serde(default = "default_jumpstep")]
+    jumpstep: usize,
     showmode: bool,
     ruler: bool,
     #[serde(default = "default_true")]
@@ -1458,6 +1492,14 @@ struct SnapshotOptions {
     showmatch: bool,
     #[serde(default = "default_true")]
     keyhint: bool,
+}
+
+fn default_sidescrolloff() -> usize {
+    2
+}
+
+fn default_jumpstep() -> usize {
+    5
 }
 
 impl From<SnapshotOptions> for Options {
@@ -1475,6 +1517,8 @@ impl From<SnapshotOptions> for Options {
             expandtab: value.expandtab,
             autoindent: value.autoindent,
             scrolloff: value.scrolloff,
+            sidescrolloff: value.sidescrolloff,
+            jumpstep: value.jumpstep,
             showmode: value.showmode,
             ruler: value.ruler,
             syntax: value.syntax,
@@ -1680,7 +1724,9 @@ mod tests {
         assert!(config.options.expandtab);
         assert_eq!(config.options.tabstop, 4);
         assert_eq!(config.options.shiftwidth, 4);
-        assert_eq!(config.options.scrolloff, 3);
+        assert_eq!(config.options.scrolloff, 5);
+        assert_eq!(config.options.sidescrolloff, 2);
+        assert_eq!(config.options.jumpstep, 5);
         assert!(config.options.syntax);
         assert!(config.options.foldenable);
         assert!(config.options.showmatch);

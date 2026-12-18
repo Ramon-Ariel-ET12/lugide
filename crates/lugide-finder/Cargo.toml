@@ -10,3 +10,4 @@ nucleo-matcher = "0.3"
 ignore = "0.4"
 regex.workspace = true
 lugide-syntax.workspace = true
+lugide-search.workspace = true
