@@ -3,6 +3,7 @@
 
 mod caps;
 mod render;
+mod statusline;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -92,6 +93,60 @@ impl Overlay {
 
     pub fn lines(&self) -> Vec<&str> {
         self.content.lines().collect()
+    }
+}
+
+/// Geometry of the centered floating terminal panel: (x, y, width, height).
+/// The panel stays inside the editor area (excluding the bottom command/status
+/// row), scales proportionally with the terminal, and respects min/max bounds.
+pub fn floating_terminal_rect(screen_w: u16, screen_h: u16) -> Option<(u16, u16, u16, u16)> {
+    let area_h = screen_h.saturating_sub(1).max(1);
+    if screen_w < 12 || area_h < 5 {
+        return None;
+    }
+    let max_w = screen_w.saturating_sub(4).clamp(8, 120);
+    let min_w = 40.min(max_w);
+    let proportional_w = ((u32::from(screen_w) * 70) / 100) as u16;
+    let width = proportional_w.clamp(min_w, max_w).min(screen_w);
+    let max_h = area_h.saturating_sub(2).clamp(5, 32);
+    let min_h = 10.min(max_h);
+    let proportional_h = ((u32::from(area_h) * 70) / 100) as u16;
+    let height = proportional_h.clamp(min_h, max_h).min(area_h);
+    let x = screen_w.saturating_sub(width) / 2;
+    let y = area_h.saturating_sub(height) / 2;
+    Some((x, y, width, height))
+}
+
+#[cfg(test)]
+mod floating_tests {
+    use super::floating_terminal_rect;
+
+    #[test]
+    fn floating_terminal_geometry_scales_centers_and_respects_bounds() {
+        let (x, y, w, h) = floating_terminal_rect(140, 40).expect("140x40");
+        assert_eq!(w, 98); // 70% of 140
+        assert_eq!(h, 27); // 70% of usable 39
+        assert_eq!((x, y), ((140 - w) / 2, (39 - h) / 2));
+        assert!(x > 0 && y > 0);
+
+        // Resizing recalculates geometry and keeps the panel centered.
+        let (x2, y2, w2, h2) = floating_terminal_rect(90, 25).expect("90x25");
+        assert_eq!(w2, 63);
+        assert_eq!(h2, 16);
+        assert_eq!((x2, y2), ((90 - w2) / 2, (24 - h2) / 2));
+
+        // Minimum/maximum bounds.
+        let (_, _, w_small, h_small) = floating_terminal_rect(50, 14).expect("small");
+        assert!((35..=50).contains(&w_small));
+        assert!((5..=13).contains(&h_small));
+        let (_, _, w_large, h_large) = floating_terminal_rect(300, 120).expect("large");
+        assert_eq!(w_large, 120);
+        assert_eq!(h_large, 32);
+
+        // Too-small terminals degrade safely instead of panicking.
+        assert!(floating_terminal_rect(10, 10).is_none());
+        assert!(floating_terminal_rect(80, 4).is_none());
+        assert!(floating_terminal_rect(0, 0).is_none());
     }
 }
 

@@ -4,17 +4,18 @@ Lugide Help
 
 Lugide is a Rust-native modal text editor inspired by Neovim's documented behavior.
 A fresh installation is already configured: syntax highlighting, Tree-sitter
-folding, a statusline, a native fuzzy finder, editable directory buffers,
-macros, clipboard registers, notifications, wrapping-aware movement, and
-which-key hints work without any user configuration file.
+folding, a lualine-style segmented statusline, a native fuzzy finder, editable
+directory buffers, macros, clipboard registers, notifications, a floating
+terminal, wrapping-aware movement, and a persistent full-width keymap guide
+work without any user configuration file.
 
 Modes
 -----
-  Normal      Esc from Insert/Visual/Command-line (Terminal: Ctrl-\\ Ctrl-N)
+  Normal      Esc from Insert/Visual/Command-line
   Insert      i I a A o O, s S, c<motion>, R (Replace)
   Visual      v (char), V (line), Ctrl-V (block)
   Command     :  (Ex commands), / ? (search), or :!cmd (shell command)
-  Terminal    :terminal (Ctrl-\\ Ctrl-N returns to Normal)
+  Terminal    Ctrl-\\ or :terminal opens the floating terminal; Ctrl-\\ hides/reopens it
 
 Default leader and mappings (leader = Space; override in Rust config)
 --------------------------------------------------------------------
@@ -24,7 +25,11 @@ Default leader and mappings (leader = Space; override in Rust config)
   <Leader>?   Show available keymaps
   <Leader>w   Save file            <Leader>q   Quit window
   <Leader>m   Message history
-  Press Space and pause to see which-key hints for all real mappings.
+  Ctrl-\\      Toggle floating terminal (works in Normal and Terminal mode)
+  Key hints: pressing a mapping prefix opens a full-width bottom panel from the
+  live registry. It stays visible until the mapping resolves, Esc cancels, or the
+  prefix is abandoned; there is no inactivity timeout. Exact mappings dispatch
+  immediately and take precedence over longer prefixes.
 
 Normal-mode motions
 -------------------
@@ -87,18 +92,22 @@ Files, buffers and windows
 
 Editable directory buffers (Oil-style)
 ---------------------------------------
-  :Directory [path] / :Oil [path] opens a directory buffer; :edit directory works too.
-  Directory buffer text is one entry per line (directories end with /); edits are
-  staged in the buffer and applied only by :write.
+  :Directory [path] / :Oil [path] opens a directory buffer; :edit directory and
+  starting lugide with a directory path use the same buffer. Buffer text is one
+  entry per line (directories end with /, symlinks with @); metadata columns
+  (icon, size, permissions, modification time) are rendered read-only beside the
+  editable filename. Edits are staged and applied only by :write.
     j/k movement        l / Enter open directory or file       h parent directory
-    a create entry (opens a new line in Insert mode)          d stage deletion
-    r edit filename (Insert at end; Ctrl-U clears)            R refresh from disk
+    a create entry (new line; end with / for a directory)      d delete selected line/entry
+    r rename filename (Insert at end; Ctrl-U clears)          R refresh from disk
     . toggle hidden files                                     C prefill :DirectoryCopy <dest>
     q / Esc close directory buffer
   :write applies create/rename/move/delete changes transactionally; destructive
-  deletions ask for y/n confirmation (:w! applies without asking). :DirectoryCopy
-  <dest> copies the selected entry without overwriting. Paths cannot escape the
-  directory or traverse unsafe symlinks.
+  deletions ask for y/n confirmation (:w! applies without asking). Pending edits
+  are preserved on validation/apply errors; :e! or :Directory! discards pending
+  edits. Navigation away from unsaved directory edits is refused with E37.
+  :DirectoryCopy <dest> copies the selected entry without overwriting. Paths
+  cannot escape the directory or traverse unsafe symlinks.
 
 Messages and notifications
 --------------------------
@@ -107,11 +116,23 @@ Messages and notifications
   History is bounded (500 entries), coalesces repeated identical messages and
   evicts older non-error entries before errors.
 
+Statusline
+----------
+  Default segmented layout: mode block, filename/path, modified/read-only,
+  directory/terminal context, search count and selection (center), filetype,
+  line:col, progress %, encoding and line ending (right). Adapts to narrow
+  terminals. Customize in Rust config: config.statusline().separator(...)
+  .accent(...).muted(...).disable('path').order(&[...]).add_custom(...).
+  Components, sections, conditions, icons, separators and colors are supported.
+
 Terminal and shell
 ------------------
-  :terminal [command]   open an interactive PTY terminal in a split
-  :!command             run a shell command and show output (async)
-  :sh                   start an interactive shell, return when it exits
+  Ctrl-\\ / :terminal [command]  toggle/open centered floating terminal panel
+  Ctrl-\\ in panel               hide panel (process stays alive)
+  Ctrl-\\ again                   reopen same instance/process; restarts if exited
+  :TerminalClose                  close floating terminal and terminate process
+  :!command                       run a shell command and show output (async)
+  :sh                             start an interactive shell, return when it exits
 
 Options
 -------

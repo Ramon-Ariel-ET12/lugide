@@ -19,9 +19,12 @@ mappings. Scripted checks are in `scripts/tmux_qa.sh` (isolated tmux server
 | Normal | `<Leader>w` | Save current buffer | `leader_save`; file written with edited content | PASS |
 | Normal | `<Leader>q` | Close current window; quit if last | `splits_and_leader_q`; window count reduced | PASS |
 | Normal | `<Leader>m` | Open message history overlay | `messages_history_and_clear` | PASS |
-| Normal | `<Leader>` pending | Which-key popup from live registry, Esc cancels | `leader_keyhints_popup_nested`; `? e f m q w` and descriptions | PASS |
-| Normal | `<Leader>f` pending | Nested which-key group for finders | `leader_keyhints_popup_nested`; `+find` then Find files/buffers/recent/directories | PASS |
+| Normal | `<C-\>` | Toggle centered floating terminal panel | `terminal_float_open_normal`, `terminal_float_same_process` | PASS |
+| Normal | `<Leader>` pending | Full-width bottom panel from live registry; persists through idle; Esc cancels | `leader_keyhints_bottom_panel_persistent`; panel remained >1.4s, full 140-col width; `? e f m q w` and descriptions | PASS |
+| Normal | `<Leader>f` pending | Nested full-width group for finders; persists; continuing executes | `leader_keyhints_bottom_panel_persistent`; `+find` then finder entries; `<Leader>ff` opened finder after pause | PASS |
+| Normal | `<Leader>` resize | Panel reflows to full new terminal width | `keyhint_resize_layout`; 140 -> 90 -> 140 border widths verified; TUI width tests 20/40/80/120 | PASS |
 | Normal | `<Leader>?` cancel | Overlay closes cleanly | `keymaps_overlay` sends Esc; returns to NORMAL | PASS |
+| Normal | `.rs` mapping `<Space>z` | Config/extension mappings appear in live hints and execute | `config_mapping_hint_dispatch`; app unit tests for extension/config nested descriptions | PASS |
 | Normal | `:nnoremap <Space>f :q<CR>` | Conflict detection warns on prefix shadowing | `mapping_conflict_warning`; `Mapping conflict:` notice; mapping removed with `:nunmap` | PASS |
 
 ## Normal motions and viewport
@@ -30,7 +33,7 @@ mappings. Scripted checks are in `scripts/tmux_qa.sh` (isolated tmux server
 |---|---|---|---|---|
 | Normal | `h` `j` `k` `l`, arrows | Character/logical or wrapped visual-row movement | `wrapping_j_and_ctrl_du`; existing motion regression | PASS |
 | Normal | `gj` / `gk` | Move by visual display rows | `wrap_nav` unit tests; same visual movement path as wrapped j/k | PASS |
-| Normal | `j` / `k` on wrapped line | Move within wrapped visual rows preserving screen column | `wrapping_j_and_ctrl_du`; ruler stayed `plain 1:<col>` and returned `1:1` | PASS |
+| Normal | `j` / `k` on wrapped line | Move within wrapped visual rows preserving screen column | `wrapping_j_and_ctrl_du`; statusline cursor stayed `plain ... 1:<col>` and returned `1:1` | PASS |
 | Normal | `<C-d>` / `<C-u>` | Half viewport movement by visual rows | `wrapping_j_and_ctrl_du`; moved down/up within long wrapped line | PASS |
 | Normal | `PageDown` / `PageUp` | Page by visual rows when wrap is on | `normal::page_move` calls visual movement; manual/unit wrapping coverage | PASS |
 | Normal | `gg` / `G` | First/last line (count targets line) | `fold_toggle_hide_reveal`, `directory_create`, `wrapping_*` | PASS |
@@ -103,6 +106,7 @@ mappings. Scripted checks are in `scripts/tmux_qa.sh` (isolated tmux server
 | Dir Normal | `l` | Enter selected directory | `directory_navigation_l_h`; entered `src/` | PASS |
 | Dir Normal | `Enter` | Open selected file or directory | `directory_open_file_enter`; opened `notes.md` | PASS |
 | Dir Normal | `a` + text + Esc + `:w` | Create file entry | `directory_create`; `created_by_dir.txt` created empty | PASS |
+| Dir Normal | `a` + `name/` + Esc + `:w` | Create directory entry | `directory_create_dir`; `created_dir_qa/` directory created | PASS |
 | Dir Normal | `A` + Ctrl-U + name + Esc + `:w` | Rename/edit line into rename | `directory_rename`; `a_rename.txt` -> `a_renamed.txt` preserving content | PASS |
 | Dir Normal | line edit destination `nested/deep/c_moved.txt` + `:w` | Move entry | `directory_move`; file moved preserving content | PASS |
 | Dir Normal | `d` + `:w` + `n` / `y` | Stage delete; confirm n cancels, y deletes | `directory_delete_confirm_n_y` | PASS |
@@ -113,6 +117,9 @@ mappings. Scripted checks are in `scripts/tmux_qa.sh` (isolated tmux server
 | Dir Normal | `q` / `Esc` | Close directory buffer | `directory_close_esc`, `directory_explicit_path_and_q_close` | PASS |
 | Dir Normal | `:Directory [path]` / `:Oil` | Open directory buffer | `directory_explicit_path_and_q_close`; `Directory nested` | PASS |
 | Dir Normal | `:w` no changes | Formatting-only edits discarded, buffer clean | Core directory apply path; write_directory_buffer no-op reload | PASS |
+| Dir Normal | edit line / metadata view | Columns show icon, size, permissions, mtime; text stays editable | `directory_columns`; TUI directory render test; metadata never editable | PASS |
+| Dir Normal | modified buffer + `l`/`h`/`e!` | Unsaved edits guarded with E37; `:e!` discards and reloads | `directory_discard_and_guard`; core extra directory test (collision/invalid preserved) | PASS |
+| Dir Normal | `:DirectoryCopy` collision/readonly failures | Collision/permission/invalid path errors preserve pending edits | `lugide-fs` tests (collision, invalid, readonly, rollback); core extra test | PASS |
 
 ## Finder, command-line, notifications
 
@@ -128,7 +135,8 @@ mappings. Scripted checks are in `scripts/tmux_qa.sh` (isolated tmux server
 | Command | `:FindFiles` `:FindBuffers` `:FindRecent` `:FindDirectories` | Open finder sources directly | Leader mappings expand to these Ex commands in `finder_*` checks | PASS |
 | Command | `:set`, `:set opt?`, `:set opt=value`, `:set noopt` | Query/change runtime options | `options_defaults`, `options_runtime_set`, `:set nosyntax` in syntax check | PASS |
 | Command | `:LugideConfigInit` | Create starter Rust config project + SDK isolated | `config_init_starter` | PASS |
-| Command | `:LugideRebuild` | Compile/apply starter config transactionally, write snapshot | `config_rebuild` | PASS |
+| Command | `:LugideRebuild` | Compile/apply Rust config transactionally, write snapshot | `config_rebuild`; custom statusline + nested `.rs` mapping verified | PASS |
+| Command | `:terminal [cmd]` / `:TerminalClose` | Open floating command terminal / close separately | `terminal_ex_command_floating`, `terminal_float_close_separate` | PASS |
 
 ## Windows, buffers, terminal
 
@@ -142,9 +150,10 @@ mappings. Scripted checks are in `scripts/tmux_qa.sh` (isolated tmux server
 | Command | `:sp` / `:vs` / `:only` / `:close` / `<Leader>q` | Split/focus/only/close | `splits_and_leader_q`; 2/3 windows and reduction verified | PASS |
 | Command | `:bnext` / `:bprevious` | Cycle buffers | `buffers_bnext_bprevious` | PASS |
 | Command | `:s/pattern/repl/`, `:set` etc. | Substitute + undo/redo regression | `substitute_undo_redo` | PASS |
-| Terminal | `<C-\> <C-n>` | Leave Terminal mode to Normal | `terminal_pty_and_escape` | PASS |
-| Terminal Normal | `:q` / `:close` | Close terminal split/session | `terminal_pty_and_escape`; output gone, previous buffer active | PASS |
-| Terminal | `i`/`I`/`a`/`A`/Enter, j/k/PgUp/PgDn, Ctrl-U/D, G | Re-enter/scroll terminal | Source regression/manual | PASS |
+| Terminal | `<C-\>` | Hide floating panel while keeping shell process alive | `terminal_float_hide_from_terminal_mode`; output preserved on reopen | PASS |
+| Terminal | `<C-\>` repeated / after exit | Reopen same instance/process; restart predictably after exit | `terminal_float_same_process` (same shell pid, no duplicate children), `terminal_float_exit_restart` (new pid after exit+reopen) | PASS |
+| Terminal | Shell input/output/resize | Real PTY I/O; geometry recalculated on resize | `terminal_float_shell_io`; `terminal_float_resize_geometry` (stty 24x96 <-> 13x61); `terminal_float_open_normal` centered panel | PASS |
+| Terminal Normal | `:TerminalClose` | Close floating terminal and terminate process separately from hide | `terminal_float_close_separate`, `terminal_ex_command_floating` | PASS |
 
 ## Resize, files, startup and exit
 

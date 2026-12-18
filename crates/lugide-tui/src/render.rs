@@ -51,8 +51,18 @@ pub(crate) fn render_frame(
             render_overlay(buf, area, ov);
             (None, Vec::new())
         } else {
-            let (mut cursor, placements) =
+            let (mut cursor, mut placements) =
                 render_editor(buf, area, editor, terminals, rects, cell_px, graphics_any);
+            render_floating_terminal(
+                buf,
+                area,
+                editor,
+                terminals,
+                cell_px,
+                graphics_any,
+                &mut cursor,
+                &mut placements,
+            );
             if let Some(finder) = finder {
                 render_finder(buf, area, finder);
                 cursor = None;
@@ -204,13 +214,23 @@ fn render_editor(
                 buf,
                 area,
                 status_rect,
-                &opts,
-                buffer,
-                cursor_pos,
-                is_active,
-                mode,
+                editor,
+                r.window,
                 snap.as_ref(),
+                is_active,
             );
+        } else if buffer.is_directory() {
+            render_directory_text(
+                buf,
+                buffer,
+                content,
+                &opts,
+                is_active,
+                top_line,
+                cursor_pos,
+                &mut cursor,
+            );
+            draw_status_line(buf, area, status_rect, editor, r.window, None, is_active);
         } else {
             render_text(
                 buf,
@@ -227,22 +247,170 @@ fn render_editor(
                 cursor_pos,
                 &mut cursor,
             );
-            draw_status_line(
-                buf,
-                area,
-                status_rect,
-                &opts,
-                buffer,
-                cursor_pos,
-                is_active,
-                mode,
-                None,
-            );
+            draw_status_line(buf, area, status_rect, editor, r.window, None, is_active);
         }
     }
 
     draw_bottom(buf, area, editor, &mut cursor);
     (cursor, placements)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_floating_terminal(
+    buf: &mut RenderBuffer,
+    area: Rect,
+    editor: &Editor,
+    terminals: &TerminalManager,
+    cell_px: Option<(u32, u32)>,
+    graphics_any: bool,
+    cursor_out: &mut Option<(u16, u16)>,
+    placements: &mut Vec<PlacementSpec>,
+) {
+    let Some(view) = editor.floating_terminal() else {
+        return;
+    };
+    if !view.visible {
+        return;
+    }
+    let Some((x, y, width, height)) = crate::floating_terminal_rect(area.width, area.height) else {
+        return;
+    };
+    if width < 4 || height < 4 {
+        return;
+    }
+    let panel = Rect::new(
+        area.x.saturating_add(x),
+        area.y.saturating_add(y),
+        width,
+        height,
+    );
+    let bg = Style::default().fg(Color::White).bg(Color::Rgb(17, 19, 30));
+    let border = Style::default()
+        .fg(Color::Cyan)
+        .bg(Color::Rgb(17, 19, 30))
+        .add_modifier(Modifier::BOLD);
+    let title_style = Style::default()
+        .fg(Color::Yellow)
+        .bg(Color::Rgb(17, 19, 30))
+        .add_modifier(Modifier::BOLD);
+    let footer_style = Style::default().fg(Color::Gray).bg(Color::Rgb(17, 19, 30));
+    fill_rect(buf, area, panel, bg);
+
+    // Top border with title.
+    fill_row(buf, area, panel.y, panel.x, panel.width, border);
+    let inner_w = panel.width.saturating_sub(2) as usize;
+    let title = if view.exited {
+        format!(" Terminal {} · exited · Ctrl-\\ reopen ", view.instance)
+    } else {
+        format!(" Terminal {} · {} ", view.instance, view.name)
+    };
+    let title = crate::statusline::truncate_to_width(&title, inner_w);
+    write_str(buf, panel.x, panel.y, 1, "╭", border);
+    write_str(buf, panel.x + 1, panel.y, inner_w, &title, title_style);
+    let title_w = UnicodeWidthStr::width(title.as_str()).min(inner_w);
+    let dash_start = panel.x + 1 + title_w as u16;
+    let right = panel.x + panel.width - 1;
+    for dx in dash_start..right {
+        write_str(buf, dx, panel.y, 1, "─", border);
+    }
+    write_str(buf, right, panel.y, 1, "╮", border);
+
+    // Vertical borders around content + status rows.
+    let content_y = panel.y + 1;
+    let status_y = panel.y + panel.height.saturating_sub(2);
+    for yy in content_y..=status_y {
+        write_str(buf, panel.x, yy, 1, "│", border);
+        write_str(buf, right, yy, 1, "│", border);
+    }
+    let content = Rect::new(
+        panel.x + 1,
+        content_y,
+        panel.width.saturating_sub(2),
+        panel.height.saturating_sub(3).max(1),
+    );
+    let status_rect = Rect::new(panel.x + 1, status_y, panel.width.saturating_sub(2), 1);
+    let inner_area = Rect::new(
+        panel.x + 1,
+        content_y,
+        panel.width.saturating_sub(2),
+        panel.height.saturating_sub(2),
+    );
+
+    let snap = terminals.snapshot(view.terminal_id);
+    match &snap {
+        Some(s) => {
+            render_terminal_grid(buf, content, s);
+            if editor.mode() == Mode::Terminal {
+                if let Some((cr, cc)) = s.cursor {
+                    let max_x = content.x.saturating_add(content.width.saturating_sub(1));
+                    let max_y = content.y.saturating_add(content.height.saturating_sub(1));
+                    let cx = content.x.saturating_add(cc).min(max_x);
+                    let cy = content.y.saturating_add(cr).min(max_y);
+                    *cursor_out = Some((cx, cy));
+                }
+            }
+            if graphics_any && s.scrollback_offset == 0 {
+                collect_placements(placements, view.terminal_id, s, content, cell_px, terminals);
+            }
+        }
+        None => {
+            let text = if view.exited {
+                "[Terminal exited]"
+            } else {
+                "[Terminal starting...]"
+            };
+            let style = Style::default()
+                .fg(Color::DarkGray)
+                .bg(Color::Rgb(17, 19, 30))
+                .add_modifier(Modifier::DIM);
+            write_str(
+                buf,
+                content.x,
+                content.y,
+                content.width as usize,
+                text,
+                style,
+            );
+        }
+    }
+
+    // Terminal-context statusline inside the floating panel.
+    if let Some(model) = editor.floating_terminal_statusline_model() {
+        let context = if view.exited {
+            "[Terminal exited]"
+        } else if snap.as_ref().is_some_and(|s| s.scrollback_offset > 0) {
+            "[Terminal SCROLL]"
+        } else {
+            "[Terminal]"
+        };
+        crate::statusline::render_statusline(
+            buf,
+            inner_area,
+            status_rect,
+            &model,
+            editor.statusline_config(),
+            true,
+            Some(context),
+        );
+    }
+
+    // Bottom border with help text.
+    let bottom_y = panel.y + panel.height - 1;
+    fill_row(buf, area, bottom_y, panel.x, panel.width, border);
+    let footer = if view.exited {
+        " Ctrl-\\ hides · Ctrl-\\ again restarts · :TerminalClose closes "
+    } else {
+        " Ctrl-\\ hides (process stays alive) · :TerminalClose closes "
+    };
+    let footer = crate::statusline::truncate_to_width(footer, inner_w);
+    write_str(buf, panel.x, bottom_y, 1, "╰", border);
+    write_str(buf, panel.x + 1, bottom_y, inner_w, &footer, footer_style);
+    let footer_w = UnicodeWidthStr::width(footer.as_str()).min(inner_w);
+    let dash_start = panel.x + 1 + footer_w as u16;
+    for dx in dash_start..right {
+        write_str(buf, dx, bottom_y, 1, "─", border);
+    }
+    write_str(buf, right, bottom_y, 1, "╯", border);
 }
 
 fn render_terminal_grid(buf: &mut RenderBuffer, content: Rect, snap: &TerminalSnapshot) {
@@ -433,6 +601,203 @@ fn collect_placements(
             offset_y: p.y_offset_cells,
             z_index: p.z_index,
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_directory_text(
+    buf: &mut RenderBuffer,
+    buffer: &Buffer,
+    content: Rect,
+    opts: &Options,
+    is_active: bool,
+    top_line: usize,
+    cursor_pos: Cursor,
+    cursor_out: &mut Option<(u16, u16)>,
+) {
+    let model = buffer.directory_model();
+    let line_count = buffer.line_count();
+    let show_gutter = opts.number || opts.relativenumber;
+    let num_width = digits(line_count.max(1));
+    let gutter_w = if show_gutter { num_width + 1 } else { 0 };
+    let content_w = content.width as usize;
+    let gutter_cells = gutter_w.min(content_w);
+    let text_x = content
+        .x
+        .saturating_add(gutter_w.min(u16::MAX as usize) as u16);
+    let inner_w = content_w.saturating_sub(gutter_w);
+    let show_icon = inner_w >= 18;
+    let show_mtime = inner_w >= 68;
+    let show_perms = inner_w >= 48;
+    let show_size = inner_w >= 32;
+    let icon_w = if show_icon { 2usize } else { 0 };
+    let mut meta_total = 0usize;
+    if show_size {
+        meta_total += 9;
+    }
+    if show_perms {
+        meta_total += 10;
+    }
+    if show_mtime {
+        meta_total += 17;
+    }
+    let name_w = inner_w
+        .saturating_sub(icon_w)
+        .saturating_sub(meta_total)
+        .max(1);
+    let name_x = text_x.saturating_add(icon_w as u16);
+    let tabstop = opts.tabstop.max(1);
+    let cursor_bg = Style::default().bg(Color::Rgb(28, 31, 48));
+    let muted = Style::default().fg(Color::DarkGray);
+    for row in 0..content.height {
+        let line_idx = top_line.saturating_add(row as usize);
+        if line_idx >= line_count {
+            break;
+        }
+        let y = content.y.saturating_add(row);
+        let is_cursor_line = is_active && line_idx == cursor_pos.line && content.width > 0;
+        if is_cursor_line {
+            fill_row(buf, content, y, content.x, content.width, cursor_bg);
+        }
+        let line = buffer.line(line_idx).unwrap_or_default();
+        let entry = model.and_then(|model| model.entry_for_line(&line));
+        if show_gutter && gutter_cells > 0 {
+            let num = if opts.number && opts.relativenumber {
+                if line_idx == cursor_pos.line {
+                    line_idx.saturating_add(1)
+                } else {
+                    line_idx.abs_diff(cursor_pos.line)
+                }
+            } else if opts.number {
+                line_idx.saturating_add(1)
+            } else if line_idx == cursor_pos.line {
+                0
+            } else {
+                line_idx.abs_diff(cursor_pos.line)
+            };
+            let label = format!("{:>width$} ", num, width = num_width);
+            let gstyle = if line_idx == cursor_pos.line {
+                Style::default()
+                    .fg(Color::Gray)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            write_str(buf, content.x, y, gutter_cells, &label, gstyle);
+        }
+        if show_icon {
+            let (icon, icon_color) = match entry {
+                Some(entry) => {
+                    let color = if entry.kind.is_dir() {
+                        Color::Cyan
+                    } else if entry.kind.is_symlink() {
+                        Color::Magenta
+                    } else {
+                        Color::Green
+                    };
+                    (entry.icon(), color)
+                }
+                None if line.ends_with('/') => ("▸", Color::Cyan),
+                None if line.ends_with('@') => ("↪", Color::Magenta),
+                None => ("·", Color::Green),
+            };
+            let mut icon_style = Style::default().fg(icon_color);
+            if is_cursor_line {
+                icon_style = icon_style.bg(Color::Rgb(28, 31, 48));
+            }
+            write_str(
+                buf,
+                content.x.saturating_add(gutter_cells as u16),
+                y,
+                2,
+                icon,
+                icon_style,
+            );
+        }
+        let mut name_style = Style::default();
+        if entry.is_some_and(|entry| entry.hidden) {
+            name_style = name_style.fg(Color::DarkGray);
+        }
+        if entry.is_some_and(|entry| entry.readonly) {
+            name_style = name_style.fg(Color::Yellow);
+        }
+        if is_cursor_line {
+            name_style = name_style
+                .bg(Color::Rgb(28, 31, 48))
+                .add_modifier(Modifier::BOLD);
+        }
+        write_str(buf, name_x, y, name_w, &line, name_style);
+        if meta_total > 0 {
+            let mut mx = name_x.saturating_add(name_w as u16).saturating_add(1);
+            let meta_style = if is_cursor_line {
+                muted.bg(Color::Rgb(28, 31, 48))
+            } else {
+                muted
+            };
+            if let Some(entry) = entry {
+                if show_size {
+                    let text = entry.size_display();
+                    let padded = format!("{:>8}", text);
+                    write_str(buf, mx, y, 8, padded.trim_end(), meta_style);
+                    mx = mx.saturating_add(9);
+                }
+                if show_perms {
+                    write_str(buf, mx, y, 9, entry.permissions_display(), meta_style);
+                    mx = mx.saturating_add(10);
+                }
+                if show_mtime {
+                    let modified = entry.modified_display();
+                    write_str(buf, mx, y, 16, &modified, meta_style);
+                }
+            } else {
+                let pending = if line.is_empty() { "empty" } else { "unsaved" };
+                write_str(
+                    buf,
+                    mx,
+                    y,
+                    inner_w.saturating_sub(icon_w + name_w),
+                    pending,
+                    Style::default().fg(Color::Yellow),
+                );
+            }
+        }
+    }
+    if is_active && content.width > 0 && content.height > 0 {
+        let row = cursor_pos.line.saturating_sub(top_line);
+        if (row as u16) < content.height {
+            let line = buffer.line(cursor_pos.line).unwrap_or_default();
+            let mut display_col = 0usize;
+            for ch in line.chars().take(cursor_pos.col) {
+                if ch == '\t' {
+                    display_col += tabstop - (display_col % tabstop);
+                } else {
+                    display_col += UnicodeWidthChar::width(ch).unwrap_or(0);
+                }
+            }
+            let max_name_x = name_x.saturating_add(name_w.saturating_sub(1) as u16);
+            let x = name_x
+                .saturating_add(display_col.min(name_w.saturating_sub(1)) as u16)
+                .min(max_name_x)
+                .min(content.right().saturating_sub(1));
+            let y = content.y.saturating_add(row as u16);
+            *cursor_out = Some((x, y));
+        }
+    }
+    let used_rows = line_count
+        .saturating_sub(top_line)
+        .min(content.height as usize);
+    if used_rows < content.height as usize
+        && inner_w > 0
+        && !model.is_some_and(|m| !m.entries.is_empty())
+    {
+        let style = Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::DIM);
+        if let Some(model) = model {
+            if model.entries.is_empty() {
+                write_str(buf, text_x, content.y, inner_w, "[empty directory]", style);
+            }
+        }
     }
 }
 
@@ -752,108 +1117,34 @@ fn render_text(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_status_line(
     buf: &mut RenderBuffer,
     area: Rect,
     status: Rect,
-    opts: &Options,
-    buffer: &Buffer,
-    cursor_pos: Cursor,
-    is_active: bool,
-    mode: Mode,
+    editor: &Editor,
+    window_id: lugide_core::WindowId,
     snap: Option<&TerminalSnapshot>,
+    is_active: bool,
 ) {
-    if status.width == 0 || status.height == 0 {
+    let Some(model) = editor.statusline_model(window_id) else {
         return;
-    }
-    let y = status.y;
-    if y < area.top() || y >= area.bottom() {
-        return;
-    }
-    let left_edge = status.x.max(area.left());
-    let right_edge = status.x.saturating_add(status.width).min(area.right());
-    if left_edge >= right_edge {
-        return;
-    }
-    let width = right_edge - left_edge;
-    let style = if is_active {
-        Style::default()
-            .fg(Color::White)
-            .bg(Color::Blue)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::DIM)
     };
-    fill_row(buf, area, y, left_edge, width, style);
-
-    let mut left = String::new();
-    if is_active {
-        left.push(' ');
-        left.push_str(mode.display_name());
-        left.push(' ');
-    }
-    let mut name = buffer.display_name();
-    if name.is_empty() {
-        name = "[No Name]".to_string();
-    }
-    left.push(' ');
-    left.push_str(&name);
-    if buffer.is_modified() {
-        left.push_str(" [+]");
-    }
-
-    let right = if buffer.terminal_id().is_some() {
-        let scrolled = snap.map(|s| s.scrollback_offset > 0).unwrap_or(false);
-        if scrolled {
-            " [SCROLL] ".to_string()
+    let terminal_context = snap.map(|s| {
+        if s.scrollback_offset > 0 {
+            "[Terminal SCROLL]"
         } else {
-            " [Terminal] ".to_string()
+            "[Terminal]"
         }
-    } else if let Some(model) = buffer.directory_model() {
-        let metadata = model.entries.get(cursor_pos.line).map(|entry| {
-            let kind = if entry.kind.is_dir() {
-                "dir"
-            } else if entry.kind.is_symlink() {
-                "link"
-            } else {
-                "file"
-            };
-            let ro = if entry.readonly { " ro" } else { "" };
-            if entry.kind.is_dir() {
-                format!("{kind}{ro}")
-            } else {
-                format!("{kind} {}B{ro}", entry.size)
-            }
-        });
-        match metadata {
-            Some(meta) => format!(" [dir] {meta} "),
-            None => " [dir] ".to_string(),
-        }
-    } else if opts.ruler {
-        format!(
-            " {} {}:{} ",
-            buffer.language().name(),
-            cursor_pos.line.saturating_add(1),
-            cursor_pos.col.saturating_add(1)
-        )
-    } else {
-        String::new()
-    };
-
-    let width_usize = width as usize;
-    let right_w = UnicodeWidthStr::width(right.as_str());
-    let right_len = right_w.min(width_usize);
-    let left_len = width_usize.saturating_sub(right_len);
-    if left_len > 0 {
-        write_str(buf, left_edge, y, left_len, &left, style);
-    }
-    if right_len > 0 {
-        let rx = left_edge.saturating_add((width_usize - right_len) as u16);
-        write_str(buf, rx, y, right_len, &right, style);
-    }
+    });
+    crate::statusline::render_statusline(
+        buf,
+        area,
+        status,
+        &model,
+        editor.statusline_config(),
+        is_active,
+        terminal_context,
+    );
 }
 
 fn draw_bottom(
@@ -1190,89 +1481,197 @@ fn render_finder(buf: &mut RenderBuffer, area: Rect, finder: &FinderDisplay) {
     write_str(buf, inner_x, footer_y, inner_w, footer, dim);
 }
 
+fn map_mode_label(mode: lugide_input::MapMode) -> &'static str {
+    use lugide_input::MapMode;
+    match mode {
+        MapMode::Normal => "NORMAL",
+        MapMode::Insert => "INSERT",
+        MapMode::Visual => "VISUAL",
+        MapMode::Cmdline => "COMMAND",
+        MapMode::Terminal => "TERMINAL",
+    }
+}
+
+/// Full-width bottom keymap guide derived from the live mapping registry.
+/// It stays visible until the mapping resolves, is cancelled with Esc, or the
+/// pending input context is abandoned (no inactivity timer).
 fn render_key_hints(buf: &mut RenderBuffer, area: Rect, hints: &KeyHintState) {
-    if area.width < 12 || area.height < 5 || hints.entries.is_empty() {
+    if area.width < 8 || area.height < 3 || hints.entries.is_empty() {
         return;
     }
-    let max_entries = hints.entries.len().min(12);
-    let key_width = hints
+    let width = area.width as usize;
+    let inner_w = width.saturating_sub(4).max(1);
+    let max_panel_h = (area.height as usize).min(16);
+    let max_rows = max_panel_h.saturating_sub(2).max(1);
+    let count = hints.entries.len();
+    let key_w = hints
         .entries
         .iter()
-        .take(max_entries)
         .map(|entry| UnicodeWidthStr::width(entry.next_key.as_str()))
         .max()
         .unwrap_or(1)
-        + 2;
-    let desc_width = hints
+        .clamp(1, 10);
+    let preferred_desc = hints
         .entries
         .iter()
-        .take(max_entries)
-        .map(|entry| UnicodeWidthStr::width(entry.description.as_str()))
+        .map(|entry| {
+            UnicodeWidthStr::width(entry.description.as_str()) + usize::from(entry.group) * 2
+        })
         .max()
-        .unwrap_or(6)
-        + 2;
-    let needed_width = (key_width + desc_width + 4).min(area.width as usize - 2) as u16;
-    let needed_height = (max_entries + 3).min(area.height as usize - 1) as u16;
-    let width = needed_width.max(16).min(area.width);
-    let height = needed_height.max(4).min(area.height);
-    let x = area.right().saturating_sub(width + 1).max(area.x);
-    let y = area.bottom().saturating_sub(height + 1).max(area.y);
-    let popup = Rect::new(x, y, width, height);
-    let bg = Style::default().fg(Color::White).bg(Color::Rgb(30, 32, 48));
-    fill_rect(buf, area, popup, bg);
-    paint_border(
-        buf,
-        area,
-        popup,
-        Style::default()
-            .fg(Color::DarkGray)
-            .bg(Color::Rgb(30, 32, 48)),
+        .unwrap_or(12)
+        .max(12);
+    let preferred_cell = (key_w + 2 + preferred_desc + 4).clamp(22, 54);
+    let mut cols = (inner_w / preferred_cell).max(1).min(count);
+    let mut rows = count.div_ceil(cols);
+    if rows > max_rows {
+        cols = count.div_ceil(max_rows).max(cols).min(count);
+        rows = count.div_ceil(cols);
+    }
+    let visible_rows = rows.min(max_rows);
+    let visible_count = (cols * visible_rows).min(count);
+    let height = (visible_rows + 2).min(area.height as usize);
+    let panel = Rect::new(
+        area.x,
+        area.bottom().saturating_sub(height as u16),
+        area.width,
+        height as u16,
     );
-    let inner_x = popup.x.saturating_add(2);
-    let inner_w = popup.width.saturating_sub(4) as usize;
-    let title = format!(" {} ", hints.prefix);
+    let bg = Style::default().fg(Color::White).bg(Color::Rgb(28, 30, 46));
+    let border = Style::default()
+        .fg(Color::Cyan)
+        .bg(Color::Rgb(28, 30, 46))
+        .add_modifier(Modifier::BOLD);
+    let key_style = Style::default()
+        .fg(Color::Yellow)
+        .bg(Color::Rgb(28, 30, 46))
+        .add_modifier(Modifier::BOLD);
+    let group_style = Style::default()
+        .fg(Color::Magenta)
+        .bg(Color::Rgb(28, 30, 46))
+        .add_modifier(Modifier::BOLD);
+    let desc_style = bg;
+    let footer_style = Style::default().fg(Color::Gray).bg(Color::Rgb(28, 30, 46));
+    fill_rect(buf, area, panel, bg);
+
+    // Top border with mode + prefix + count.
+    let top_y = panel.y;
+    fill_row(buf, area, top_y, panel.x, panel.width, border);
+    let mut x = panel.x;
+    write_str(buf, x, top_y, 1, "╭", border);
+    x = x.saturating_add(1);
+    let mode_label = map_mode_label(hints.mode);
+    let title = if width >= 48 {
+        format!(
+            " {mode_label} · prefix {} · {count} next key{} ",
+            hints.prefix,
+            if count == 1 { "" } else { "s" }
+        )
+    } else if width >= 30 {
+        format!(" {mode_label} {} ({count}) ", hints.prefix)
+    } else {
+        format!(" {mode_label} {} ", hints.prefix)
+    };
+    let title_limit = width.saturating_sub(3);
+    write_str(buf, x, top_y, title_limit, &title, key_style);
+    let title_w = UnicodeWidthStr::width(title.as_str()).min(title_limit);
+    let dash_start = x.saturating_add(title_w as u16);
+    let dash_end = panel.x.saturating_add(panel.width).saturating_sub(1);
+    for dx in dash_start..dash_end {
+        write_str(buf, dx, top_y, 1, "─", border);
+    }
+    write_str(buf, dash_end, top_y, 1, "╮", border);
+
+    // Content grid: available next keys and descriptions.
+    let cell_w = (inner_w / cols.max(1)).max(1);
+    let desc_w = cell_w.saturating_sub(key_w + 3).max(1);
+    for row in 0..visible_rows {
+        let y = panel.y.saturating_add(1).saturating_add(row as u16);
+        fill_row(buf, area, y, panel.x, panel.width, bg);
+        write_str(buf, panel.x, y, 1, "│", border);
+        write_str(
+            buf,
+            panel.x.saturating_add(panel.width).saturating_sub(1),
+            y,
+            1,
+            "│",
+            border,
+        );
+        for col in 0..cols {
+            let idx = row * cols + col;
+            if idx >= visible_count {
+                break;
+            }
+            let entry = &hints.entries[idx];
+            let cell_x = panel
+                .x
+                .saturating_add(2)
+                .saturating_add((col * cell_w) as u16);
+            if col > 0 {
+                let sep_x = cell_x.saturating_sub(1);
+                if sep_x > panel.x && sep_x < panel.x + panel.width - 1 {
+                    write_str(
+                        buf,
+                        sep_x,
+                        y,
+                        1,
+                        "│",
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .bg(Color::Rgb(28, 30, 46)),
+                    );
+                }
+            }
+            write_str(buf, cell_x, y, key_w, &entry.next_key, key_style);
+            let desc_x = cell_x.saturating_add(key_w as u16).saturating_add(2);
+            let available_to_sep = if col + 1 < cols {
+                desc_w
+            } else {
+                inner_w
+                    .saturating_sub(col * cell_w)
+                    .saturating_sub(key_w + 2)
+            };
+            if entry.group {
+                let desc = format!("▸ {}", entry.description);
+                write_str(buf, desc_x, y, available_to_sep.max(1), &desc, group_style);
+            } else {
+                write_str(
+                    buf,
+                    desc_x,
+                    y,
+                    available_to_sep.max(1),
+                    &entry.description,
+                    desc_style,
+                );
+            }
+        }
+    }
+
+    // Bottom border with cancellation and persistence guidance.
+    let bottom_y = panel.y.saturating_add(height as u16).saturating_sub(1);
+    fill_row(buf, area, bottom_y, panel.x, panel.width, border);
+    write_str(buf, panel.x, bottom_y, 1, "╰", border);
+    let hidden = count.saturating_sub(visible_count);
+    let footer = if hidden > 0 {
+        format!(" Esc cancels · keep typing · +{hidden} more ")
+    } else {
+        " Esc cancels · keep typing a valid key · live mapping registry ".to_string()
+    };
+    let footer_limit = width.saturating_sub(3);
     write_str(
         buf,
-        popup.x + 2,
-        popup.y,
-        inner_w,
-        &title,
-        Style::default()
-            .fg(Color::Yellow)
-            .bg(Color::Rgb(30, 32, 48))
-            .add_modifier(Modifier::BOLD),
+        panel.x.saturating_add(2),
+        bottom_y,
+        footer_limit,
+        &footer,
+        footer_style,
     );
-    let rows = height.saturating_sub(3) as usize;
-    for (idx, entry) in hints.entries.iter().take(rows).enumerate() {
-        let y = popup.y.saturating_add(1 + idx as u16);
-        let key = format!("{:<width$}", entry.next_key, width = key_width - 2);
-        write_str(
-            buf,
-            inner_x,
-            y,
-            inner_w,
-            &key,
-            Style::default()
-                .fg(Color::Yellow)
-                .bg(Color::Rgb(30, 32, 48))
-                .add_modifier(Modifier::BOLD),
-        );
-        let desc_x = inner_x.saturating_add(key_width as u16);
-        let remaining = inner_w.saturating_sub(key_width);
-        write_str(buf, desc_x, y, remaining, &entry.description, bg);
+    let footer_w = UnicodeWidthStr::width(footer.as_str()).min(footer_limit);
+    let dash_start = panel.x.saturating_add(2).saturating_add(footer_w as u16);
+    let dash_end = panel.x.saturating_add(panel.width).saturating_sub(1);
+    for dx in dash_start..dash_end {
+        write_str(buf, dx, bottom_y, 1, "─", border);
     }
-    if hints.entries.len() > rows && rows > 0 {
-        let more = format!("… {} more", hints.entries.len() - rows);
-        let y = popup.y + height.saturating_sub(2);
-        write_str(
-            buf,
-            inner_x,
-            y,
-            inner_w,
-            &more,
-            Style::default().fg(Color::Gray).bg(Color::Rgb(30, 32, 48)),
-        );
-    }
+    write_str(buf, dash_end, bottom_y, 1, "╯", border);
 }
 
 fn matching_bracket_pair(buffer: &Buffer, cursor: Cursor) -> Option<(Cursor, Cursor)> {
@@ -1577,7 +1976,7 @@ mod tests {
     }
 
     #[test]
-    fn key_hint_popup_renders_entries_and_clips_in_narrow_areas() {
+    fn key_hint_panel_renders_full_width_bottom_panel_and_clips_in_narrow_areas() {
         let hints = KeyHintState {
             mode: MapMode::Normal,
             prefix: "<Space>".to_string(),
@@ -1596,18 +1995,45 @@ mod tests {
                 },
             ],
         };
-        let area = Rect::new(0, 0, 80, 24);
-        let mut buffer = RenderBuffer::empty(area);
-        render_key_hints(&mut buffer, area, &hints);
-        let text = buffer_text(&buffer);
-        assert!(text.contains("<Space>"));
-        assert!(text.contains("Show available keymaps"));
-        assert!(text.contains("+find"));
+        for width in [120u16, 80, 40, 20] {
+            let area = Rect::new(0, 0, width, 24);
+            let mut buffer = RenderBuffer::empty(area);
+            render_key_hints(&mut buffer, area, &hints);
+            let text = buffer_text(&buffer);
+            assert!(text.contains("NORMAL"), "{width}: {text}");
+            assert!(text.contains("<Space>"), "{width}: {text}");
+            if width >= 80 {
+                assert!(text.contains("Show available keymaps"), "{width}: {text}");
+                assert!(text.contains("+find"), "{width}: {text}");
+                assert!(text.contains("Esc cancels"), "{width}: {text}");
+            } else {
+                assert!(text.contains("Show avail"), "{width}: {text}");
+                assert!(text.contains("+find"), "{width}: {text}");
+                assert!(
+                    text.contains("Esc cancels") || width < 16,
+                    "{width}: {text}"
+                );
+            }
+            // Anchored to the bottom and spans the entire terminal width.
+            let mut top_y = None;
+            for y in 0..24 {
+                if buffer.cell((0, y)).map(|c| c.symbol()) == Some("╭") {
+                    top_y = Some(y);
+                    break;
+                }
+            }
+            let top_y = top_y.expect("panel top border");
+            assert_eq!(buffer.cell((0, top_y)).unwrap().symbol(), "╭");
+            assert_eq!(buffer.cell((width - 1, top_y)).unwrap().symbol(), "╮");
+            assert_eq!(buffer.cell((0, 23)).unwrap().symbol(), "╰");
+            assert_eq!(buffer.cell((width - 1, 23)).unwrap().symbol(), "╯");
+        }
 
-        let tiny = Rect::new(0, 0, 8, 4);
+        let tiny = Rect::new(0, 0, 8, 3);
         let mut small = RenderBuffer::empty(tiny);
         render_key_hints(&mut small, tiny, &hints);
-        let _ = buffer_text(&small);
+        let text = buffer_text(&small);
+        assert!(text.contains("NORMAL") || text.contains("NOR"));
     }
 
     #[test]
@@ -1641,6 +2067,71 @@ mod tests {
         let mut small = RenderBuffer::empty(Rect::new(0, 0, 40, 10));
         render_finder(&mut small, Rect::new(0, 0, 40, 10), &empty);
         assert!(buffer_text(&small).contains("No matches"));
+    }
+
+    #[test]
+    fn directory_buffer_renders_metadata_columns_and_narrow_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "lugide-dir-render-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut editor = Editor::new(Options::default(), dir.clone());
+        editor.open_files(std::slice::from_ref(&dir));
+        let button = editor.current_buffer();
+        assert!(button.is_directory());
+        let opts = Options::default();
+        let cursor = Cursor { line: 0, col: 0 };
+
+        let area = Rect::new(0, 0, 100, 8);
+        let mut buffer = RenderBuffer::empty(area);
+        let mut cursor_out = None;
+        render_directory_text(
+            &mut buffer,
+            editor.current_buffer(),
+            area,
+            &opts,
+            true,
+            0,
+            cursor,
+            &mut cursor_out,
+        );
+        let text = buffer_text(&buffer);
+        assert!(text.contains("▸"), "{text}");
+        assert!(text.contains("sub/"), "{text}");
+        assert!(text.contains("·"), "{text}");
+        assert!(text.contains("a.txt"), "{text}");
+        assert!(text.contains("5 B"), "{text}");
+        // Permission and modification columns are present on wide layouts.
+        assert!(text.contains("r") && text.contains("-"), "{text}");
+        assert!(text.contains("20"), "{text}");
+        assert!(cursor_out.is_some());
+
+        // Narrow layout hides lower-priority metadata columns without panicking.
+        let narrow = Rect::new(0, 0, 24, 5);
+        let mut small = RenderBuffer::empty(narrow);
+        let mut small_cursor = None;
+        render_directory_text(
+            &mut small,
+            editor.current_buffer(),
+            narrow,
+            &opts,
+            true,
+            0,
+            cursor,
+            &mut small_cursor,
+        );
+        let narrow_text = buffer_text(&small);
+        assert!(narrow_text.contains("a.txt"), "{narrow_text}");
+        assert!(!narrow_text.contains("20"), "{narrow_text}");
+        assert!(small_cursor.is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

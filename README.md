@@ -35,8 +35,9 @@ to a verified host terminal.
 - **Clipboard**: `"+`/`"*` registers use native clipboard APIs when available
   and OSC 52 copy fallback for SSH/remote terminals, with explicit errors when
   paste is unavailable.
-- **Discoverability**: Space is the default leader. Press it to see which-key
-  hints generated from the real mapping registry; `<Leader>?` lists all maps.
+- **Discoverability**: Space is the default leader. Press it to open a
+  persistent, full-width which-key keymap panel generated from the real mapping
+  registry; `<Leader>?` lists all maps.
 - **Notifications**: bounded in-memory history with coalesced duplicates and
   protected errors, viewable and clearable with `:messages`.
 - **Wrapping-aware navigation**: Unicode- and tab-aware visual-line movement
@@ -45,9 +46,14 @@ to a verified host terminal.
 - **Multicursor**: `Ctrl-N` selects successive occurrences, `Ctrl-P` removes
   the last, and simultaneous Insert edits are transactional with one undo
   group.
+- **Statusline**: default lualine-style segmented statusline with mode,
+  filename/path, filetype, modified/read-only state, cursor position, progress,
+  search/selection counts, encoding/line ending, and directory/terminal context;
+  customizable through Rust configuration.
 - **Buffers/windows/terminal**: splits, buffer management, atomic file saving,
-  integrated PTY terminal with scrollback, bounded queues, pixel geometry, and
-  host-terminal graphics forwarding.
+  centered floating PTY terminal toggled by `Ctrl-\` in Normal and Terminal
+  mode (same process reopens; hide is separate from close), scrollback, bounded
+  queues, pixel geometry, and host-terminal graphics forwarding.
 - **Rust configuration and extensions**: native Cargo configuration project,
   transactional `:LugideRebuild`, and supervised extension worker processes.
 
@@ -80,10 +86,14 @@ No setup is required. Lugide starts with:
 - Tree-sitter highlighting and syntax folds,
 - smart-case incremental-friendly search highlighting,
 - 4-space smart indentation with autoindent,
-- a statusline with mode, buffer, language, and cursor position,
+- a lualine-style segmented statusline with mode, filename/path, filetype,
+  cursor position, progress, modified/read-only state, search count, encoding
+  and line ending,
 - Space leader mappings for files, buffers, recent files, directories,
   directory buffers, keymaps, saving, quitting, and messages,
-- which-key hints after pressing the leader.
+- `Ctrl-\` toggling a centered floating terminal that preserves its shell
+  process when hidden,
+- a persistent full-width which-key panel after pressing a mapping prefix.
 
 To customize, create a minimal Rust configuration project from inside Lugide:
 
@@ -105,6 +115,7 @@ built into the application. See [Configuration](docs/CONFIGURATION.md).
 - [Fuzzy finder](docs/FINDER.md)
 - [Macros](docs/MACROS.md)
 - [Clipboard](docs/CLIPBOARD.md)
+- [Statusline](docs/STATUSLINE.md)
 - [Keymap hints and messages](docs/KEYMAP_HINTS.md)
 - [Integrated terminal and graphics](docs/TERMINAL.md)
 - [Rust extensions](docs/EXTENSIONS.md)

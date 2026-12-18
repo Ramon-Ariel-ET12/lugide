@@ -15,15 +15,33 @@ decode or embed a raster image renderer; it captures child graphics protocol
 messages, tracks session ownership/lifecycle, and re-emits validated protocol
 messages through the active host connection.
 
-## Terminal sessions
+## Floating terminal sessions
 
-`:terminal [command]` opens a new terminal buffer in a horizontal split above
-the current window.
+The integrated terminal is a centered floating panel inspired by toggleterm.
+The default and only built-in layout is floating. One default terminal instance
+is built in; numbered mappings such as `<Leader>t1` are intentionally not added
+yet, while the core `FloatingTerminalManager` is keyed by instance id so future
+Rust configuration can register and manage additional instances.
 
-- Without an argument it spawns `$SHELL` interactively in the editor's current
-  working directory.
-- With a command argument it runs `$SHELL -c "<command>"` in the same PTY.
-- Each terminal buffer owns its PTY session, VT state, scrollback (10,000
+- `Ctrl-\` toggles the floating terminal from Normal mode and from Terminal
+  mode. `:terminal [command]` opens the same floating instance (with `$SHELL`
+  by default, or `$SHELL -c "<command>"` when a command is given).
+- Opening displays a centered panel with a rounded border, title, terminal
+  grid, its own terminal-context statusline, and help footer.
+- Pressing `Ctrl-\` again hides the panel while leaving the shell process, PTY
+  state, scrollback, and screen contents alive. Pressing it again reopens the
+  same instance/process; repeated toggles do not spawn new shells.
+- If the process has exited, the panel remains visible showing the exited state
+  and returns to Normal mode; hiding and reopening restarts the same instance
+  predictably with a fresh process.
+- Closing is separate from hiding: `:TerminalClose` terminates and removes the
+  floating terminal. Running `exit` in the shell exits the process; hiding does
+  not kill it.
+- The panel scales proportionally with the terminal (about 70% of width/height)
+  and respects minimum/maximum dimensions: width 8..120 (bounded by terminal
+  width), height 5..32 (bounded by editor area). Resizing the outer terminal
+  recalculates the panel and PTY geometry immediately.
+- Each terminal instance owns its PTY session, VT state, scrollback (10,000
   lines), input/output queues, and image namespace.
 - Up to **16** simultaneous terminal sessions are allowed; further attempts are
   rejected with an error.
@@ -56,12 +74,15 @@ pixel_height, cell_pixel_width, cell_pixel_height }`.
 - Host cell/window pixel dimensions are discovered from the OS `TIOCGWINSZ`
   interface and/or active terminal size queries (`CSI 14t`/`16t`); they are
   never invented.
-- For splits, a pane's pixel size is derived from its own cell rows/columns
-  multiplied by the real host cell pixel size when known. If the host does not
-  expose pixel sizes, pixel fields remain 0 rather than guessed values.
-- Resizing the outer terminal updates the TUI geometry, split pane sizes, all
-  PTY sessions, and the values returned by `CSI 14t`/`16t`/`18t` and
-  `TIOCGWINSZ`.
+- For the floating panel, the PTY rows/columns equal the interior terminal grid
+  (`panel width - 2`, `panel height - 3` for borders and statusline), and pixel
+  size is derived from those cells multiplied by the real host cell pixel size
+  when known. If the host does not expose pixel sizes, pixel fields remain 0
+  rather than guessed values.
+- Resizing the outer terminal updates the TUI geometry, floating panel geometry,
+  all PTY sessions, and the values returned by `CSI 14t`/`16t`/`18t` and
+  `TIOCGWINSZ`. Hiding the panel does not terminate the PTY; reopening resizes it
+  to the current panel geometry.
 
 ## Graphics capability negotiation
 

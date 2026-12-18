@@ -7,7 +7,41 @@ use lugide_fs::{DirectoryModel, FsOp, FsPlan};
 use lugide_input::{KeyCode, KeyEvent};
 use std::path::Path;
 
+pub(crate) fn entry_metadata_summary(entry: &lugide_fs::DirEntry) -> String {
+    let kind = if entry.kind.is_dir() {
+        "dir"
+    } else if entry.kind.is_symlink() {
+        "link"
+    } else {
+        "file"
+    };
+    let readonly = if entry.readonly { " ro" } else { "" };
+    format!(
+        "{} {} {} {} {}{}",
+        entry.icon(),
+        entry.name,
+        kind,
+        entry.size_display(),
+        entry.permissions_display(),
+        readonly
+    )
+}
+
 impl Editor {
+    fn directory_has_unsaved_changes(&mut self, action: &str) -> bool {
+        if self.active_buffer().is_directory() && self.active_buffer().is_modified() {
+            self.notify(
+                MessageLevel::Error,
+                format!(
+                    "E37: No write since last change before {action} (use :w to apply or :e! to discard)"
+                ),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn open_directory_in_new_buffer(
         &mut self,
         path: &Path,
@@ -65,6 +99,27 @@ impl Editor {
                 }
             }
         };
+        if self.active_buffer().is_directory()
+            && self.active_buffer().is_modified()
+            && !bang
+            && self
+                .active_buffer()
+                .path()
+                .is_some_and(|current| normalize_path(current) != normalize_path(&resolved))
+        {
+            return Err(
+                "E37: No write since last change before opening another directory (use :w to apply or :e! to discard)"
+                    .to_string(),
+            );
+        }
+        if self.active_buffer().is_directory()
+            && self
+                .active_buffer()
+                .path()
+                .is_some_and(|current| normalize_path(current) == normalize_path(&resolved))
+        {
+            return self.reload_directory_buffer(false, bang);
+        }
         if !resolved.is_dir() {
             return Err(format!(
                 "E344: Can't find directory in directory path: {}",
@@ -153,6 +208,9 @@ impl Editor {
         }
         match key.code {
             KeyCode::Char('h') => {
+                if self.directory_has_unsaved_changes("navigating to parent") {
+                    return Some(Vec::new());
+                }
                 let (parent, show_hidden) = self
                     .active_buffer()
                     .directory_model()
@@ -174,6 +232,9 @@ impl Editor {
                 Some(Vec::new())
             }
             KeyCode::Char('l') | KeyCode::Enter => {
+                if self.directory_has_unsaved_changes("opening an entry") {
+                    return Some(Vec::new());
+                }
                 self.open_directory_selection();
                 Some(Vec::new())
             }

@@ -383,6 +383,19 @@ impl Buffer {
         }
     }
 
+    /// True when the backing file is not writable. Directory and terminal
+    /// buffers have their own operation semantics and are not reported as
+    /// read-only files here.
+    pub fn is_readonly(&self) -> bool {
+        if self.is_directory() || self.terminal_id().is_some() {
+            return false;
+        }
+        self.path()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|metadata| metadata.permissions().readonly())
+            .unwrap_or(false)
+    }
+
     /// Replace directory buffer text after a reload/apply without losing its
     /// directory mode.
     pub(crate) fn reload_directory(&mut self, model: DirectoryModel) -> Result<(), FsError> {

@@ -40,7 +40,6 @@ fn main() {
 fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
     // Leader is Space by default; override only what you want to change.
     config.leader(Key::Space);
-    config.timeoutlen(800);
 
     // Override individual options; everything else keeps built-in defaults.
     config.options().tabstop(2).shiftwidth(2).scrolloff(5);
@@ -51,6 +50,14 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
     config.noremap(Mode::Normal, "<Leader>ff", Action::FindFiles);
     config.noremap(Mode::Normal, "<Leader>?", Action::Keymaps);
     config.map(Mode::Insert, "jk", Action::keys("<Esc>"));
+
+    // Customize the built-in statusline without replacing its defaults.
+    config
+        .statusline()
+        .separator(" | ")
+        .accent("magenta")
+        .disable("path")
+        .add_custom("work", "WORK", StatuslineSection::Right);
     Ok(())
 }
 ```
@@ -108,15 +115,27 @@ your configuration; user config can override any of them.
 | Normal | `<Leader>w` | Write |
 | Normal | `<Leader>q` | Quit window |
 | Normal | `<Leader>m` | Messages (`:Messages`) |
+| Normal, Terminal | `<C-\>` | Toggle floating terminal (`:TerminalToggle`) |
 
-The default leader is `Space`. Press it and pause to see which-key hints derived
-from the active mapping registry.
+The default leader is `Space`. Press it to open the full-width bottom which-key
+panel derived from the active mapping registry. The panel stays visible through
+idle pauses; it closes when the mapping completes, `Esc` cancels, or the prefix
+is abandoned. Exact mappings dispatch immediately (also when they are prefixes
+of longer mappings); non-exact prefixes wait indefinitely. `timeoutlen` remains
+accepted for snapshot compatibility but no longer flushes or hides pending
+mappings.
 
 ## SDK API overview
 
 - `ConfigBuilder` — `leader(Key)`, `timeoutlen(ms)`, `extensions_dir(path)`,
-  `options()`, `buffer_options()`, `window_options()`, `map(mode, lhs, action)`,
-  `noremap(mode, lhs, action)`, and `map_keys(mode, lhs, rhs, recursive)`.
+  `options()`, `buffer_options()`, `window_options()`, `statusline()`,
+  `map(mode, lhs, action)`, `noremap(mode, lhs, action)`, and
+  `map_keys(mode, lhs, rhs, recursive)`.
+- `StatuslineBuilder` / `StatuslineComponent` / `StatuslineCondition` /
+  `StatuslineSection` — statusline enabled state, separators, accent/muted
+  colors, mode colors, inactive dimming, component enable/disable/order,
+  sections, display conditions, icons, and custom literal components. See
+  [Statusline](STATUSLINE.md).
 - `Key` — typed keys (`Key::Space`, `Key::Char('x')`, `Key::Enter`, `Key::Esc`,
   `Key::F(1)`, modifiers via `.ctrl()`, `.alt()`, `.shift()`); mappings also
   accept notation strings such as `<Leader>w`, `<CR>`, `<C-u>`, `<A-x>`.
@@ -128,6 +147,11 @@ from the active mapping registry.
 - `OptionsBuilder` / `LocalOptionsBuilder` — typed setters for all 18 options
   listed above. Local builders only serialize values explicitly set.
 - `CONFIG_API_VERSION` / `api_version()` — snapshot API version (`1`).
+
+Snapshots written by older SDK versions that omit the `statusline` object
+load the complete built-in statusline defaults; invalid statusline
+configuration (unknown custom component without text, duplicate ids, invalid
+colors/modes/buffer kinds) is rejected and the previous config remains active.
 
 ## Building, startup, and rollback
 

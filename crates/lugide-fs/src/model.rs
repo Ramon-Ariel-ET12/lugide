@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::FsError;
 use crate::parse::render_entry_line;
@@ -39,6 +40,143 @@ pub struct DirEntry {
     pub size: u64,
     pub readonly: bool,
     pub hidden: bool,
+    /// Platform permission bits as a compact display string (`rwxr-xr-x`).
+    pub permissions: String,
+    /// Last modification time when the platform provides it.
+    pub modified: Option<SystemTime>,
+}
+
+impl DirEntry {
+    /// Compact type glyph used by the directory-buffer columns.
+    pub fn icon(&self) -> &'static str {
+        match self.kind {
+            EntryKind::Directory => "▸",
+            EntryKind::Symlink { .. } => "↪",
+            EntryKind::File => "·",
+        }
+    }
+
+    /// Human-readable size (`-` for directories and symlinks).
+    pub fn size_display(&self) -> String {
+        if !matches!(self.kind, EntryKind::File) {
+            return "-".to_string();
+        }
+        let size = self.size;
+        if size < 1024 {
+            format!("{size} B")
+        } else if size < 1024 * 1024 {
+            format!("{:.1} KiB", size as f64 / 1024.0)
+        } else if size < 1024 * 1024 * 1024 {
+            format!("{:.1} MiB", size as f64 / (1024.0 * 1024.0))
+        } else {
+            format!("{:.1} GiB", size as f64 / (1024.0 * 1024.0 * 1024.0))
+        }
+    }
+
+    pub fn permissions_display(&self) -> &str {
+        &self.permissions
+    }
+
+    pub fn modified_display(&self) -> String {
+        format_system_time(self.modified)
+    }
+}
+
+fn format_permissions(metadata: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        let mut out = String::with_capacity(9);
+        for bit in [
+            0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001,
+        ] {
+            let set = mode & bit != 0;
+            out.push(match bit {
+                0o400 | 0o040 | 0o004 => {
+                    if set {
+                        'r'
+                    } else {
+                        '-'
+                    }
+                }
+                0o200 | 0o020 | 0o002 => {
+                    if set {
+                        'w'
+                    } else {
+                        '-'
+                    }
+                }
+                _ => {
+                    if set {
+                        'x'
+                    } else {
+                        '-'
+                    }
+                }
+            });
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        if metadata.permissions().readonly() {
+            "r--r--r--".to_string()
+        } else {
+            "rw-rw-rw-".to_string()
+        }
+    }
+}
+
+fn format_system_time(time: Option<SystemTime>) -> String {
+    let Some(time) = time else {
+        return "-".to_string();
+    };
+    let Ok(duration) = time.duration_since(UNIX_EPOCH) else {
+        return "-".to_string();
+    };
+    let secs = duration.as_secs();
+    #[cfg(unix)]
+    {
+        let time_t = secs.min(libc::time_t::MAX as u64) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::localtime_r(&time_t, &mut tm) };
+        if !ok.is_null() {
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min
+            );
+        }
+    }
+    format_unix_utc(secs)
+}
+
+fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+/// Convert days since 1970-01-01 to a civil (year, month, day) UTC date.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day)
 }
 
 /// Editable snapshot of a single directory.
@@ -121,6 +259,8 @@ impl DirectoryModel {
                 0
             };
             let readonly = metadata.permissions().readonly();
+            let permissions = format_permissions(&metadata);
+            let modified = metadata.modified().ok();
             entries.push(DirEntry {
                 name,
                 path,
@@ -128,6 +268,8 @@ impl DirectoryModel {
                 size,
                 readonly,
                 hidden,
+                permissions,
+                modified,
             });
         }
 
@@ -197,5 +339,12 @@ impl DirectoryModel {
     /// Find a direct child by exact name.
     pub fn entry(&self, name: &str) -> Option<&DirEntry> {
         self.entries.iter().find(|entry| entry.name == name)
+    }
+
+    /// Find the entry whose rendered buffer line equals `line`.
+    pub fn entry_for_line(&self, line: &str) -> Option<&DirEntry> {
+        self.entries
+            .iter()
+            .find(|entry| render_entry_line(entry) == line)
     }
 }

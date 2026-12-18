@@ -328,7 +328,7 @@ ENV_CMD=(env -u DISPLAY -u WAYLAND_DISPLAY -u SSH_CONNECTION -u SSH_CLIENT -u SS
     LANG="${QA_LANG:-C.UTF-8}"
     LC_ALL="${QA_LANG:-C.UTF-8}"
     TERM=xterm-256color
-    SHELL="${SHELL:-/bin/sh}")
+    SHELL="/bin/sh")
 ORIG_HOME="${HOME:-}"
 if [ -z "${CARGO_HOME:-}" ] && [ -n "$ORIG_HOME" ] && [ -d "$ORIG_HOME/.cargo" ]; then
     CARGO_HOME="$ORIG_HOME/.cargo"
@@ -358,14 +358,14 @@ for _ in $(seq 1 60); do
     sleep "$POLL_SLEEP"
 done
 
-if [ "$pane_size" = "140x40" ] && wait_screen_all 10000 "[No Name]" "NORMAL" "plain 1:1"; then
+if [ "$pane_size" = "140x40" ] && wait_screen_all 10000 "[No Name]" "NORMAL" "plain" "1:1" "100%" "UTF-8" "LF" "│"; then
     if [ -d "$QA_CONFIG/lugide" ] && [ -n "$(find "$QA_CONFIG/lugide" -type f 2>/dev/null | head -n 1)" ]; then
         fail "startup_defaults_no_config" "isolated config dir unexpectedly populated before :LugideConfigInit"
     else
         pass "startup_defaults_no_config" "140x40 isolated tmux, default UI, no config files created"
     fi
 else
-    fail "startup_defaults_no_config" "pane size=$pane_size; expected [No Name], NORMAL, plain 1:1"
+    fail "startup_defaults_no_config" "pane size=$pane_size; expected default statusline components and mode"
 fi
 
 # ---------------------------------------------------------------------------
@@ -431,7 +431,7 @@ fi
 # Syntax highlighting and language detection
 # ---------------------------------------------------------------------------
 ex_cmd "e! src/main.rs"
-if wait_screen_all 5000 " rust 1:1" "fn main" "folded_secret_marker"; then
+if wait_screen_all 5000 "rust" "1:1" "fn main" "folded_secret_marker"; then
     on_line="$(colored_screen | tr -d '\r' | grep -a 'main' | head -n1 || true)"
     on_colored=0
     if printf '%s' "$on_line" | grep -qE "$(printf '\033')\[(1;)?(35|38;5;5)m" ; then
@@ -474,7 +474,7 @@ for entry in \
     "notes.md|markdown|markdown marker"; do
     IFS='|' read -r file lang marker <<< "$entry"
     ex_cmd "e! $file"
-    if ! wait_screen_all 4000 " $lang 1:1" "$marker"; then
+    if ! wait_screen_all 4000 "$lang │" "$marker"; then
         lang_ok=0; lang_bad="$file expected language '$lang' and marker"; break
     fi
 done
@@ -493,7 +493,7 @@ for entry in \
     "config.yaml|yaml|name: lugide"; do
     IFS='|' read -r file lang marker <<< "$entry"
     ex_cmd "e! $file"
-    if ! wait_screen_all 4000 " $lang 1:1" "$marker"; then
+    if ! wait_screen_all 4000 "$lang │" "$marker"; then
         extra_ok=0; extra_bad="$file expected '$lang'"; break
     fi
 done
@@ -507,7 +507,7 @@ fi
 # Folding
 # ---------------------------------------------------------------------------
 ex_cmd "e! src/main.rs"
-if ! wait_screen_all 4000 " rust 1:1" "folded_secret_marker"; then
+if ! wait_screen_all 4000 "rust" "1:1" "folded_secret_marker"; then
     fail "fold_toggle_hide_reveal" "could not reopen Rust fold fixture"
 else
     send_lit "gg"
@@ -537,9 +537,9 @@ if wait_screen_all 2500 "lines folded" && wait_screen_absent "folded_secret_mark
             if wait_screen_all 2500 "folded_secret_marker" && wait_screen_absent "lines folded" 1000; then
                 send_lit "gg"
                 send_lit "zj"
-                if wait_screen_all 2000 " rust 4:1"; then
+                if wait_screen_all 2000 "rust" "4:1"; then
                     send_lit "zk"
-                    if wait_screen_all 2000 " rust 1:1"; then
+                    if wait_screen_all 2000 "rust" "1:1"; then
                         :
                     else
                         fold_cmds_ok=0; fold_detail="zk did not move back to line 1"
@@ -569,21 +569,78 @@ fi
 # Leader hints, keymaps overlay, conflict warning
 # ---------------------------------------------------------------------------
 send_lit " "
-if wait_screen_all 500 "<Space>" "+find" "Open directory buffer" "Message history" \
-    "Quit window" "Save file" "Show available keymaps"; then
-    send_lit "f"
-    if wait_screen_all 500 "Find files" "Find open buffers" "Find recent files" "Find directories"; then
-        send_key Escape
-        if wait_screen_absent "Find recent files" 1000; then
-            pass "leader_keyhints_popup_nested" "Space hints and nested f hints from live mappings; Esc cancels"
+if wait_screen_all 800 "NORMAL · prefix <Space>" "next keys" "+find" "Open directory buffer" \
+    "Message history" "Quit window" "Save file" "Show available keymaps"; then
+    top_line="$(screen | grep -m1 '^╭' || true)"
+    width_ok=0
+    if [ -n "$top_line" ] && [ "${#top_line}" -eq 140 ] && [ "${top_line: -1}" = "╮" ]; then
+        width_ok=1
+    fi
+    # Persistent panel: idle for >1s and it must remain visible.
+    sleep 1.4
+    if [ "$width_ok" = "1" ] && wait_screen_all 500 "NORMAL · prefix <Space>" "+find" "Esc cancels"; then
+        send_lit "f"
+        if wait_screen_all 500 "NORMAL · prefix <Space>f" "Find files" "Find open buffers" "Find recent files" "Find directories"; then
+            sleep 1.4
+            if wait_screen_all 500 "NORMAL · prefix <Space>f" "Find files"; then
+                # Continue the mapping after the pause: executes the real action.
+                send_lit "f"
+                if wait_screen_all 2500 "Find files" "> "; then
+                    send_key Escape
+                    wait_screen_absent "Find recent files" 1500 || true
+                    # Explicit Esc cancels a pending prefix without timeout help.
+                    send_lit " "
+                    wait_screen_all 800 "NORMAL · prefix <Space>" || true
+                    sleep 1.2
+                    send_key Escape
+                    if wait_screen_absent "NORMAL · prefix" 1500 && wait_screen_all 1500 "NORMAL"; then
+                        pass "leader_keyhints_bottom_panel_persistent" "full-width bottom panel stayed visible through >1s idle; nested mapping executed; Esc cancelled"
+                    else
+                        fail "leader_keyhints_bottom_panel_persistent" "Esc did not cancel pending mapping panel"
+                    fi
+                else
+                    fail "leader_keyhints_bottom_panel_persistent" "continuing <Space>ff did not open the file finder"
+                fi
+            else
+                fail "leader_keyhints_bottom_panel_persistent" "nested panel disappeared after idle timeout"
+            fi
         else
-            fail "leader_keyhints_popup_nested" "nested hints did not disappear after Esc"
+            fail "leader_keyhints_bottom_panel_persistent" "nested f hints missing expected finder descriptions"
         fi
     else
-        fail "leader_keyhints_popup_nested" "nested f hints missing expected finder descriptions"
+        fail "leader_keyhints_bottom_panel_persistent" "panel not full-width (width_ok=$width_ok) or disappeared after idle"
     fi
 else
-    fail "leader_keyhints_popup_nested" "leader Space hints missing expected built-in entries"
+    fail "leader_keyhints_bottom_panel_persistent" "leader Space hints missing expected built-in entries"
+fi
+
+send_lit " "
+if wait_screen_all 1000 "NORMAL · prefix <Space>" "+find"; then
+    tmux -L "$SOCKET" resize-window -t "$SESSION" -x 90 -y 25 >/dev/null 2>&1 || true
+    sleep 0.25
+    for _ in $(seq 1 60); do
+        s90k="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+        [ "$s90k" = "90x25" ] && break
+        sleep "$POLL_SLEEP"
+    done
+    resize_line="$(screen | grep -m1 '^╭' || true)"
+    tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+    sleep 0.25
+    for _ in $(seq 1 60); do
+        s140k="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+        [ "$s140k" = "140x40" ] && break
+        sleep "$POLL_SLEEP"
+    done
+    send_key Escape
+    wait_screen_absent "NORMAL · prefix" 1500 || true
+    if [ "$s90k" = "90x25" ] && [ "${#resize_line}" -eq 90 ] && [ "${resize_line: -1}" = "╮" ] \
+        && [ "$s140k" = "140x40" ] && wait_screen_all 1500 "NORMAL" "main.rs"; then
+        pass "keyhint_resize_layout" "active bottom panel reflowed to full 90-column width and back after resize"
+    else
+        fail "keyhint_resize_layout" "panel does not span resized width (width=${#resize_line}, s90=$s90k, s140=$s140k)"
+    fi
+else
+    fail "keyhint_resize_layout" "panel did not open for resize test"
 fi
 
 leader "?"
@@ -629,6 +686,13 @@ if wait_screen_all 4000 "[dir]" "a_rename.txt" "c_move.txt"; then
     else
         fail "directory_open_hidden_default" "hidden file visible before toggle"
     fi
+    if screen | grep -q '▸' && screen | grep -qE '[0-9]+ B' \
+        && screen | grep -qE '[r-][w-][x-][r-][w-][x-][r-][w-][x-]' \
+        && screen | grep -qE '20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}'; then
+        pass "directory_columns" "directory rows rendered icons, names, sizes, permissions, and modification times"
+    else
+        fail "directory_columns" "directory metadata columns missing from listing"
+    fi
     send_lit "."
     if wait_screen_all 3000 ".hidden_secret.txt"; then
         send_lit "."
@@ -645,7 +709,7 @@ if wait_screen_all 4000 "[dir]" "a_rename.txt" "c_move.txt"; then
     send_lit "gg"
     send_lit "jj"
     send_lit "l"
-    if wait_screen_all 3000 "src [dir]" "main.rs"; then
+    if wait_screen_all 3000 "src" "[dir]" "main.rs"; then
         send_lit "h"
         if wait_screen_all 3000 "a_rename.txt" "c_move.txt" "[dir]"; then
             pass "directory_navigation_l_h" "l entered src/, h returned to parent root"
@@ -685,6 +749,19 @@ if wait_screen_all 4000 "[dir]" "a_rename.txt" "c_move.txt"; then
     if ! grep -q "\[dir\]" <<< "$(screen)"; then
         fail "directory_create" "not in directory buffer after create apply"
     fi
+
+    # Create a directory by adding a new entry ending in '/'.
+    send_lit "G"
+    send_lit "a"
+    send_lit "created_dir_qa/"
+    send_key Escape
+    ex_cmd "w"
+    if wait_file_exists "$WORKSPACE/created_dir_qa" 4000 && [ -d "$WORKSPACE/created_dir_qa" ]; then
+        pass "directory_create_dir" "new listing line ending in / created a directory with :w"
+    else
+        fail "directory_create_dir" "created_dir_qa/ directory was not created"
+    fi
+    wait_screen_all 2000 "created_dir_qa/" || true
 
     # Rename via A, C-u, type, :w
     send_lit "/a_rename.txt"
@@ -775,6 +852,26 @@ if wait_screen_all 4000 "[dir]" "a_rename.txt" "c_move.txt"; then
         fail "directory_refresh" "R did not refresh listing"
     fi
 
+    # Discard pending edits with :e! and verify navigation guards.
+    send_lit "G"
+    send_lit "a"
+    send_lit "discard_pending_qa.txt"
+    send_key Escape
+    wait_screen_all 2000 "discard_pending_qa.txt" || true
+    send_lit "gg"
+    send_lit "l"
+    if wait_screen_all 2000 "E37:" && wait_screen_all 1000 "[dir]"; then
+        ex_cmd "e!"
+        if wait_screen_absent "discard_pending_qa.txt" 3000 && [ ! -e "$WORKSPACE/discard_pending_qa.txt" ]; then
+            pass "directory_discard_and_guard" "unsaved navigation refused with E37; :e! discarded pending edits leaving disk unchanged"
+        else
+            fail "directory_discard_and_guard" ":e! did not discard pending directory edits"
+        fi
+    else
+        fail "directory_discard_and_guard" "navigation with unsaved directory edits was not blocked with E37"
+        ex_cmd "e!"
+    fi
+
     # Esc closes directory buffer
     send_key Escape
     if wait_screen_absent "[dir]" 3000; then
@@ -785,7 +882,7 @@ if wait_screen_all 4000 "[dir]" "a_rename.txt" "c_move.txt"; then
 
     # Explicit :Directory path and q close
     ex_cmd "Directory nested"
-    if wait_screen_all 3000 "nested [dir]" "inside_nested.txt"; then
+    if wait_screen_all 3000 "nested" "[dir]" "inside_nested.txt"; then
         send_lit "q"
         if wait_screen_absent "[dir]" 3000; then
             pass "directory_explicit_path_and_q_close" ":Directory nested opened nested/, q closed"
@@ -886,7 +983,7 @@ if wait_screen_all 3000 "Find directories"; then
     send_lit "deep"
     if wait_screen_all 3000 "nested/deep"; then
         send_key Enter
-        if wait_screen_all 3000 "dir_marker.txt" "nested/deep [dir]"; then
+        if wait_screen_all 3000 "dir_marker.txt" "deep" "[dir]"; then
             send_key Escape
             wait_screen_absent "[dir]" 2500 || true
             pass "finder_directories" "<Leader>fd opened nested/deep as directory buffer"
@@ -906,7 +1003,7 @@ fi
 # Macros (verify through filesystem writes on temp macro.txt)
 # ---------------------------------------------------------------------------
 ex_cmd "e! macro.txt"
-wait_screen_all 2500 "plain 1:1" || true
+wait_screen_all 2500 "plain" "1:1" || true
 send_lit "qaiX"
 send_key Escape
 send_lit "q"
@@ -1044,16 +1141,16 @@ fi
 # Wrapping-aware navigation and resize
 # ---------------------------------------------------------------------------
 ex_cmd "e! long_line.txt"
-if wait_screen_all 4000 "plain 1:1" "long_line.txt"; then
+if wait_screen_all 4000 "plain" "1:1" "long_line.txt"; then
     send_lit "gg"
     send_lit "j"
-    if wait_screen_regex 'plain 1:[0-9]{2,}' 2000; then
+    if wait_screen_regex 'plain.*1:[0-9]{2,}' 2000; then
         send_lit "k"
-        if wait_screen_all 2000 "plain 1:1"; then
+        if wait_screen_all 2000 "plain" "1:1"; then
             send_key C-d
-            if wait_screen_regex 'plain 1:[0-9]{2,}' 2000; then
+            if wait_screen_regex 'plain.*1:[0-9]{2,}' 2000; then
                 send_key C-u
-                if wait_screen_all 2000 "plain 1:1"; then
+                if wait_screen_all 2000 "plain" "1:1"; then
                     pass "wrapping_j_and_ctrl_du" "j/k moved within wrapped logical line; Ctrl-D/U moved visual rows"
                 else
                     fail "wrapping_j_and_ctrl_du" "Ctrl-U did not return to visual row 0"
@@ -1079,7 +1176,7 @@ for _ in $(seq 1 60); do
     sleep "$POLL_SLEEP"
 done
 send_lit "gg"
-if [ "$resized_size" = "90x25" ] && wait_screen_all 3000 "plain 1:1" "long_line.txt"; then
+if [ "$resized_size" = "90x25" ] && wait_screen_all 3000 "plain" "1:1" "long_line.txt"; then
     tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
     restored_size=""
     for _ in $(seq 1 60); do
@@ -1087,7 +1184,7 @@ if [ "$resized_size" = "90x25" ] && wait_screen_all 3000 "plain 1:1" "long_line.
         [ "$restored_size" = "140x40" ] && break
         sleep "$POLL_SLEEP"
     done
-    if [ "$restored_size" = "140x40" ] && wait_screen_all 3000 "plain 1:1" "NORMAL"; then
+    if [ "$restored_size" = "140x40" ] && wait_screen_all 3000 "plain" "1:1" "NORMAL"; then
         pass "wrapping_resize" "resize 140x40 -> 90x25 -> 140x40 kept editor alive, redrawn, cursor visible at 1:1"
     else
         fail "wrapping_resize" "restore resize failed (size=$restored_size)"
@@ -1172,6 +1269,75 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Statusline default components, live updates, and narrow resizing
+# ---------------------------------------------------------------------------
+ex_cmd "e! scratch.txt"
+if wait_screen_all 3000 "alpha one" "scratch.txt" "plain" "UTF-8" "LF" "NORMAL" "│" \
+    && screen | grep -qE '[0-9]+:[0-9]+' && screen | grep -qE '[0-9]+%'; then
+    send_lit "i"
+    send_lit "X"
+    send_key Escape
+    if wait_screen_all 2000 "[+]"; then
+        send_lit "u"
+        if wait_screen_absent "[+]" 2000; then
+            ex_cmd "s/alpha/ALPHA/"
+            wait_screen_all 2000 "ALPHA one" || true
+            send_lit "u"
+            wait_screen_all 2000 "alpha one" || true
+            send_lit "/beta"
+            send_key Enter
+            if wait_screen_all 2500 "/beta [2]"; then
+                send_lit "v"
+                if wait_screen_all 2000 "VISUAL" "1L"; then
+                    send_key Escape
+                    ex_cmd "nohlsearch"
+                    if wait_screen_absent "/beta [2]" 2000; then
+                        pass "statusline_updates" "segmented default components tracked mode, modified, search count, and selection"
+                    else
+                        fail "statusline_updates" "search component did not hide after :nohlsearch"
+                    fi
+                else
+                    fail "statusline_updates" "VISUAL selection component did not appear"
+                    send_key Escape
+                fi
+            else
+                fail "statusline_updates" "search component did not show /beta [2]"
+            fi
+        else
+            fail "statusline_updates" "modified marker did not clear after undo"
+        fi
+    else
+        fail "statusline_updates" "modified marker [+] did not appear after editing"
+    fi
+else
+    fail "statusline_updates" "default segmented statusline components missing"
+fi
+
+# Narrow-terminal statusline adaptation and resize recovery.
+tmux -L "$SOCKET" resize-window -t "$SESSION" -x 60 -y 20 >/dev/null 2>&1 || true
+sleep 0.2
+narrow_ok=0
+for _ in $(seq 1 60); do
+    narrow_size="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+    [ "$narrow_size" = "60x20" ] && break
+    sleep "$POLL_SLEEP"
+done
+if [ "$narrow_size" = "60x20" ] && wait_screen_all 3000 "NORMAL" "scratch.txt"; then
+    narrow_ok=1
+fi
+tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+for _ in $(seq 1 60); do
+    restored_size="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+    [ "$restored_size" = "140x40" ] && break
+    sleep "$POLL_SLEEP"
+done
+if [ "$narrow_ok" = "1" ] && [ "$restored_size" = "140x40" ] && wait_screen_all 3000 "NORMAL" "scratch.txt" "UTF-8"; then
+    pass "statusline_narrow_resize" "statusline adapted at 60x20 and restored full components at 140x40"
+else
+    fail "statusline_narrow_resize" "narrow statusline or resize recovery failed (narrow_ok=$narrow_ok, restored=$restored_size)"
+fi
+
+# ---------------------------------------------------------------------------
 # Splits, leader q close window; buffers bnext/bprevious
 # ---------------------------------------------------------------------------
 if wait_screen_all 2000 "alpha one"; then
@@ -1213,28 +1379,174 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Terminal pty and Ctrl-\ Ctrl-N escape
+# Native floating terminal: Ctrl-\ toggle, process preservation, geometry, exit
 # ---------------------------------------------------------------------------
+toggle_float_term() { send_lit "$(printf '\034')"; sleep 0.35; }
+
 if wait_screen_all 2000 "alpha one"; then
-    ex_cmd "terminal echo terminal_probe_ok; sleep 20"
-    if wait_screen_all 5000 "terminal_probe_ok" "TERMINAL"; then
-        send_lit "$(printf '\034')"
-        send_key C-n
-        if wait_screen_all 3000 "NORMAL" && wait_screen_all 1500 "terminal_probe_ok"; then
-            ex_cmd "q"
-            if wait_screen_absent "terminal_probe_ok" 3000 && wait_screen_all 3000 "alpha one"; then
-                pass "terminal_pty_and_escape" "terminal ran command; Ctrl-\\ Ctrl-N returned to Normal; :q closed terminal"
+    toggle_float_term
+    if wait_screen_all 4000 "Terminal 1" "TERMINAL" "process stays alive"; then
+        pass "terminal_float_open_normal" "Ctrl-\\ in Normal mode opened centered floating terminal panel"
+        send_lit "export LU_FLOAT_MARK=alive; echo \$\$ > $QA_TMP/float_pid1"
+        send_key Enter
+        wait_file_exists "$QA_TMP/float_pid1" 3000 || true
+        send_lit "echo FLOAT_STATE_\$LU_FLOAT_MARK"
+        send_key Enter
+        if wait_screen_all 3000 "FLOAT_STATE_alive"; then
+            pass "terminal_float_shell_io" "interactive shell input and output worked in floating panel"
+        else
+            fail "terminal_float_shell_io" "shell variable/output missing in floating panel"
+        fi
+        # Hide from Terminal mode; process and state must survive.
+        toggle_float_term
+        if wait_screen_absent "process stays alive" 2500 && wait_screen_all 2500 "NORMAL" "alpha one"; then
+            pass "terminal_float_hide_from_terminal_mode" "Ctrl-\\ in Terminal mode hid panel and returned to Normal"
+            toggle_float_term
+            if wait_screen_all 2500 "Terminal 1" "process stays alive" "FLOAT_STATE_alive"; then
+                pass "terminal_float_reopen_preserves_state" "reopened same floating panel with prior shell output intact"
+                send_lit "echo \$\$ > $QA_TMP/float_pid2"
+                send_key Enter
+                wait_file_exists "$QA_TMP/float_pid2" 3000 || true
+                pid1="$(cat "$QA_TMP/float_pid1" 2>/dev/null || true)"
+                pid2="$(cat "$QA_TMP/float_pid2" 2>/dev/null || true)"
+                # Repeated toggles must not spawn duplicate shells.
+                toggle_float_term
+                toggle_float_term
+                toggle_float_term
+                toggle_float_term
+                toggle_float_term
+                toggle_float_term
+                if wait_screen_all 2500 "Terminal 1" "process stays alive" && [ -n "$pid1" ] && [ "$pid1" = "$pid2" ]; then
+                    send_lit "echo \$\$ > $QA_TMP/float_pid3"
+                    send_key Enter
+                    wait_file_exists "$QA_TMP/float_pid3" 3000 || true
+                    pid3="$(cat "$QA_TMP/float_pid3" 2>/dev/null || true)"
+                    pane_pid="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_pid}' 2>/dev/null || true)"
+                    lugide_pid="$(pgrep -P "$pane_pid" -x lugide 2>/dev/null | head -n1 || true)"
+                    child_ok=1
+                    if [ -n "$lugide_pid" ] && command -v pgrep >/dev/null 2>&1; then
+                        shell_count="$(pgrep -P "$lugide_pid" 2>/dev/null | wc -l | tr -d ' ')"
+                        [ "$shell_count" -le 1 ] || child_ok=0
+                    fi
+                    if [ "$pid1" = "$pid3" ] && [ "$child_ok" = "1" ]; then
+                        pass "terminal_float_same_process" "repeated toggles reopened the same shell pid without spawning duplicates"
+                    else
+                        fail "terminal_float_same_process" "shell pid changed ($pid1 -> $pid3) or duplicate children found"
+                    fi
+                else
+                    fail "terminal_float_same_process" "panel did not reopen after repeated toggles or pid1/pid2 unavailable"
+                fi
+                # PTY geometry follows terminal resize and recovers on restore.
+                send_lit "stty size > $QA_TMP/float_size1"
+                send_key Enter
+                wait_file_exists "$QA_TMP/float_size1" 3000 || true
+                size1="$(cat "$QA_TMP/float_size1" 2>/dev/null || true)"
+                tmux -L "$SOCKET" resize-window -t "$SESSION" -x 90 -y 25 >/dev/null 2>&1 || true
+                sleep 0.25
+                for _ in $(seq 1 60); do
+                    s90="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+                    [ "$s90" = "90x25" ] && break
+                    sleep "$POLL_SLEEP"
+                done
+                send_lit "stty size > $QA_TMP/float_size2"
+                send_key Enter
+                wait_file_exists "$QA_TMP/float_size2" 3000 || true
+                size2="$(cat "$QA_TMP/float_size2" 2>/dev/null || true)"
+                tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+                sleep 0.25
+                for _ in $(seq 1 60); do
+                    s140="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+                    [ "$s140" = "140x40" ] && break
+                    sleep "$POLL_SLEEP"
+                done
+                send_lit "stty size > $QA_TMP/float_size3"
+                send_key Enter
+                wait_file_exists "$QA_TMP/float_size3" 3000 || true
+                size3="$(cat "$QA_TMP/float_size3" 2>/dev/null || true)"
+                if [ "$size1" = "24 96" ] && [ "$size2" = "13 61" ] && [ "$size3" = "24 96" ]; then
+                    pass "terminal_float_resize_geometry" "floating PTY geometry followed resize 140x40 -> 90x25 -> 140x40 ($size1 / $size2 / $size3)"
+                else
+                    fail "terminal_float_resize_geometry" "unexpected stty sizes: '$size1' '$size2' '$size3' (expected 24 96 / 13 61 / 24 96)"
+                fi
+                # Process exit is distinct from hiding: exited panel remains,
+                # Ctrl-\ hides, reopening restarts with a new pid.
+                send_lit "exit"
+                send_key Enter
+                if wait_screen_all 4000 "again restarts" "NORMAL"; then
+                    toggle_float_term
+                    if wait_screen_absent "again restarts" 2500; then
+                        toggle_float_term
+                        if wait_screen_all 4000 "Terminal 1" "process stays alive"; then
+                            send_lit "echo \$\$ > $QA_TMP/float_pid4"
+                            send_key Enter
+                            wait_file_exists "$QA_TMP/float_pid4" 4000 || true
+                            pid4="$(cat "$QA_TMP/float_pid4" 2>/dev/null || true)"
+                            if [ -n "$pid4" ] && [ "$pid4" != "$pid1" ]; then
+                                pass "terminal_float_exit_restart" "exited panel stayed visible; hiding then reopening restarted a fresh shell"
+                            else
+                                fail "terminal_float_exit_restart" "reopening exited terminal did not restart (pid4='$pid4', pid1='$pid1')"
+                            fi
+                        else
+                            fail "terminal_float_exit_restart" "reopened exited terminal did not show running panel"
+                        fi
+                    else
+                        fail "terminal_float_exit_restart" "exited panel did not hide"
+                    fi
+                else
+                    fail "terminal_float_exit_restart" "shell exit did not leave exited panel/Normal mode"
+                fi
+                # Close is separate from hide: hide, then :TerminalClose kills.
+                if wait_screen_all 2000 "process stays alive"; then
+                    toggle_float_term
+                fi
+                ex_cmd "TerminalClose"
+                if wait_screen_absent "process stays alive" 3000 && wait_screen_all 3000 "NORMAL" "alpha one"; then
+                    pass "terminal_float_close_separate" "hiding preserved process; :TerminalClose terminated and removed panel"
+                else
+                    fail "terminal_float_close_separate" ":TerminalClose did not close the floating terminal"
+                fi
             else
-                fail "terminal_pty_and_escape" ":q did not close terminal split/kill session"
+                fail "terminal_float_reopen_preserves_state" "reopen lost shell output or panel state"
+                fail "terminal_float_same_process" "skipped: reopen failed"
+                fail "terminal_float_resize_geometry" "skipped: reopen failed"
+                fail "terminal_float_exit_restart" "skipped: reopen failed"
+                fail "terminal_float_close_separate" "skipped: reopen failed"
             fi
         else
-            fail "terminal_pty_and_escape" "Ctrl-\\ Ctrl-N did not return to Normal mode"
+            fail "terminal_float_hide_from_terminal_mode" "Ctrl-\\ did not hide panel while focused"
+            fail "terminal_float_reopen_preserves_state" "skipped: hide failed"
+            fail "terminal_float_same_process" "skipped: hide failed"
+            fail "terminal_float_resize_geometry" "skipped: hide failed"
+            fail "terminal_float_exit_restart" "skipped: hide failed"
+            fail "terminal_float_close_separate" "skipped: hide failed"
         fi
     else
-        fail "terminal_pty_and_escape" "terminal did not show command output and TERMINAL mode"
+        fail "terminal_float_open_normal" "Ctrl-\\ in Normal mode did not show floating terminal panel"
+        fail "terminal_float_shell_io" "skipped: panel did not open"
+        fail "terminal_float_hide_from_terminal_mode" "skipped: panel did not open"
+        fail "terminal_float_reopen_preserves_state" "skipped: panel did not open"
+        fail "terminal_float_same_process" "skipped: panel did not open"
+        fail "terminal_float_resize_geometry" "skipped: panel did not open"
+        fail "terminal_float_exit_restart" "skipped: panel did not open"
+        fail "terminal_float_close_separate" "skipped: panel did not open"
+    fi
+
+    # :terminal [cmd] opens the same floating layout; command output is real.
+    ex_cmd "terminal echo floating_cmd_ok; sleep 20"
+    if wait_screen_all 5000 "floating_cmd_ok" "Terminal 1" "TERMINAL" "process stays alive"; then
+        toggle_float_term
+        wait_screen_absent "process stays alive" 2500 || true
+        ex_cmd "TerminalClose"
+        if wait_screen_absent "process stays alive" 3000 && wait_screen_all 2500 "alpha one"; then
+            pass "terminal_ex_command_floating" ":terminal [cmd] opened a floating command terminal and :TerminalClose closed it"
+        else
+            fail "terminal_ex_command_floating" ":TerminalClose did not close :terminal panel"
+        fi
+    else
+        fail "terminal_ex_command_floating" ":terminal did not open floating panel with command output"
     fi
 else
-    fail "terminal_pty_and_escape" "scratch not active before terminal test"
+    fail "terminal_float_open_normal" "scratch not active before floating terminal test"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1256,13 +1568,39 @@ fi
 
 if [ "${QA_SKIP_CONFIG_REBUILD:-0}" = "1" ]; then
     skip "config_rebuild" "QA_SKIP_CONFIG_REBUILD=1"
+    skip "config_statusline_customization" "QA_SKIP_CONFIG_REBUILD=1"
+    skip "config_mapping_hint_dispatch" "QA_SKIP_CONFIG_REBUILD=1"
 else
+    # Customize the isolated Rust configuration project to verify overrides
+    # for statusline and a nested config mapping.
+    sed -i '/Ok(())/i\    config.noremap(Mode::Normal, "<Leader>z", Action::Messages);' "$QA_CONFIG/lugide/config/src/main.rs"
+    sed -i '/Ok(())/i\    config.statusline().separator(" | ").accent("magenta").disable("path").disable("encoding").add_custom("custom", "WORK", StatuslineSection::Right);' "$QA_CONFIG/lugide/config/src/main.rs"
     ex_cmd "LugideRebuild"
     if wait_screen_all 90000 "configuration applied" \
         && [ -f "$QA_CACHE/lugide/config-build/config-snapshot.json" ]; then
-        pass "config_rebuild" ":LugideRebuild compiled starter project and committed snapshot"
+        pass "config_rebuild" ":LugideRebuild compiled Rust config customization and committed snapshot"
+        if wait_screen_all 3000 " | " "WORK" "NORMAL" && [ "$(screen | grep -c 'UTF-8')" = "0" ]; then
+            pass "config_statusline_customization" ".rs configuration customized statusline separator, color, disabled components, and custom component"
+        else
+            fail "config_statusline_customization" "custom statusline separator/WORK/disabled encoding not observed"
+        fi
+        send_lit " "
+        if wait_screen_all 1500 "NORMAL · prefix <Space>" "Messages"; then
+            send_lit "z"
+            if wait_screen_all 3000 "j/k scroll" "Messages"; then
+                send_key Escape
+                wait_screen_absent "j/k scroll" 1500 || true
+                pass "config_mapping_hint_dispatch" ".rs mapping appeared in live keyhint panel and executed its action"
+            else
+                fail "config_mapping_hint_dispatch" "config mapping did not execute after continuing prefix"
+            fi
+        else
+            fail "config_mapping_hint_dispatch" ".rs mapping did not appear in dynamic keyhint panel"
+        fi
     else
         fail "config_rebuild" "configuration rebuild did not report success (set QA_SKIP_CONFIG_REBUILD=1 to skip)"
+        fail "config_statusline_customization" "skipped: config rebuild failed"
+        fail "config_mapping_hint_dispatch" "skipped: config rebuild failed"
         send_key Escape
     fi
 fi

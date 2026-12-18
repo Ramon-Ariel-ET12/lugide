@@ -398,6 +398,8 @@ pub enum ConfigError {
         /// Explanation of the problem.
         reason: String,
     },
+    /// Invalid statusline configuration.
+    InvalidStatusline(String),
     /// Failed to write the snapshot to stdout.
     Output(String),
     /// Multiple configuration errors collected together.
@@ -438,6 +440,9 @@ impl fmt::Display for ConfigError {
             }
             ConfigError::InvalidLeader { value, reason } => {
                 write!(formatter, "invalid leader '{value}': {reason}")
+            }
+            ConfigError::InvalidStatusline(reason) => {
+                write!(formatter, "invalid statusline configuration: {reason}")
             }
             ConfigError::Output(message) => {
                 write!(
@@ -1024,6 +1029,459 @@ struct MappingEntry {
     recursive: bool,
 }
 
+/// Section of the statusline a component is rendered in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatuslineSection {
+    Left,
+    Center,
+    Right,
+}
+
+impl StatuslineSection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// Display conditions for a statusline component. All set conditions must hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatuslineCondition {
+    modes: Vec<Mode>,
+    buffer_kinds: Vec<String>,
+    only_if_modified: bool,
+    only_if_readonly: bool,
+    only_if_search_active: bool,
+    only_if_selection: bool,
+}
+
+impl StatuslineCondition {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mode(&mut self, mode: Mode) -> &mut Self {
+        if !self.modes.contains(&mode) {
+            self.modes.push(mode);
+        }
+        self
+    }
+
+    pub fn buffer_kind(&mut self, kind: impl Into<String>) -> &mut Self {
+        let kind = kind.into();
+        if !self.buffer_kinds.contains(&kind) {
+            self.buffer_kinds.push(kind);
+        }
+        self
+    }
+
+    pub fn only_if_modified(&mut self) -> &mut Self {
+        self.only_if_modified = true;
+        self
+    }
+
+    pub fn only_if_readonly(&mut self) -> &mut Self {
+        self.only_if_readonly = true;
+        self
+    }
+
+    pub fn only_if_search_active(&mut self) -> &mut Self {
+        self.only_if_search_active = true;
+        self
+    }
+
+    pub fn only_if_selection(&mut self) -> &mut Self {
+        self.only_if_selection = true;
+        self
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"modes\":[");
+        for (index, mode) in self.modes.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            push_json_string(output, mode.as_str());
+        }
+        output.push_str("],\"buffer_kinds\":[");
+        for (index, kind) in self.buffer_kinds.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            push_json_string(output, kind);
+        }
+        output.push_str("],\"only_if_modified\":");
+        output.push_str(bool_text(self.only_if_modified));
+        output.push_str(",\"only_if_readonly\":");
+        output.push_str(bool_text(self.only_if_readonly));
+        output.push_str(",\"only_if_search_active\":");
+        output.push_str(bool_text(self.only_if_search_active));
+        output.push_str(",\"only_if_selection\":");
+        output.push_str(bool_text(self.only_if_selection));
+        output.push('}');
+    }
+}
+
+/// One statusline component override or custom literal component.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatuslineComponent {
+    id: String,
+    enabled: bool,
+    section: StatuslineSection,
+    icon: Option<String>,
+    condition: StatuslineCondition,
+    custom_text: Option<String>,
+}
+
+impl StatuslineComponent {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            enabled: true,
+            section: StatuslineSection::Left,
+            icon: None,
+            condition: StatuslineCondition::default(),
+            custom_text: None,
+        }
+    }
+
+    pub fn enabled(mut self, value: bool) -> Self {
+        self.enabled = value;
+        self
+    }
+
+    pub fn section(mut self, section: StatuslineSection) -> Self {
+        self.section = section;
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    pub fn condition(mut self, condition: StatuslineCondition) -> Self {
+        self.condition = condition;
+        self
+    }
+
+    pub fn custom_text(mut self, text: impl Into<String>) -> Self {
+        self.custom_text = Some(text.into());
+        self
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"id\":");
+        push_json_string(output, &self.id);
+        output.push_str(",\"enabled\":");
+        output.push_str(bool_text(self.enabled));
+        output.push_str(",\"section\":");
+        push_json_string(output, self.section.as_str());
+        output.push_str(",\"icon\":");
+        match &self.icon {
+            Some(icon) => push_json_string(output, icon),
+            None => output.push_str("null"),
+        }
+        output.push_str(",\"condition\":");
+        self.condition.write_json(output);
+        output.push_str(",\"custom_text\":");
+        match &self.custom_text {
+            Some(text) => push_json_string(output, text),
+            None => output.push_str("null"),
+        }
+        output.push('}');
+    }
+}
+
+/// Builder for statusline appearance, layout and components.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatuslineBuilder {
+    enabled: bool,
+    component_separator: String,
+    section_gap: String,
+    accent: String,
+    muted: String,
+    mode_colors: bool,
+    inactive_dim: bool,
+    components: Vec<StatuslineComponent>,
+}
+
+impl Default for StatuslineBuilder {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            component_separator: " │ ".to_string(),
+            section_gap: "  ".to_string(),
+            accent: "cyan".to_string(),
+            muted: "darkgray".to_string(),
+            mode_colors: true,
+            inactive_dim: true,
+            components: default_statusline_components(),
+        }
+    }
+}
+
+fn default_statusline_components() -> Vec<StatuslineComponent> {
+    use StatuslineSection::{Center, Left, Right};
+    let mut components = vec![
+        StatuslineComponent::new("mode").section(Left),
+        StatuslineComponent::new("filename").section(Left),
+        StatuslineComponent::new("path").section(Left),
+        StatuslineComponent::new("modified").section(Left),
+        StatuslineComponent::new("readonly").section(Left),
+        StatuslineComponent::new("directory").section(Left),
+        StatuslineComponent::new("terminal").section(Left),
+        StatuslineComponent::new("search").section(Center),
+        StatuslineComponent::new("selection").section(Center),
+        StatuslineComponent::new("filetype").section(Right),
+        StatuslineComponent::new("position").section(Right),
+        StatuslineComponent::new("progress").section(Right),
+        StatuslineComponent::new("encoding").section(Right),
+        StatuslineComponent::new("line_ending").section(Right),
+    ];
+    for component in &mut components {
+        match component.id.as_str() {
+            "modified" => component.condition.only_if_modified = true,
+            "readonly" => component.condition.only_if_readonly = true,
+            "directory" => component
+                .condition
+                .buffer_kinds
+                .push("directory".to_string()),
+            "terminal" => component
+                .condition
+                .buffer_kinds
+                .push("terminal".to_string()),
+            "search" => component.condition.only_if_search_active = true,
+            "selection" => component.condition.only_if_selection = true,
+            _ => {}
+        }
+    }
+    components
+}
+
+impl StatuslineBuilder {
+    pub fn enabled(&mut self, enabled: bool) -> &mut Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn separator(&mut self, separator: impl Into<String>) -> &mut Self {
+        self.component_separator = separator.into();
+        self
+    }
+
+    pub fn section_gap(&mut self, gap: impl Into<String>) -> &mut Self {
+        self.section_gap = gap.into();
+        self
+    }
+
+    pub fn accent(&mut self, color: impl Into<String>) -> &mut Self {
+        self.accent = color.into();
+        self
+    }
+
+    pub fn muted(&mut self, color: impl Into<String>) -> &mut Self {
+        self.muted = color.into();
+        self
+    }
+
+    pub fn mode_colors(&mut self, enabled: bool) -> &mut Self {
+        self.mode_colors = enabled;
+        self
+    }
+
+    pub fn inactive_dim(&mut self, enabled: bool) -> &mut Self {
+        self.inactive_dim = enabled;
+        self
+    }
+
+    /// Add or replace a component by id.
+    pub fn component(&mut self, component: StatuslineComponent) -> &mut Self {
+        if let Some(existing) = self
+            .components
+            .iter_mut()
+            .find(|existing| existing.id == component.id)
+        {
+            *existing = component;
+        } else {
+            self.components.push(component);
+        }
+        self
+    }
+
+    pub fn remove_component(&mut self, id: &str) -> &mut Self {
+        self.components.retain(|component| component.id != id);
+        self
+    }
+
+    pub fn disable(&mut self, id: &str) -> &mut Self {
+        if let Some(component) = self.components.iter_mut().find(|c| c.id == id) {
+            component.enabled = false;
+        }
+        self
+    }
+
+    pub fn enable(&mut self, id: &str) -> &mut Self {
+        if let Some(component) = self.components.iter_mut().find(|c| c.id == id) {
+            component.enabled = true;
+        }
+        self
+    }
+
+    /// Reorder components: listed ids first in the given order, remaining keep
+    /// their relative order.
+    pub fn order(&mut self, ids: &[&str]) -> &mut Self {
+        let mut ordered = Vec::with_capacity(self.components.len());
+        for id in ids {
+            if let Some(component) = self.components.iter().find(|c| c.id == *id) {
+                if !ordered
+                    .iter()
+                    .any(|c: &StatuslineComponent| c.id == component.id)
+                {
+                    ordered.push(component.clone());
+                }
+            }
+        }
+        for component in &self.components {
+            if !ordered.iter().any(|c| c.id == component.id) {
+                ordered.push(component.clone());
+            }
+        }
+        self.components = ordered;
+        self
+    }
+
+    pub fn add_custom(
+        &mut self,
+        id: impl Into<String>,
+        text: impl Into<String>,
+        section: StatuslineSection,
+    ) -> &mut Self {
+        self.component(
+            StatuslineComponent::new(id)
+                .section(section)
+                .custom_text(text),
+        )
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !valid_statusline_color(&self.accent) {
+            return Err(format!("invalid accent color '{}'", self.accent));
+        }
+        if !valid_statusline_color(&self.muted) {
+            return Err(format!("invalid muted color '{}'", self.muted));
+        }
+        if self.component_separator.chars().count() > 16 {
+            return Err("separator is too long (max 16 characters)".to_string());
+        }
+        if self.section_gap.chars().count() > 32 {
+            return Err("section_gap is too long (max 32 characters)".to_string());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for component in &self.components {
+            if component.id.trim().is_empty() {
+                return Err("component id must not be empty".to_string());
+            }
+            if !seen.insert(component.id.as_str()) {
+                return Err(format!("duplicate component id '{}'", component.id));
+            }
+            if !is_builtin_statusline_component(&component.id) && component.custom_text.is_none() {
+                return Err(format!(
+                    "component '{}' is not built in and has no custom_text",
+                    component.id
+                ));
+            }
+            for kind in &component.condition.buffer_kinds {
+                if !matches!(kind.as_str(), "file" | "unnamed" | "directory" | "terminal") {
+                    return Err(format!(
+                        "component '{}': invalid buffer kind condition '{kind}'",
+                        component.id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"enabled\":");
+        output.push_str(bool_text(self.enabled));
+        output.push_str(",\"component_separator\":");
+        push_json_string(output, &self.component_separator);
+        output.push_str(",\"section_gap\":");
+        push_json_string(output, &self.section_gap);
+        output.push_str(",\"theme\":{\"accent\":");
+        push_json_string(output, &self.accent);
+        output.push_str(",\"muted\":");
+        push_json_string(output, &self.muted);
+        output.push_str(",\"mode_colors\":");
+        output.push_str(bool_text(self.mode_colors));
+        output.push_str(",\"inactive_dim\":");
+        output.push_str(bool_text(self.inactive_dim));
+        output.push_str("},\"components\":[");
+        for (index, component) in self.components.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            component.write_json(output);
+        }
+        output.push_str("]}");
+    }
+}
+
+fn is_builtin_statusline_component(id: &str) -> bool {
+    matches!(
+        id,
+        "mode"
+            | "filename"
+            | "path"
+            | "modified"
+            | "readonly"
+            | "directory"
+            | "terminal"
+            | "search"
+            | "selection"
+            | "filetype"
+            | "position"
+            | "progress"
+            | "encoding"
+            | "line_ending"
+    )
+}
+
+fn valid_statusline_color(value: &str) -> bool {
+    let normalized = value.trim().to_ascii_lowercase();
+    if let Some(hex) = normalized.strip_prefix('#') {
+        return hex.len() == 6 && hex.chars().all(|ch| ch.is_ascii_hexdigit());
+    }
+    matches!(
+        normalized.as_str(),
+        "reset"
+            | "default"
+            | "black"
+            | "red"
+            | "green"
+            | "yellow"
+            | "blue"
+            | "magenta"
+            | "cyan"
+            | "gray"
+            | "grey"
+            | "darkgray"
+            | "dark gray"
+            | "lightred"
+            | "lightgreen"
+            | "lightyellow"
+            | "lightblue"
+            | "lightmagenta"
+            | "lightcyan"
+            | "white"
+    )
+}
+
 /// Builder for a Lugide configuration snapshot.
 #[derive(Clone, Debug)]
 pub struct ConfigBuilder {
@@ -1034,6 +1492,7 @@ pub struct ConfigBuilder {
     buffer_options: LocalOptionsBuilder,
     window_options: LocalOptionsBuilder,
     mappings: Vec<MappingEntry>,
+    statusline: StatuslineBuilder,
     errors: Vec<ConfigError>,
 }
 
@@ -1054,6 +1513,7 @@ impl ConfigBuilder {
             buffer_options: LocalOptionsBuilder::default(),
             window_options: LocalOptionsBuilder::default(),
             mappings: Vec::new(),
+            statusline: StatuslineBuilder::default(),
             errors: Vec::new(),
         }
     }
@@ -1099,6 +1559,11 @@ impl ConfigBuilder {
     /// Access the window-local default overrides builder.
     pub fn window_options(&mut self) -> &mut LocalOptionsBuilder {
         &mut self.window_options
+    }
+
+    /// Access the built-in statusline customization builder.
+    pub fn statusline(&mut self) -> &mut StatuslineBuilder {
+        &mut self.statusline
     }
 
     /// Add a recursive mapping for `mode`.
@@ -1199,6 +1664,9 @@ impl ConfigBuilder {
         if let Err(error) = self.window_options.validate() {
             errors.push(error);
         }
+        if let Err(reason) = self.statusline.validate() {
+            errors.push(ConfigError::InvalidStatusline(reason));
+        }
         errors
     }
 
@@ -1236,7 +1704,9 @@ impl ConfigBuilder {
             output.push_str(bool_text(mapping.recursive));
             output.push('}');
         }
-        output.push_str("]}");
+        output.push_str("],\"statusline\":");
+        self.statusline.write_json(&mut output);
+        output.push('}');
         output
     }
 }
@@ -1348,7 +1818,8 @@ pub fn run(
 pub mod prelude {
     pub use crate::{
         api_version, run, Action, ConfigBuilder, ConfigError, Key, KeySequence,
-        LocalOptionsBuilder, Mode, OptionsBuilder, CONFIG_API_VERSION, SUPPORTED_API_VERSION,
+        LocalOptionsBuilder, Mode, OptionsBuilder, StatuslineBuilder, StatuslineComponent,
+        StatuslineCondition, StatuslineSection, CONFIG_API_VERSION, SUPPORTED_API_VERSION,
     };
 }
 
@@ -1370,6 +1841,52 @@ mod tests {
         assert!(snapshot.contains("\"foldenable\":true"));
         assert!(snapshot.contains("\"showmatch\":true"));
         assert!(snapshot.contains("\"keyhint\":true"));
+        assert!(snapshot.contains("\"statusline\":{\"enabled\":true"));
+        for id in ["mode", "filename", "filetype", "position", "progress"] {
+            assert!(snapshot.contains(&format!("\"id\":\"{id}\"")));
+        }
+    }
+
+    #[test]
+    fn statusline_builder_customizes_components_sections_conditions_and_style() {
+        let mut builder = ConfigBuilder::new();
+        let mut condition = StatuslineCondition::new();
+        condition
+            .mode(Mode::Normal)
+            .buffer_kind("file")
+            .only_if_modified();
+        builder
+            .statusline()
+            .separator(" | ")
+            .section_gap("   ")
+            .accent("#ff8800")
+            .muted("gray")
+            .mode_colors(false)
+            .disable("path")
+            .order(&["mode", "directory", "filename"])
+            .component(
+                StatuslineComponent::new("custom")
+                    .section(StatuslineSection::Right)
+                    .icon("*")
+                    .custom_text("work")
+                    .condition(condition),
+            );
+        assert!(builder.validate().is_ok());
+        let snapshot = builder.snapshot_json();
+        assert!(snapshot.contains("\"component_separator\":\" | \""));
+        assert!(snapshot.contains("\"accent\":\"#ff8800\""));
+        assert!(snapshot.contains("\"mode_colors\":false"));
+        assert!(snapshot.contains("\"id\":\"path\",\"enabled\":false"));
+        assert!(snapshot.contains("\"id\":\"custom\""));
+        assert!(snapshot.contains("\"custom_text\":\"work\""));
+        assert!(snapshot.contains("\"only_if_modified\":true"));
+        // Invalid colors and custom components without text are rejected.
+        builder.statusline().accent("not-a-color");
+        assert!(builder.validate().is_err());
+        let mut bad = ConfigBuilder::new();
+        bad.statusline()
+            .component(StatuslineComponent::new("missing"));
+        assert!(bad.validate().is_err());
     }
 
     #[test]

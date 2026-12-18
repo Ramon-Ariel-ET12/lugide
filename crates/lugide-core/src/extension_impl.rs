@@ -82,6 +82,12 @@ impl Editor {
         } else {
             self.cwd.join(path)
         };
+        if self.active_buffer().is_directory() && self.active_buffer().is_modified() {
+            return Err(
+                "E37: No write since last change before leaving directory buffer (use :w to apply or :e! to discard)"
+                    .to_string(),
+            );
+        }
         if resolved.is_dir() {
             self.open_directory_in_current(&resolved, false)?;
             return Ok(());
@@ -112,7 +118,11 @@ impl Editor {
         if self.buffer(id).is_none() {
             return false;
         }
-        self.switch_to_buffer(id);
+        if !self.switch_to_buffer(id) {
+            // The switch was refused (for example an unsaved directory
+            // buffer); the editor already reported the reason.
+            return true;
+        }
         if let Some(path) = self.active_buffer().path().map(Path::to_path_buf) {
             if !self.active_buffer().is_directory() {
                 self.note_recent(&path);
@@ -133,7 +143,18 @@ impl Editor {
     }
 
     pub fn on_terminal_exit(&mut self, id: TerminalId, status: Option<i32>) {
-        if self.mode == Mode::Terminal && self.current_terminal_id() == Some(id) {
+        let floating = self
+            .floating_terminals
+            .find_by_terminal_id_mut(id)
+            .map(|inst| {
+                inst.exited = true;
+            })
+            .is_some();
+        if floating {
+            if self.mode == Mode::Terminal {
+                self.set_mode(Mode::Normal);
+            }
+        } else if self.mode == Mode::Terminal && self.current_terminal_id() == Some(id) {
             self.set_mode(Mode::Normal);
         }
         let active_shows_terminal = self

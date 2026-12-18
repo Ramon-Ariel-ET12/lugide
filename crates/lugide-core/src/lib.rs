@@ -10,6 +10,7 @@ mod editing;
 mod editor;
 mod ex_impl;
 mod extension_impl;
+mod floating_terminal;
 mod help;
 mod insert;
 pub mod keyhints;
@@ -19,13 +20,19 @@ mod multicursor;
 mod normal;
 mod registers;
 mod search_state;
+mod statusline;
 mod visual;
 mod window;
 mod wrap_nav;
 
 pub use buffer::Buffer;
 pub use editor::Editor;
+pub use floating_terminal::{
+    FloatingTerminalInstance, FloatingTerminalManager, FloatingTerminalView,
+    DEFAULT_FLOATING_TERMINAL_INSTANCE,
+};
 pub use messages::{MessageEntry, MessageHistory};
+pub use statusline::{StatuslineBufferKind, StatuslineModel};
 pub use window::Window;
 
 pub type BufferId = usize;
@@ -83,6 +90,15 @@ impl Mode {
 pub enum FileFormat {
     Lf,
     CrLf,
+}
+
+impl FileFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::CrLf => "CRLF",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +176,12 @@ pub enum EditorAction {
         id: TerminalId,
         command: Option<String>,
         cwd: PathBuf,
+    },
+    OpenFloatingTerminal {
+        id: TerminalId,
+        command: Option<String>,
+        cwd: PathBuf,
+        restart: bool,
     },
     CloseTerminal(TerminalId),
     TerminalInput {

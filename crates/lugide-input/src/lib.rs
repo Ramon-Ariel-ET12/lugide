@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -241,7 +241,6 @@ pub struct MappingEngine {
     timeout_ms: u64,
     pending: Vec<KeyEvent>,
     pending_mode: Option<MapMode>,
-    pending_deadline: Option<Instant>,
 }
 
 impl Default for MappingEngine {
@@ -252,7 +251,6 @@ impl Default for MappingEngine {
             timeout_ms: 1000,
             pending: Vec::new(),
             pending_mode: None,
-            pending_deadline: None,
         }
     }
 }
@@ -261,8 +259,11 @@ impl Default for MappingEngine {
 pub enum Resolution {
     /// No mapping and no pending prefix; the caller should handle the key directly.
     Unmatched,
-    /// More keys are required to decide (prefix of a mapping); wait for more input or timeout.
+    /// More keys are required to decide (prefix of a mapping). Pending
+    /// sequences never expire on an inactivity timer.
     Pending,
+    /// The pending sequence was explicitly cancelled (for example with Esc).
+    Cancelled,
     /// Resolved key events to feed to the editor/terminal, in order.
     Emit(Vec<KeyEvent>),
 }
@@ -272,6 +273,8 @@ impl MappingEngine {
         Self::default()
     }
 
+    /// Retained for compatibility with existing configuration snapshots.
+    /// Pending mapping prefixes are deterministic and never expire by time.
     pub fn set_timeout_ms(&mut self, ms: u64) {
         self.timeout_ms = ms;
     }
@@ -415,36 +418,21 @@ impl MappingEngine {
             .any(|m| m.mode == mode && m.lhs.len() > prefix.len() && m.lhs.starts_with(prefix))
     }
 
-    fn set_pending(&mut self, mode: MapMode, keys: Vec<KeyEvent>, now: Instant) {
+    fn set_pending(&mut self, mode: MapMode, keys: Vec<KeyEvent>, _now: Instant) {
         self.pending = keys;
         self.pending_mode = Some(mode);
-        let deadline = now.checked_add(Duration::from_millis(self.timeout_ms));
-        self.pending_deadline = Some(deadline.unwrap_or(now));
-    }
-
-    fn pending_expired(&self, now: Instant) -> bool {
-        if self.pending.is_empty() {
-            return false;
-        }
-        if self.timeout_ms == 0 {
-            return true;
-        }
-        self.pending_deadline
-            .is_some_and(|deadline| now >= deadline)
     }
 
     /// Resolve one input key in the given mapping mode.
+    ///
+    /// Exact mappings dispatch immediately even if they are also prefixes of
+    /// longer mappings. A non-exact prefix waits indefinitely for more keys.
     pub fn resolve(&mut self, mode: MapMode, key: KeyEvent, now: Instant) -> Resolution {
         let mut out = Vec::new();
         let mut matched_any = false;
 
         if self.pending_mode.is_some() && self.pending_mode != Some(mode) {
             self.clear_pending();
-        }
-        if self.pending_expired(now) {
-            out.append(&mut self.pending);
-            self.pending_mode = None;
-            self.pending_deadline = None;
         }
 
         let mut queue = VecDeque::new();
@@ -464,7 +452,6 @@ impl MappingEngine {
             if let Some(mapping) = self.find_exact(mode, &candidate) {
                 self.pending.clear();
                 self.pending_mode = None;
-                self.pending_deadline = None;
                 matched_any = true;
                 if mapping.recursive {
                     // A right-hand side that enters Ex command-line mode (`:...`)
@@ -492,21 +479,21 @@ impl MappingEngine {
             }
 
             if self.has_prefix(mode, &candidate) {
-                if self.timeout_ms == 0 {
-                    self.pending.clear();
-                    self.pending_mode = None;
-                    self.pending_deadline = None;
-                    out.extend(candidate);
-                } else {
-                    self.set_pending(mode, candidate, now);
-                }
+                self.set_pending(mode, candidate, now);
                 continue;
             }
 
             if !self.pending.is_empty() {
+                let is_explicit_cancel = matches!(key.code, KeyCode::Esc)
+                    || (key.modifiers.ctrl
+                        && !key.modifiers.alt
+                        && matches!(key.code, KeyCode::Char('c' | 'C')));
+                if is_explicit_cancel {
+                    self.clear_pending();
+                    return Resolution::Cancelled;
+                }
                 let pending = std::mem::take(&mut self.pending);
                 self.pending_mode = None;
-                self.pending_deadline = None;
                 out.extend(pending);
                 queue.push_front(current);
                 continue;
@@ -527,23 +514,10 @@ impl MappingEngine {
         Resolution::Emit(out)
     }
 
-    /// Emit any buffered pending keys once the mapping timeout has expired.
-    pub fn flush_pending(&mut self, mode: MapMode, now: Instant) -> Vec<KeyEvent> {
-        if self.pending.is_empty() || self.pending_mode != Some(mode) {
-            return Vec::new();
-        }
-        let expired = self.timeout_ms == 0
-            || self
-                .pending_deadline
-                .is_some_and(|deadline| now >= deadline);
-        if expired {
-            let keys = std::mem::take(&mut self.pending);
-            self.pending_mode = None;
-            self.pending_deadline = None;
-            keys
-        } else {
-            Vec::new()
-        }
+    /// Retained for API compatibility. Pending mapping prefixes are never
+    /// flushed by an inactivity timer, so this returns no keys.
+    pub fn flush_pending(&mut self, _mode: MapMode, _now: Instant) -> Vec<KeyEvent> {
+        Vec::new()
     }
 
     /// Keys currently buffered as a pending mapping prefix.
@@ -556,20 +530,15 @@ impl MappingEngine {
         self.pending_mode
     }
 
-    /// If a pending mapping prefix is waiting for timeout, return its deadline.
+    /// Kept for API compatibility; pending mappings have no timeout deadline.
     pub fn pending_deadline(&self) -> Option<Instant> {
-        if self.pending.is_empty() {
-            None
-        } else {
-            self.pending_deadline
-        }
+        None
     }
 
     /// Discard pending mapping state (e.g. after leaving a mode).
     pub fn clear_pending(&mut self) {
         self.pending.clear();
         self.pending_mode = None;
-        self.pending_deadline = None;
     }
 }
 
@@ -798,4 +767,66 @@ pub fn format_key_event(key: &KeyEvent) -> String {
 
 pub fn format_keys(keys: &[KeyEvent]) -> String {
     keys.iter().map(format_key_event).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn keys(spec: &str) -> Vec<KeyEvent> {
+        parse_key_notation(spec, Some(KeyEvent::char(' '))).unwrap()
+    }
+
+    #[test]
+    fn pending_prefix_never_expires_and_exact_mapping_wins_deterministically() {
+        let mut engine = MappingEngine::new();
+        engine.set_timeout_ms(10);
+        engine
+            .set_mapping(MapMode::Normal, keys(" go"), keys(":echo go<CR>"), false)
+            .unwrap();
+        engine
+            .set_mapping(MapMode::Normal, keys(" gol"), keys(":echo gol<CR>"), false)
+            .unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), start),
+            Resolution::Pending
+        );
+        // Far beyond the old timeout, the prefix stays pending.
+        let later = start + Duration::from_secs(30);
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char('g'), start),
+            Resolution::Pending
+        );
+        assert!(engine.flush_pending(MapMode::Normal, later).is_empty());
+        assert_eq!(engine.pending_keys(), &keys(" g")[..]);
+        // Exact mapping ' go' commits immediately; it is also a prefix of ' gol'.
+        let resolved = engine.resolve(MapMode::Normal, KeyEvent::char('o'), later);
+        assert_eq!(resolved, Resolution::Emit(keys(":echo go<CR>")));
+        assert!(engine.pending_keys().is_empty());
+    }
+
+    #[test]
+    fn escape_cancels_pending_prefix_without_forwarding() {
+        let mut engine = MappingEngine::new();
+        engine
+            .set_mapping(MapMode::Normal, keys(" ff"), keys(":w<CR>"), false)
+            .unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), now),
+            Resolution::Pending
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Esc), now),
+            Resolution::Cancelled
+        );
+        assert!(engine.pending_keys().is_empty());
+        // Esc with no pending prefix remains a normal key.
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Esc), now),
+            Resolution::Unmatched
+        );
+    }
 }

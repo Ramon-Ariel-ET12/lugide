@@ -10,7 +10,7 @@ report an error.
 
 | Command | Description |
 |---|---|
-| `:edit[!] [file|directory]` | Open a file or editable directory buffer. Without an argument, reload the current file/directory. `!` discards changes. |
+| `:edit[!] [file|directory]` | Open a file or editable directory buffer. Without an argument, reload the current file/directory. `!` discards changes (including pending directory-buffer edits). |
 | `:write[!] [file]` | Atomically write a text buffer, or apply staged directory-buffer changes. `!` allows overwriting a different path, bypasses read-only/concurrent-change checks, and skips directory deletion confirmation when permitted. |
 | `:wq[!]` | Write/apply current buffer, then close the current window (quit if it is the last window). |
 | `:xit[!]` / `:x[!]` | Write/apply if modified, then close/quit. |
@@ -141,8 +141,11 @@ and scopes.
 - `:map` with no arguments opens a list of mappings; `:unmap` removes one;
   `:mapclear` clears mappings. Adding a mapping that duplicates or shadows an
   existing prefix emits a warning notification.
-- Multi-key mapping prefixes wait up to `timeoutlen` (milliseconds) before the
-  unmatched keys are processed normally; pending prefixes show which-key hints.
+- Multi-key mapping prefixes are deterministic: an exact mapping dispatches
+  immediately, non-exact prefixes wait indefinitely for the next key, and the
+  full-width bottom keymap panel stays visible until resolution, `Esc`
+  cancellation, or an abandoned prefix. No inactivity timeout hides it;
+  `timeoutlen` is accepted only for configuration snapshot compatibility.
 - Key notation: `<Esc>`, `<CR>`, `<Space>`, `<Tab>`, `<BS>`, `<Del>`, arrows,
   `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<F1>`..`<F12>`, `<C-x>`,
   `<S-x>`, `<A-x>`/`<M-x>`, `<Leader>`, `<lt>`, `<Bar>`.
@@ -153,7 +156,9 @@ and scopes.
 
 | Command | Description |
 |---|---|
-| `:terminal [command]` | Open an integrated PTY terminal in a horizontal split. Default runs `$SHELL`; a command string is run with `$SHELL -c`. |
+| `:terminal [command]` | Open the centered floating PTY terminal (default instance). Default runs `$SHELL`; a command string is run with `$SHELL -c`. |
+| `:TerminalToggle` | Toggle the floating terminal panel (also bound to `Ctrl-\` in Normal and Terminal mode). Hiding preserves the running process. |
+| `:TerminalClose` | Close the floating terminal panel and terminate its process separately from hiding. |
 | `:!command` | Run a shell command asynchronously. When finished, output, stderr, and exit status appear in a dismissible scrollable overlay. |
 | `:sh` | Suspend the editor UI, start an interactive `$SHELL`, and return when it exits. |
 | `:nohlsearch` / `:noh` | Clear search highlighting until the next search. |

@@ -160,6 +160,8 @@ pub struct Editor {
     pub(crate) macro_stack: Vec<char>,
     pub(crate) multicursor: crate::multicursor::MultiCursorState,
     pub(crate) recent_files: Vec<PathBuf>,
+    pub(crate) statusline_config: lugide_config::StatuslineConfig,
+    pub(crate) floating_terminals: crate::FloatingTerminalManager,
 }
 
 impl Editor {
@@ -206,6 +208,8 @@ impl Editor {
             macro_stack: Vec::new(),
             multicursor: crate::multicursor::MultiCursorState::default(),
             recent_files: Vec::new(),
+            statusline_config: lugide_config::StatuslineConfig::default(),
+            floating_terminals: crate::FloatingTerminalManager::default(),
         };
         let bid = editor.next_buffer_id;
         editor.next_buffer_id += 1;
@@ -797,6 +801,9 @@ impl Editor {
                 opts.number = false;
                 opts.relativenumber = false;
                 opts.scrolloff = 0;
+            } else if self.buffer(w.buffer).is_some_and(|b| b.is_directory()) {
+                // Directory columns are rendered one entry per row.
+                opts.wrap = false;
             }
         }
         opts
@@ -1227,13 +1234,23 @@ impl Editor {
     }
 
     pub(crate) fn terminal_ids(&self) -> Vec<TerminalId> {
-        self.buffers
+        let mut ids: Vec<TerminalId> = self
+            .buffers
             .iter()
             .filter_map(|b| b.terminal_id())
-            .collect()
+            .collect();
+        for inst in self.floating_terminals.all() {
+            if !ids.contains(&inst.terminal_id) {
+                ids.push(inst.terminal_id);
+            }
+        }
+        ids
     }
 
     pub(crate) fn current_terminal_id(&self) -> Option<TerminalId> {
+        if let Some(id) = self.active_floating_terminal_id() {
+            return Some(id);
+        }
         self.active_buffer().terminal_id()
     }
 

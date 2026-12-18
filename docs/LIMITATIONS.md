@@ -56,9 +56,10 @@ limitations of the current milestone.
 
 ## Directory buffers
 
-- Directory text is one line per entry; metadata is shown on the status line,
-  not as editable columns. Sort order is fixed (directories, files, symlinks,
-  case-insensitive name).
+- Directory text is one editable line per entry (name/path markers); icons,
+  sizes, permissions, and modification times are rendered as read-only columns
+  and are not editable inline. Sort order is fixed (directories, files,
+  symlinks, case-insensitive name); there are no sort toggles or file previews.
 - Only UTF-8 entry names are displayed; invalid-UTF-8 names are skipped.
 - Symlink creation from the directory buffer is unsupported (symlinks can be
   listed, opened, renamed, copied as links, and safely deleted).
@@ -113,16 +114,25 @@ limitations of the current milestone.
 
 ## UI, notifications, wrapping
 
-- UI is terminal-only: statusline, line-number/relative-number gutter,
-  command/message row, search/visual/syntax/bracket/match highlights, popup
-  overlays for finder/keyhints/help/messages/shell/build output. There are no
-  signs, `statusline` expressions, custom colorschemes, or persistent themes.
+- UI is terminal-only: default lualine-style segmented statusline, line-number
+  gutter, command/message row, search/visual/syntax/bracket/match highlights,
+  full-width bottom keymap panel, floating terminal, and popup overlays for
+  finder/help/messages/shell/build output. Statusline components can be
+  customized in Rust configuration (order/sections/colors/separators/conditions
+  /custom literal components), but there are no `statusline` expressions or
+  arbitrary custom Lua/Vimscript components, and no Git/LSP/diagnostic data or
+  full theme system beyond ANSI/config colors.
 - Wrapping-aware movement covers Normal/Visual `j`/`k`/arrows, `gj`/`gk`,
   `Ctrl-D`/`Ctrl-U`, PageUp/PageDown, and Insert arrow keys. `H`/`M`/`L` and
   half-page scrolling still use logical lines for viewport positioning where
   wrapped folds are collapsed. Smooth scrolling animations are not implemented.
-- Which-key hints show next-key groups/descriptions from the real registry;
-  custom arbitrary grouping trees and `<expr>` conditions are not supported.
+- Which-key hints are a full-width bottom panel showing next-key groups and
+  descriptions from the real registry. They never hide on an inactivity timer;
+  exact mappings dispatch immediately (deterministic over longer prefixes),
+  non-exact prefixes wait indefinitely until completion or `Esc`. Custom
+  arbitrary grouping trees and `<expr>` conditions are not supported. The legacy
+  `timeoutlen` field is accepted for snapshot compatibility but does not flush
+  pending prefixes.
 - Message history is in-memory (500 entries), coalesces consecutive identical
   messages, and is not persisted. The status row shows the latest message;
   history preserves earlier errors.
@@ -141,15 +151,21 @@ limitations of the current milestone.
   thread itself cannot be cancelled mid-compile on quit and may outlive exit
   until timeout.
 - Options are limited to the 18 documented options plus leader, timeout,
-  extensions_dir, mappings, and buffer/window local defaults. Runtime
-  `:setlocal` overrides clear when a new configuration is applied. Rebuilding
-  replaces runtime `:map` customizations with project mapping plus active
-  extension registrations.
+  extensions_dir, mappings, statusline customization, and buffer/window local
+  defaults. Runtime `:setlocal` overrides clear when a new configuration is
+  applied. Rebuilding replaces runtime `:map` customizations with project
+  mapping plus active extension registrations.
 - Configuration errors are reported in the message row and build overlay with
   the previous config preserved.
 
 ## Terminal and graphics
 
+- The built-in terminal layout is a centered floating panel toggled by
+  `Ctrl-\`; horizontal/vertical terminal splits and numbered terminal mappings
+  are not built in (the instance manager is designed for future Rust config).
+  Only one default instance is created by default; multiple sessions up to 16
+  remain supported by the lower-level terminal manager. Floating panel geometry
+  degrades safely on very small terminals (no panel below 12x5 usable area).
 - Terminal emulation uses `vt100` (VT/xterm core, scrollback, alternate screen,
   colors, cursor state), not a full libghostty frontend. Advanced sequences,
   mouse reporting, and OSC requests beyond title/graphics/query responses are

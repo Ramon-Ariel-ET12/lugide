@@ -1,15 +1,16 @@
 # Editable directory buffers
 
 Lugide treats directories as editable text buffers inspired by Oil.nvim. This
-is not a sidebar explorer and has no preview panels.
+is not a sidebar explorer and has no preview panels or tree panels.
 
 Open a directory with `:Directory [path]`, `:Oil [path]`, `:edit <directory>`,
-`<Leader>e`, or by passing a directory path to Lugide. Opening a directory from
-the file finder also creates a directory buffer.
+`<Leader>e`, by passing a directory path to Lugide (for example `lugide .`), or
+from the file/directory finder. All paths use the same editable directory
+buffer implementation.
 
 ## Listing format
 
-Each line is one entry:
+Each buffer line is one entry's editable name/path:
 
 - Directories end with `/` (for example `src/`).
 - Symlinks end with `@` (for example `link@`).
@@ -20,7 +21,13 @@ Each line is one entry:
   case-insensitively with a stable name tie-breaker.
 - Hidden entries (leading `.`) are hidden by default; press `.` to toggle.
 
-The status line shows the selected entry type, size, and read-only marker.
+Alongside the editable filename, the directory view renders read-only metadata
+columns (adapting to terminal width): type icon (`▸` directory, `↪` symlink,
+`·` file), file size, permissions (`rwxr-xr-x` style), and modification time
+(`YYYY-MM-DD HH:MM`). The cursor stays constrained to the editable name field;
+metadata is never part of the text buffer and is refreshed from the real
+filesystem snapshot. The statusline also shows `[dir]` plus the selected
+entry's metadata.
 
 ## Editing workflow
 
@@ -41,11 +48,22 @@ Changes are staged in the buffer and are not applied on each keystroke.
 
 You can also use ordinary modal editing (`A`, `c`, `u`, etc.) on the listing
 text. Editing a line's name or path produces a rename or move; adding a line
-creates a file/directory; deleting a line deletes the entry; changing a line to
-a relative path such as `sub/newname.txt` moves the entry.
+creates a file, or a directory when the name ends with `/`; deleting a line
+removes the entry; changing a line to a relative path such as
+`sub/newname.txt` moves the entry into another directory.
+
+Unsaved edits are protected: navigating to the parent or opening an entry,
+`R`/`.` refresh, closing, switching buffers, opening another file/directory, or
+using the finder while a directory buffer is modified is refused with `E37`.
+Use `:write` to apply or `:edit!`/`:Directory!`/`:e!` to discard pending edits
+and reload from disk. Formatting-only edits that produce no filesystem operation
+are discarded on `:write` so the buffer becomes clean.
 
 `:write` applies the staged plan; directory buffers never write their text to
-disk as a file. `:write!` skips the deletion confirmation prompt.
+disk as a file. `:write!` skips the deletion confirmation prompt. If validation
+or application fails (collision, invalid path, permission error, conflicting
+operation), the error is reported and the pending buffer edits remain intact so
+they can be corrected; the filesystem rollback restores prior state.
 
 ## Transactions and safety
 
@@ -80,9 +98,16 @@ copied through. Direct library APIs (`copy_entry`, `move_entry`, `create_file`,
 
 - Only UTF-8 names can be represented in the text buffer; invalid-UTF-8 entry
   names are skipped when loading.
+- Metadata columns are display-only (name/path lines remain the editable source
+  of truth); changing size/permissions/mtime inline in the buffer is not
+  supported, and sort order is fixed (no user sort options).
 - Symlink creation from the directory buffer is unsupported (symlinks can be
   listed, opened, renamed, copied as links, and deleted safely).
 - Directory operations are validated and rolled back best-effort; they are not
   an OS-level atomic transaction against simultaneous external filesystem
   changes.
 - Refresh-on-idle is manual (`R`); external filesystem changes are not watched.
+- Cross-directory moves are expressed relative to the current directory buffer
+  and require destination parent directories to exist (or be created in the
+  same plan); moving into directories outside the current base is limited to
+  paths representable in the edited listing.

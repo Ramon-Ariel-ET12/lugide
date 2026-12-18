@@ -20,10 +20,13 @@ User configuration can override any of them.
 | `<Leader>w` | Save current buffer |
 | `<Leader>q` | Close current window / quit if last |
 | `<Leader>m` | Show message history |
+| `Ctrl-\` (Normal and Terminal) | Toggle the centered floating terminal |
 
-Press `<Leader>` alone and pause to open the which-key popup for the real
-mapping registry. Press `<Leader>f` and pause for nested hints. Runtime
-`:map`/`:nmap`/`:unmap` and extension mappings update hints automatically.
+Press `<Leader>` to open the full-width bottom which-key panel for the real
+mapping registry. The panel stays visible no matter how long you pause; it
+closes when the mapping completes, `Esc` cancels, or an unrelated key abandons
+the prefix. Press `<Leader>f` for nested hints. Runtime `:map`/`:nmap`/`:unmap`,
+Rust-configuration, and extension mappings update hints automatically.
 
 ## Modes
 
@@ -37,7 +40,7 @@ mapping registry. Press `<Leader>f` and pause for nested hints. Runtime
 | `v` / `V` / `Ctrl-V` | Character / line / block Visual mode |
 | `:` | Ex command line (`:` from Visual inserts `'<,'>`) |
 | `/` / `?` | Forward / backward search |
-| `Ctrl-\ Ctrl-N` | Leave Terminal mode for Normal mode |
+| `Ctrl-\` | Toggle floating terminal (Normal and Terminal modes) |
 
 ## Normal mode motions
 
@@ -208,8 +211,19 @@ While the fuzzy finder is open: type to filter, `Up`/`Down` or `Ctrl-P`/
 
 ## Terminal mode keys
 
-In Terminal mode, keys are forwarded to the child process except mapped
-sequences. `Ctrl-\ Ctrl-N` returns to Normal mode. In Normal mode on a terminal
-buffer, `i`/`I`/`a`/`A`/`Enter` re-enter Terminal mode, `j`/`k`/arrows,
-`PageUp`/`PageDown`, `Ctrl-U`/`Ctrl-D` scroll scrollback, `G` jumps to the
-bottom, and `:q` (or `:close`) closes the terminal window and its session.
+`Ctrl-\` or `:terminal [command]` opens the centered floating terminal panel from
+Normal mode. In Terminal mode, keys are forwarded to the child shell, except
+`Ctrl-\`, which hides the floating panel while leaving the shell process and
+its state alive. Pressing `Ctrl-\` again reopens the same instance (restarting
+it if the process had exited). Hiding and closing are separate: hide with
+`Ctrl-\`; terminate and remove with `:TerminalClose` (or run `exit` in the
+shell and reopen to restart). Resizing the outer terminal recalculates the
+floating panel and PTY geometry. See [Integrated terminal](TERMINAL.md).
+
+## Statusline
+
+Lugide renders a default lualine-style segmented statusline for every window.
+It shows mode, filename/path, modified/read-only state, filetype, cursor
+position, progress, search count, selection, encoding, line ending, and
+directory/terminal context, adapting to narrow widths. Customize it with
+`config.statusline()` in Rust configuration; see [Statusline](STATUSLINE.md).

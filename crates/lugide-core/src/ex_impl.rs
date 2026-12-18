@@ -17,6 +17,21 @@ pub(crate) enum OptionScope {
 }
 
 impl Editor {
+    /// Execute an Ex command string directly (used by terminal-mode mappings).
+    pub fn execute_ex_text(&mut self, text: &str) -> Vec<EditorAction> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        match lugide_ex::parse(trimmed) {
+            Ok(invocation) => self.dispatch_ex(invocation),
+            Err(err) => {
+                self.notify(MessageLevel::Error, err.to_string());
+                Vec::new()
+            }
+        }
+    }
+
     pub(crate) fn dispatch_ex(&mut self, invocation: ExInvocation) -> Vec<EditorAction> {
         let range = invocation.range;
         let command = invocation.command;
@@ -132,9 +147,7 @@ impl Editor {
                 self.cmd_cd(path);
                 Vec::new()
             }
-            ExCommand::Terminal { command } => {
-                vec![self.open_terminal_split(command)]
-            }
+            ExCommand::Terminal { command } => self.open_floating_terminal_command(command),
             ExCommand::NoHighlightSearch => {
                 self.search.suppressed = true;
                 self.clear_status();
@@ -205,10 +218,14 @@ impl Editor {
                 Vec::new()
             }
             ExCommand::Unknown { name, bang, args } => {
-                if !bang && args.trim().is_empty() {
+                if args.trim().is_empty() {
                     match name.as_str() {
-                        "LugideConfigInit" => return vec![EditorAction::ConfigInit],
-                        "LugideMigrateConfig" => return vec![EditorAction::MigrateLegacyConfig],
+                        "LugideConfigInit" if !bang => return vec![EditorAction::ConfigInit],
+                        "LugideMigrateConfig" if !bang => {
+                            return vec![EditorAction::MigrateLegacyConfig]
+                        }
+                        "TerminalToggle" => return self.toggle_floating_terminal(),
+                        "TerminalClose" => return self.close_floating_terminal(bang),
                         _ => {}
                     }
                 }
@@ -371,6 +388,12 @@ impl Editor {
                     err
                 }),
             };
+        }
+        if self.active_buffer().is_directory() && self.active_buffer().is_modified() && !bang {
+            return Err(
+                "E37: No write since last change before leaving directory buffer (use :w to apply or :e! to discard)"
+                    .to_string(),
+            );
         }
         if let Some(existing) = self
             .buffers
@@ -611,7 +634,9 @@ impl Editor {
             }
         };
         match found {
-            Some(bid) => self.switch_to_buffer(bid),
+            Some(bid) => {
+                self.switch_to_buffer(bid);
+            }
             None => self.notify(
                 MessageLevel::Error,
                 match target {
@@ -622,9 +647,20 @@ impl Editor {
         }
     }
 
-    pub(crate) fn switch_to_buffer(&mut self, bid: BufferId) {
+    pub(crate) fn switch_to_buffer(&mut self, bid: BufferId) -> bool {
         if self.buffer(bid).is_none() {
-            return;
+            return false;
+        }
+        if bid != self.active_buffer_id()
+            && self.active_buffer().is_directory()
+            && self.active_buffer().is_modified()
+        {
+            self.notify(
+                MessageLevel::Error,
+                "E37: No write since last change before leaving directory buffer (use :w to apply or :e! to discard)"
+                    .to_string(),
+            );
+            return false;
         }
         self.multicursor_clear();
         let is_term = self.buffer(bid).is_some_and(|b| b.terminal_id().is_some());
@@ -644,6 +680,7 @@ impl Editor {
         self.input.count = None;
         self.input.register = None;
         self.clamp_all_cursors();
+        true
     }
 
     fn switch_buffer_offset(&mut self, offset: isize) {
@@ -715,31 +752,6 @@ impl Editor {
                     target.display()
                 ),
             ),
-        }
-    }
-
-    fn open_terminal_split(&mut self, command: Option<String>) -> EditorAction {
-        let tid = self.next_terminal_id;
-        self.next_terminal_id += 1;
-        let cwd = self.cwd.clone();
-        let label = command.clone().unwrap_or_else(|| "$SHELL".to_string());
-        let name = format!("term://{}//{}:{}", cwd.display(), tid, label);
-        let bid = self.next_buffer_id;
-        self.next_buffer_id += 1;
-        self.buffers.push(Buffer::new_terminal(bid, tid, name));
-        self.emit(EditorEvent::BufferOpened {
-            buffer: bid,
-            path: None,
-        });
-        self.split_current_window(SplitDir::Horizontal, Some(bid));
-        self.input.pending = Pending::None;
-        self.input.count = None;
-        self.input.register = None;
-        self.set_mode(Mode::Terminal);
-        EditorAction::OpenTerminal {
-            id: tid,
-            command,
-            cwd,
         }
     }
 

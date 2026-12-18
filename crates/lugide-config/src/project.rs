@@ -55,6 +55,12 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
     config.map(Mode::Normal, "<Leader>w", Action::Write);
     config.noremap(Mode::Normal, "<Leader>q", Action::Quit);
     config.map(Mode::Insert, "jk", Action::keys("<Esc>"));
+    // Optional statusline override (built-in defaults already work):
+    // config.statusline()
+    //     .separator(" | ")
+    //     .accent("cyan")
+    //     .disable("path")
+    //     .add_custom("work", "WORK", StatuslineSection::Right);
     Ok(())
 }
 "#;
@@ -63,7 +69,7 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigRebuildResult {
     NotPresent,
-    Success(Config),
+    Success(Box<Config>),
     Failed { errors: Vec<String>, output: String },
 }
 
@@ -1342,7 +1348,7 @@ fn run_candidate(executable: &Path) -> ConfigRebuildResult {
     }
     match parse_snapshot_bytes(&stdout) {
         Ok(config) => match atomic_write(&config_candidate_path(), &stdout) {
-            Ok(()) => ConfigRebuildResult::Success(config),
+            Ok(()) => ConfigRebuildResult::Success(Box::new(config)),
             Err(error) => ConfigRebuildResult::Failed {
                 errors: vec![format!(
                     "failed to stage configuration snapshot candidate: {error}"

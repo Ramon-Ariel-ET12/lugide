@@ -13,7 +13,8 @@ use lugide_finder::{
 use lugide_input::{format_keys, KeyCode, KeyEvent, MapMode, MappingEngine, Resolution};
 use lugide_terminal::{TerminalGeometry, TerminalManager, TerminalSpawnOptions};
 use lugide_tui::{
-    FinderDisplay, FinderRow, GraphicsSupport, Overlay, RenderState, Renderer, TuiError, TuiEvent,
+    floating_terminal_rect, FinderDisplay, FinderRow, GraphicsSupport, Overlay, RenderState,
+    Renderer, TuiError, TuiEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
@@ -300,9 +301,6 @@ fn run_loop(
         if app.poll_background() {
             dirty = true;
         }
-        if app.flush_mapping_timeout() {
-            dirty = true;
-        }
         if let Some(cwd) = app.pending_interactive_shell.take() {
             renderer.suspend()?;
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
@@ -400,6 +398,7 @@ impl App {
     fn new(config: Config, notices: Vec<String>, files: &[PathBuf]) -> Result<Self, String> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut editor = Editor::new(config.options.clone(), cwd);
+        editor.set_statusline_config(config.statusline.clone());
         let (mappings, mapping_errors) = create_mapping_engine(&config);
         editor.open_files(files);
         for notice in notices {
@@ -520,7 +519,7 @@ impl App {
             ConfigRebuildResult::Success(config) => {
                 if startup {
                     self.apply_config_runtime(&config);
-                    self.active_config = config;
+                    self.active_config = *config;
                     self.commit_config_candidate();
                     self.editor.notify(
                         lugide_core::MessageLevel::Info,
@@ -537,10 +536,10 @@ impl App {
                         }
                     }
                 } else if self.pending_unified {
-                    self.start_extension_rebuild(Some(config));
+                    self.start_extension_rebuild(Some(*config));
                 } else {
                     self.apply_config_runtime(&config);
-                    self.active_config = config;
+                    self.active_config = *config;
                     self.commit_config_candidate();
                 }
             }
@@ -674,6 +673,7 @@ impl App {
             config.buffer_options.clone(),
             config.window_options.clone(),
         );
+        self.editor.set_statusline_config(config.statusline.clone());
         let (mappings, errors) = create_mapping_engine(config);
         self.mappings = mappings;
         self.extension_mappings.clear();
@@ -846,7 +846,16 @@ impl App {
                 self.feed_core_key(key);
             }
             Resolution::Pending => {}
+            Resolution::Cancelled => {}
             Resolution::Emit(keys) => {
+                if mode == MapMode::Terminal {
+                    if let Some(command) = terminal_mapped_ex_text(&keys) {
+                        let actions = self.editor.execute_ex_text(&command);
+                        self.handle_actions(actions);
+                        self.drain_editor_events();
+                        return true;
+                    }
+                }
                 for k in keys {
                     if self.quit || self.editor.should_quit() {
                         break;
@@ -862,31 +871,6 @@ impl App {
         let actions = self.editor.handle_key(key);
         self.handle_actions(actions);
         self.drain_editor_events();
-    }
-
-    fn flush_mapping_timeout(&mut self) -> bool {
-        let Some(deadline) = self.mappings.pending_deadline() else {
-            return false;
-        };
-        let now = Instant::now();
-        if now < deadline {
-            return false;
-        }
-        let mode = self.mapping_mode();
-        let keys = self.mappings.flush_pending(mode, now);
-        if keys.is_empty() {
-            return false;
-        }
-        for key in keys {
-            if self.quit || self.editor.should_quit() {
-                break;
-            }
-            if self.overlay.is_some() {
-                break;
-            }
-            self.feed_core_key(key);
-        }
-        true
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
@@ -968,6 +952,49 @@ impl App {
                         );
                         self.editor.on_terminal_exit(id, None);
                     } else {
+                        self.terminal_sizes.insert(id, geometry);
+                    }
+                }
+                EditorAction::OpenFloatingTerminal {
+                    id,
+                    command,
+                    cwd,
+                    restart,
+                } => {
+                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+                    let (program, args) = match command {
+                        Some(cmd) => (shell, vec!["-c".to_string(), cmd]),
+                        None => (shell, Vec::new()),
+                    };
+                    let geometry = self.terminal_geometry_for(id);
+                    if restart {
+                        self.terminals.close(id);
+                        self.terminal_sizes.remove(&id);
+                    }
+                    if !self.terminals.exists(id) {
+                        let opts = TerminalSpawnOptions {
+                            program,
+                            args,
+                            cwd,
+                            geometry,
+                            env: Vec::new(),
+                        };
+                        if let Err(err) = self.terminals.spawn(id, opts) {
+                            self.editor.notify(
+                                lugide_core::MessageLevel::Error,
+                                format!("E475: Failed to open floating terminal: {err}"),
+                            );
+                            self.editor.on_terminal_exit(id, None);
+                        } else {
+                            self.terminal_sizes.insert(id, geometry);
+                        }
+                    } else {
+                        if let Err(err) = self.terminals.resize(id, geometry) {
+                            self.editor.notify(
+                                lugide_core::MessageLevel::Error,
+                                format!("Terminal: {err}"),
+                            );
+                        }
                         self.terminal_sizes.insert(id, geometry);
                     }
                 }
@@ -1726,19 +1753,30 @@ impl App {
         let cell_h = cell_px
             .map(|(_, h)| u16::try_from(h).unwrap_or(u16::MAX))
             .unwrap_or(0);
-        let mut cols = 80u16;
-        let mut rows = 24u16;
+        let mut cols = 70u16;
+        let mut rows = 18u16;
         if width > 0 && height > 0 {
             let area_h = height.saturating_sub(1).max(1);
-            for rect in self.editor.layout(width, area_h) {
-                let Some(win) = self.editor.window(rect.window) else {
-                    continue;
-                };
-                let bid = win.buffer_id();
-                if self.editor.buffer(bid).and_then(|b| b.terminal_id()) == Some(id) {
-                    cols = rect.width.max(1);
-                    rows = if rect.height >= 2 { rect.height - 1 } else { 1 };
-                    break;
+            let floating = self
+                .editor
+                .floating_terminal()
+                .is_some_and(|view| view.terminal_id == id);
+            if floating {
+                if let Some((_, _, w, h)) = floating_terminal_rect(width, height) {
+                    cols = w.saturating_sub(2).max(1);
+                    rows = h.saturating_sub(3).max(1);
+                }
+            } else {
+                for rect in self.editor.layout(width, area_h) {
+                    let Some(win) = self.editor.window(rect.window) else {
+                        continue;
+                    };
+                    let bid = win.buffer_id();
+                    if self.editor.buffer(bid).and_then(|b| b.terminal_id()) == Some(id) {
+                        cols = rect.width.max(1);
+                        rows = if rect.height >= 2 { rect.height - 1 } else { 1 };
+                        break;
+                    }
                 }
             }
         }
@@ -1822,7 +1860,78 @@ impl App {
                 self.terminal_sizes.insert(tid, geometry);
             }
         }
+        // Floating terminal geometry follows terminal resizes.
+        if let Some(view) = self.editor.floating_terminal() {
+            if let Some((_, _, w, h)) = floating_terminal_rect(width, height) {
+                let cols = w.saturating_sub(2).max(1);
+                let rows = h.saturating_sub(3).max(1);
+                let geometry = terminal_geometry(
+                    cols,
+                    rows,
+                    cell_px.map(|(cw, _)| cw),
+                    cell_px.map(|(_, ch)| ch),
+                );
+                if self.terminal_sizes.get(&view.terminal_id) != Some(&geometry) {
+                    let _ = self.terminals.resize(view.terminal_id, geometry);
+                    self.terminal_sizes.insert(view.terminal_id, geometry);
+                }
+            }
+        }
     }
+}
+
+fn terminal_geometry(
+    cols: u16,
+    rows: u16,
+    cell_w: Option<u32>,
+    cell_h: Option<u32>,
+) -> TerminalGeometry {
+    let cell_pixel_width = cell_w
+        .map(|w| u16::try_from(w).unwrap_or(u16::MAX))
+        .unwrap_or(0);
+    let cell_pixel_height = cell_h
+        .map(|h| u16::try_from(h).unwrap_or(u16::MAX))
+        .unwrap_or(0);
+    let pixel_width = if cell_pixel_width > 0 {
+        (u32::from(cols) * u32::from(cell_pixel_width)).min(u32::from(u16::MAX)) as u16
+    } else {
+        0
+    };
+    let pixel_height = if cell_pixel_height > 0 {
+        (u32::from(rows) * u32::from(cell_pixel_height)).min(u32::from(u16::MAX)) as u16
+    } else {
+        0
+    };
+    TerminalGeometry {
+        rows,
+        cols,
+        pixel_width,
+        pixel_height,
+        cell_pixel_width,
+        cell_pixel_height,
+    }
+}
+
+fn terminal_mapped_ex_text(keys: &[KeyEvent]) -> Option<String> {
+    if keys.len() < 2 || keys.last().is_none_or(|key| key.code != KeyCode::Enter) {
+        return None;
+    }
+    let first = keys.first()?;
+    if first.code != KeyCode::Char(':') || first.modifiers.ctrl || first.modifiers.alt {
+        return None;
+    }
+    let mut out = String::new();
+    for key in &keys[1..keys.len() - 1] {
+        if key.modifiers.ctrl || key.modifiers.alt {
+            return None;
+        }
+        if let KeyCode::Char(ch) = key.code {
+            out.push(ch);
+        } else {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
@@ -1883,6 +1992,18 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
             "<Leader>m",
             ":Messages<CR>",
             "Message history",
+        ),
+        (
+            MapMode::Normal,
+            "<C-\\>",
+            ":TerminalToggle<CR>",
+            "Toggle floating terminal",
+        ),
+        (
+            MapMode::Terminal,
+            "<C-\\>",
+            ":TerminalToggle<CR>",
+            "Hide floating terminal",
         ),
     ];
     for (mode, lhs_spec, rhs_spec, description) in builtin {
@@ -2036,5 +2157,146 @@ mod tests {
             .expect("overridden mapping");
         assert_eq!(format_keys(&mapping.rhs), ":echo<Space>custom<CR>");
         assert!(!mapping.builtin);
+    }
+
+    #[test]
+    fn mapping_prefix_persists_without_timeout_and_esc_cancels() {
+        let config = Config::default();
+        let (mut engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+        let start = Instant::now();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), start),
+            Resolution::Pending
+        );
+        // A long pause must not flush or hide the pending mapping prefix.
+        let later = start + Duration::from_secs(60);
+        assert!(engine.flush_pending(MapMode::Normal, later).is_empty());
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char('f'), later),
+            Resolution::Pending
+        );
+        assert_eq!(
+            engine.pending_keys(),
+            &[KeyEvent::char(' '), KeyEvent::char('f')]
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char('f'), later),
+            Resolution::Emit(
+                engine
+                    .parse_keys(":FindFiles<CR>")
+                    .expect("parse find files")
+            )
+        );
+        assert!(engine.pending_keys().is_empty());
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), later),
+            Resolution::Pending
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Esc), later),
+            Resolution::Cancelled
+        );
+        assert!(engine.pending_keys().is_empty());
+        let hints = lugide_core::keyhints::compute_key_hints(
+            MapMode::Normal,
+            &[KeyEvent::char(' ')][..],
+            engine.mappings(),
+        )
+        .expect("leader hints");
+        assert!(hints.entries.iter().any(|entry| entry.next_key == "f"));
+    }
+
+    #[test]
+    fn extension_and_config_mappings_feed_nested_live_keyhints() {
+        let mut config = Config::default();
+        config.mappings.push(MappingConfig {
+            mode: "normal".to_string(),
+            lhs: "<Leader>xa".to_string(),
+            rhs: ":Messages<CR>".to_string(),
+            recursive: false,
+            noremap: None,
+        });
+        let (mut engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+        let extension_lhs = engine.parse_keys("<Leader>xe").unwrap();
+        let extension_rhs = engine.parse_keys(":echo<CR>").unwrap();
+        engine
+            .set_mapping_with_description(
+                MapMode::Normal,
+                extension_lhs,
+                extension_rhs,
+                false,
+                Some("Extension: demo".to_string()),
+            )
+            .unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), now),
+            Resolution::Pending
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char('x'), now),
+            Resolution::Pending
+        );
+        let hints = lugide_core::keyhints::compute_key_hints(
+            MapMode::Normal,
+            engine.pending_keys(),
+            engine.mappings(),
+        )
+        .expect("nested hints");
+        assert_eq!(hints.prefix, "<Space>x");
+        let entry = hints
+            .entries
+            .iter()
+            .find(|entry| entry.next_key == "e")
+            .expect("extension continuation");
+        assert_eq!(entry.description, "Extension: demo");
+        let config_entry = hints
+            .entries
+            .iter()
+            .find(|entry| entry.next_key == "a")
+            .expect("config continuation");
+        assert!(config_entry.description.contains("Messages"));
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char('a'), now),
+            Resolution::Emit(engine.parse_keys(":Messages<CR>").unwrap())
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), now),
+            Resolution::Pending
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char('x'), now),
+            Resolution::Pending
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Esc), now),
+            Resolution::Cancelled
+        );
+    }
+
+    #[test]
+    fn floating_terminal_toggle_mappings_and_terminal_ex_mapping_dispatch() {
+        let config = Config::default();
+        let (mut engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+        let now = Instant::now();
+        for mode in [MapMode::Normal, MapMode::Terminal] {
+            let resolved = engine.resolve(mode, KeyEvent::ctrl('\\'), now);
+            assert_eq!(
+                resolved,
+                Resolution::Emit(engine.parse_keys(":TerminalToggle<CR>").unwrap()),
+                "mode {mode:?}"
+            );
+            let keys = match resolved {
+                Resolution::Emit(keys) => keys,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                terminal_mapped_ex_text(&keys).as_deref(),
+                Some("TerminalToggle")
+            );
+        }
     }
 }

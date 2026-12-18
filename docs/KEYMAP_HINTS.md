@@ -3,27 +3,43 @@
 ## Which-key hints
 
 When `keyhint` is enabled (default) and a mapping prefix is pending, Lugide
-renders a compact which-key popup above the bottom-right of the editor.
+renders a full-width, bottom-anchored keymap panel spanning the terminal width.
+It is a polished keybinding guide, not a small centered popup.
 
 - Hints are computed from the live `MappingEngine` registry, never from a
-  hardcoded shortcut table.
+  hardcoded shortcut table. Built-in, runtime `:map`, Rust-configuration, and
+  extension mappings are included automatically.
+- The panel header shows the current mode, the pending prefix, and the number
+  of available next keys. Rows show the next key, its description, and a `▸`
+  marker for nested groups whose continuations appear after pressing that key.
 - Pressing the leader (`Space` by default) shows every mapping starting with
-  that prefix, grouped by the next key.
-- Nested prefixes show the next level (for example press `Space` then `f` to
-  see file/buffer/recent/directory finder mappings) and include the mapping's
-  description.
+  that prefix, grouped by next key. Nested prefixes show the next level (for
+  example press `Space` then `f` to see file/buffer/recent/directory finder
+  mappings).
+- **Persistence:** once shown, the panel never disappears because of an idle
+  pause or `timeoutlen`. It remains visible for as long as the user is
+  completing a valid, incomplete mapping sequence. It is dismissed only when
+  the mapping completes and its action is dispatched, when the user presses
+  `Esc` (or `Ctrl-C`) to cancel, or when the wrong key abandons the pending
+  prefix and it is flushed normally.
+- **Determinism:** an exact mapping dispatches immediately, even if it is also
+  a prefix of a longer mapping; a non-exact prefix waits indefinitely for the
+  next key. No timeout is used to guess intent. `timeoutlen` remains accepted
+  in configuration snapshots for compatibility but does not hide or flush
+  pending mappings.
 - Descriptions come from built-in mapping metadata, mapping RHS display for
   user mappings, and extension names/descriptions for extension mappings.
-- The popup disappears when the mapping resolves, when the timeout flushes the
-  pending keys, or when `keyhint` is off. It handles narrow terminals by
-  clipping and showing at most the available rows.
-- `timeoutlen` (default 1000 ms) controls how long an ambiguous prefix waits.
-  `:map`, `:unmap`, `:mapclear`, and extension reload update hints immediately.
+- The panel adapts to terminal width/height by rearranging entries into a
+  multi-column grid, dropping/truncating descriptions on narrow widths, and
+  showing `+N more` if there are more entries than fit. Resizing redraws the
+  panel at the new full width.
+- `:map`, `:unmap`, `:mapclear`, configuration rebuilds, and extension reloads
+  update hints immediately.
 
 Conflict detection checks exact duplicate mappings and prefix-shadowing (a
 complete mapping that is also a prefix of a longer mapping). Adding a runtime
 mapping that conflicts emits a warning notification with both key sequences and
-the reason.
+the reason; execution remains deterministic (exact mapping wins).
 
 `<Leader>?` or `:Keymaps` opens a full keymap list overlay with mode, keys, and
 description/RHS.

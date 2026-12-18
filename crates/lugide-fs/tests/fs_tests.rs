@@ -558,6 +558,13 @@ fn backslash_and_newline_names_roundtrip_when_unchanged() {
         .apply_edited("new@file.txt@\n", false)
         .expect_err("new symlink creation unsupported");
     assert!(matches!(error, FsError::UnsupportedOperation(_)));
+    let model = DirectoryModel::load(dir.path(), false).expect("reload metadata");
+    let entry = model.entry("tab\tname.txt").expect("tab entry");
+    assert_eq!(entry.icon(), "·");
+    assert!(entry.size_display().ends_with(" B"));
+    assert_eq!(entry.permissions_display().len(), 9);
+    assert_eq!(entry.modified_display().len(), 16);
+    assert!(model.entry_for_line("tab\\tname.txt").is_some());
     let _ = DirEntry {
         name: String::new(),
         path: PathBuf::new(),
@@ -565,5 +572,7 @@ fn backslash_and_newline_names_roundtrip_when_unchanged() {
         size: 0,
         readonly: false,
         hidden: false,
+        permissions: String::new(),
+        modified: None,
     };
 }

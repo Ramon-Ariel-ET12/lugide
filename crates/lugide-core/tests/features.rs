@@ -528,3 +528,323 @@ fn wrapping_navigation_j_and_half_page_respect_visual_rows() {
     editor.set_view_sizes(&[(wid, 4, 4)]);
     assert!(editor.current_window().top_line() <= editor.current_window().cursor().line);
 }
+
+#[test]
+fn directory_buffer_startup_discard_collisions_and_line_delete() {
+    let dir = TempDir::new("dir-oil-extra");
+    dir.write("a.txt", "a");
+    dir.write("b.txt", "b");
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    let mut editor = Editor::new(Options::default(), dir.path().to_path_buf());
+    editor.open_files(&[dir.path().to_path_buf()]);
+    assert!(editor.current_buffer().is_directory());
+    assert!(editor.current_buffer().text().contains("a.txt"));
+
+    let add_line = |editor: &mut Editor, text: &str| {
+        let last = editor.current_buffer().line_count().saturating_sub(1);
+        goto_line(editor, last);
+        editor.handle_key(ch('a'));
+        type_text(editor, text);
+        editor.handle_key(esc());
+    };
+    add_line(&mut editor, "newfile.txt");
+    add_line(&mut editor, "newdir/");
+    command(&mut editor, "w");
+    assert!(dir.path().join("newfile.txt").is_file());
+    assert!(dir.path().join("newdir").is_dir());
+    assert!(!editor.current_buffer().is_modified());
+
+    // Create a second file via a new entry and delete it by removing its line.
+    add_line(&mut editor, "remove_me.txt");
+    command(&mut editor, "w");
+    assert!(dir.path().join("remove_me.txt").is_file());
+    let lines: Vec<String> = editor
+        .current_buffer()
+        .text()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let remove_line = lines
+        .iter()
+        .position(|line| line == "remove_me.txt")
+        .unwrap();
+    goto_line(&mut editor, remove_line);
+    editor.handle_key(ch('d'));
+    command(&mut editor, "w");
+    assert!(editor.confirm_prompt().is_some());
+    editor.handle_key(ch('y'));
+    assert!(!dir.path().join("remove_me.txt").exists());
+
+    // Move an entry into another directory by editing its destination path.
+    let lines: Vec<String> = editor
+        .current_buffer()
+        .text()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let a_line = lines.iter().position(|line| line == "a.txt").unwrap();
+    goto_line(&mut editor, a_line);
+    editor.handle_key(ch('A'));
+    editor.handle_key(ctrl('u'));
+    editor.handle_key(ctrl('u'));
+    type_text(&mut editor, "sub/moved.txt");
+    editor.handle_key(esc());
+    command(&mut editor, "w");
+    assert!(!dir.path().join("a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sub/moved.txt")).unwrap(),
+        "a"
+    );
+
+    // Discard pending changes with :e! and verify the filesystem is untouched.
+    add_line(&mut editor, "never_created.txt");
+    assert!(editor.current_buffer().is_modified());
+    command(&mut editor, "e!");
+    assert!(!editor.current_buffer().is_modified());
+    assert!(!dir.path().join("never_created.txt").exists());
+    assert!(!editor.current_buffer().text().contains("never_created.txt"));
+
+    // Unsaved edits block navigation to parent/entry until saved or discarded.
+    add_line(&mut editor, "pending.txt");
+    goto_line(&mut editor, 0);
+    editor.handle_key(ch('l'));
+    assert!(editor.current_buffer().is_directory());
+    assert!(editor.current_buffer().is_modified());
+    assert!(editor
+        .status_message()
+        .is_some_and(|msg| msg.text.contains("E37")));
+    editor.handle_key(ch('h'));
+    assert!(editor.current_buffer().is_directory());
+    assert!(editor
+        .status_message()
+        .is_some_and(|m| m.text.contains("E37")));
+    command(&mut editor, "e!");
+    assert!(!dir.path().join("pending.txt").exists());
+
+    // Collision failure preserves the pending buffer content for correction.
+    let lines: Vec<String> = editor
+        .current_buffer()
+        .text()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let b_line = lines.iter().position(|line| line == "b.txt").unwrap();
+    goto_line(&mut editor, b_line);
+    editor.handle_key(ch('A'));
+    editor.handle_key(ctrl('u'));
+    editor.handle_key(ctrl('u'));
+    type_text(&mut editor, "sub/moved.txt");
+    editor.handle_key(esc());
+    command(&mut editor, "w");
+    assert!(editor.current_buffer().is_modified());
+    assert!(editor.current_buffer().text().contains("sub/moved.txt"));
+    assert!(dir.path().join("b.txt").exists());
+    assert!(dir.path().join("sub/moved.txt").exists());
+
+    // Invalid path failure preserves pending changes and creates nothing.
+    command(&mut editor, "e!");
+    add_line(&mut editor, "../escape.txt");
+    command(&mut editor, "w");
+    assert!(editor.current_buffer().is_modified());
+    assert!(editor.current_buffer().text().contains("../escape.txt"));
+    assert!(!dir.path().join("../escape.txt").exists());
+    command(&mut editor, "e!");
+    assert!(!editor.current_buffer().is_modified());
+}
+
+#[test]
+fn floating_terminal_toggle_lifecycle_ex_commands_and_statusline() {
+    let dir = TempDir::new("float");
+    let mut editor = Editor::new(Options::default(), dir.path().to_path_buf());
+    let actions = editor.toggle_floating_terminal();
+    assert_eq!(editor.mode(), Mode::Terminal);
+    let view = editor
+        .floating_terminal()
+        .expect("visible floating terminal");
+    assert!(view.visible && !view.exited);
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        EditorAction::OpenFloatingTerminal { id, restart: false, .. } if *id == view.terminal_id
+    )));
+    let terminal_id = view.terminal_id;
+    let buffer_id = view.buffer_id;
+    assert_eq!(
+        editor.buffer(buffer_id).and_then(|b| b.terminal_id()),
+        Some(terminal_id)
+    );
+    assert!(editor
+        .buffer(buffer_id)
+        .is_some_and(|b| b.display_name().starts_with("term://")));
+
+    // Input in Terminal mode routes to the floating terminal instance.
+    let actions = editor.handle_key(ch('x'));
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        EditorAction::TerminalInput { id, keys } if *id == terminal_id && keys == &[ch('x')]
+    )));
+
+    // Hide: process preserved, buffer preserved, returns to Normal.
+    let actions = editor.toggle_floating_terminal();
+    assert!(actions.is_empty());
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert!(editor.floating_terminal().is_none());
+    assert!(editor.buffer(buffer_id).is_some());
+
+    // Reopen: same instance/terminal id, no restart requested.
+    let actions = editor.toggle_floating_terminal();
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        EditorAction::OpenFloatingTerminal { id, restart: false, .. } if *id == terminal_id
+    )));
+    assert_eq!(
+        editor
+            .floating_terminal()
+            .map(|v| (v.terminal_id, v.buffer_id)),
+        Some((terminal_id, buffer_id))
+    );
+    assert_eq!(
+        editor
+            .buffers()
+            .iter()
+            .filter(|b| b.terminal_id().is_some())
+            .count(),
+        1
+    );
+
+    // Process exit is handled separately: panel remains with exited state, mode
+    // returns to Normal, reopening restarts the same instance predictably.
+    editor.on_terminal_exit(terminal_id, Some(0));
+    assert_eq!(editor.mode(), Mode::Normal);
+    let view = editor
+        .floating_terminal()
+        .expect("exited panel stays visible");
+    assert!(view.exited);
+    editor.toggle_floating_terminal(); // hide exited panel
+    assert!(editor.floating_terminal().is_none());
+    let actions = editor.toggle_floating_terminal();
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        EditorAction::OpenFloatingTerminal { id, restart: true, .. } if *id == terminal_id
+    )));
+    let model = editor
+        .floating_terminal_statusline_model()
+        .expect("terminal statusline model");
+    assert_eq!(model.mode_label, "TERMINAL");
+    assert_eq!(model.buffer_kind.as_str(), "terminal");
+    assert!(model.context.as_deref().unwrap_or("").contains("Terminal"));
+
+    // Closing terminates separately from hiding and removes the buffer.
+    let actions = editor.close_floating_terminal(false);
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        EditorAction::CloseTerminal(id) if *id == terminal_id
+    )));
+    assert!(editor.floating_terminal().is_none());
+    assert!(editor.buffer(buffer_id).is_none());
+    assert_eq!(editor.mode(), Mode::Normal);
+
+    // Ex commands open with an optional command, toggle, and close.
+    let actions = editor.execute_ex_text("terminal echo float_probe");
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        EditorAction::OpenFloatingTerminal { command: Some(cmd), restart: false, .. }
+            if cmd == "echo float_probe"
+    )));
+    let second_id = editor.floating_terminal().unwrap().terminal_id;
+    assert_ne!(second_id, terminal_id);
+    editor.execute_ex_text("TerminalToggle");
+    assert!(editor.floating_terminal().is_none());
+    assert_eq!(editor.mode(), Mode::Normal);
+    editor.execute_ex_text("TerminalToggle");
+    assert!(editor.floating_terminal().is_some());
+    assert_eq!(editor.mode(), Mode::Terminal);
+    editor.execute_ex_text("TerminalClose");
+    assert!(editor.floating_terminal().is_none());
+    assert_eq!(editor.mode(), Mode::Normal);
+
+    // Named future instances are managed independently.
+    let actions = editor.toggle_floating_terminal_instance(2, Some("top".to_string()));
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        EditorAction::OpenFloatingTerminal { command: Some(cmd), .. } if cmd == "top"
+    )));
+    assert_eq!(editor.floating_terminal().unwrap().instance, 2);
+    let second_terminal = editor.floating_terminal().unwrap().terminal_id;
+    editor.close_floating_terminal_instance(2, false);
+    assert!(editor.floating_terminal().is_none());
+    let _ = second_terminal;
+}
+
+#[test]
+fn statusline_model_tracks_modes_buffers_search_selection_and_readonly() {
+    let dir = TempDir::new("statusline");
+    let path = dir.write("main.rs", "fn main() {}\n// main\n");
+    let mut editor = Editor::new(Options::default(), dir.path().to_path_buf());
+    editor.open_files(&[path]);
+    let wid = editor.active_window_id();
+    editor.set_view_sizes(&[(wid, 100, 24)]);
+    let model = editor.statusline_model(wid).unwrap();
+    assert_eq!(model.buffer_kind.as_str(), "file");
+    assert_eq!(model.filename, "main.rs");
+    assert_eq!(model.path, ".");
+    assert_eq!(model.filetype, "rust");
+    assert_eq!((model.line, model.col), (1, 1));
+    assert_eq!(model.line_count, 2);
+    assert_eq!(model.encoding, "UTF-8");
+    assert_eq!(model.line_ending, "LF");
+    assert!(!model.modified && !model.readonly);
+    assert!(!model.search_active() && !model.selection_active());
+
+    editor.handle_key(ch('i'));
+    type_text(&mut editor, "X");
+    editor.handle_key(esc());
+    let model = editor.statusline_model(wid).unwrap();
+    assert!(model.modified);
+    assert!(!editor.statusline_model(wid).unwrap().readonly);
+
+    // Search result count reflects real matches in the buffer.
+    send(
+        &mut editor,
+        &[ch('/'), ch('m'), ch('a'), ch('i'), ch('n'), enter()],
+    );
+    let model = editor.statusline_model(wid).unwrap();
+    assert_eq!(model.search_pattern.as_deref(), Some("main"));
+    assert_eq!(model.search_count, 2);
+    assert!(model.search_active());
+
+    // Visual selection and mode changes are reported.
+    send(&mut editor, &[ch('v'), ch('j')]);
+    let model = editor.statusline_model(wid).unwrap();
+    assert_eq!(model.mode_label, "VISUAL");
+    assert!(
+        model.selection.as_deref().unwrap_or("").contains("V-LINE")
+            || model.selection.as_deref().unwrap_or("").contains("VISUAL")
+    );
+    editor.handle_key(esc());
+
+    // Directory buffer context.
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("entry.txt"), "x").unwrap();
+    editor.open_files(std::slice::from_ref(&sub));
+    let model = editor.statusline_model(editor.active_window_id()).unwrap();
+    assert_eq!(model.buffer_kind.as_str(), "directory");
+    assert_eq!(model.filetype, "directory");
+    assert!(model.context.as_deref().unwrap_or("").contains("[dir]"));
+
+    // Read-only file state is read from real permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_path = dir.write("readonly.txt", "ro\n");
+        let mut perms = fs::metadata(&ro_path).unwrap().permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(&ro_path, perms).unwrap();
+        editor.open_files(std::slice::from_ref(&ro_path));
+        let model = editor.statusline_model(editor.active_window_id()).unwrap();
+        assert!(model.readonly);
+        let mut restore = fs::metadata(&ro_path).unwrap().permissions();
+        restore.set_mode(0o644);
+        fs::set_permissions(&ro_path, restore).unwrap();
+    }
+}
