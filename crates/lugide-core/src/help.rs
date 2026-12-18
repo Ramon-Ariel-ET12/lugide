@@ -135,11 +135,13 @@ Native UI, messages and notifications
   :messages clear  clear history and visible notifications
   History is bounded (500 entries), preserves multiline text, coalesces repeated
   identical messages and evicts older non-error entries before errors.
-  Floating Cards share a visible rounded border by default, integrated title in
-  the top border, padded body, separated footer, bold colored focused styling,
-  and a visible plain gray unfocused border that remains distinguishable. The
-  Finder preview is its own bordered sub-panel. The single global statusline
-  stays at the absolute bottom.
+  Floating Cards share a visible rounded border by default (bright lightcyan
+  focus/default border color), integrated title in the top border, padded body,
+  separated footer, bold colored focused styling, and a visible plain gray
+  unfocused border that remains distinguishable. The Finder preview is its own
+  bordered sub-panel; editor split panes reserve gaps rendered as box-drawing
+  borders with bold bright active-adjacent segments and visible gray inactive
+  segments. The single global statusline stays at the absolute bottom.
   Customize with config.ui() (keyhints, cmdline, search, notifications, popup,
   terminal, finder). See docs/UI.md.
 

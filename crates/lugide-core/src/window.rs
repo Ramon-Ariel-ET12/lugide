@@ -138,16 +138,18 @@ impl LayoutNode {
                 SplitDir::Horizontal => {
                     let total = area.height;
                     if total < 2 {
-                        let mut r = area;
-                        r.height = total;
-                        first.place(r, out);
+                        first.place(area, out);
                         return;
                     }
-                    let min_h = if total >= 4 { 2 } else { 1 };
-                    let raw = ((total as f32) * ratio).round() as u16;
-                    let first_h = raw.clamp(min_h, total.saturating_sub(min_h).max(min_h));
-                    let first_h = first_h.min(total.saturating_sub(1)).max(1);
-                    let second_h = total.saturating_sub(first_h).max(1);
+                    // Reserve one row between horizontally stacked panes for a
+                    // visible separator border when there is room for it.
+                    let gap = if total >= 3 { 1 } else { 0 };
+                    let usable = total.saturating_sub(gap).max(1);
+                    let min_h = if usable >= 4 { 2 } else { 1 };
+                    let raw = ((usable as f32) * ratio).round() as u16;
+                    let first_h = raw.clamp(min_h, usable.saturating_sub(min_h).max(min_h));
+                    let first_h = first_h.min(usable.saturating_sub(1)).max(1);
+                    let second_h = usable.saturating_sub(first_h).max(1);
                     let first_rect = WindowRect {
                         window: 0,
                         x: area.x,
@@ -158,7 +160,7 @@ impl LayoutNode {
                     let second_rect = WindowRect {
                         window: 0,
                         x: area.x,
-                        y: area.y.saturating_add(first_h),
+                        y: area.y.saturating_add(first_h).saturating_add(gap),
                         width: area.width,
                         height: second_h,
                     };
@@ -171,11 +173,15 @@ impl LayoutNode {
                         first.place(area, out);
                         return;
                     }
-                    let min_w = if total >= 8 { 4 } else { 1 };
-                    let raw = ((total as f32) * ratio).round() as u16;
-                    let first_w = raw.clamp(min_w, total.saturating_sub(min_w).max(min_w));
-                    let first_w = first_w.min(total.saturating_sub(1)).max(1);
-                    let second_w = total.saturating_sub(first_w).max(1);
+                    // Reserve one column between side-by-side panes for a
+                    // visible separator border when there is room for it.
+                    let gap = if total >= 3 { 1 } else { 0 };
+                    let usable = total.saturating_sub(gap).max(1);
+                    let min_w = if usable >= 8 { 4 } else { 1 };
+                    let raw = ((usable as f32) * ratio).round() as u16;
+                    let first_w = raw.clamp(min_w, usable.saturating_sub(min_w).max(min_w));
+                    let first_w = first_w.min(usable.saturating_sub(1)).max(1);
+                    let second_w = usable.saturating_sub(first_w).max(1);
                     let first_rect = WindowRect {
                         window: 0,
                         x: area.x,
@@ -185,7 +191,7 @@ impl LayoutNode {
                     };
                     let second_rect = WindowRect {
                         window: 0,
-                        x: area.x.saturating_add(first_w),
+                        x: area.x.saturating_add(first_w).saturating_add(gap),
                         y: area.y,
                         width: second_w,
                         height: area.height,

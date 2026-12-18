@@ -57,8 +57,11 @@ to a verified host terminal.
   info/success/warning/error notifications capped at 45% viewport width,
   `:messages` history, confirmation dialogs, popup lists, the two-column fuzzy
   finder with a separately bordered preview panel, and the floating terminal.
-  All defaults work without configuration and can be tuned through `.rs`
-  builders.
+  Editor splits reserve visible box-drawing pane borders/separators with bright
+  bold styling adjacent to the active window and visible gray elsewhere.
+  Default focused border color is bright lightcyan, paired with visible plain
+  gray unfocused borders (never faint DIM-only or dark-teal styling). All
+  defaults work without configuration and can be tuned through `.rs` builders.
 - **Wrapping-aware navigation**: Unicode- and tab-aware visual-line movement
   for `j`/`k`/`gj`/`gk`, half-page and page scrolling, insert-mode arrows, and
   terminal resize handling.

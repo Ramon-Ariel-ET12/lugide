@@ -23,10 +23,16 @@ This validation covers the native UI system and the follow-up completion fixes:
 - **visible default panel borders and focus distinction**: every relevant
   default Card (keyhints, command/search, notifications, finder, separately
   bordered preview sub-panel, confirmation, overlay, terminal) has a visible
-  rounded colored border; focused panels use bold configured colors while
-  unfocused panels render a visible plain gray border (never DIM-only/faded);
-  borders stay intact across resize and narrow layouts, and custom Rust border
-  configuration remains scoped and honored;
+  rounded colored border with bright `lightcyan` default focus/border color;
+  focused panels use bold configured colors while unfocused panels render a
+  visible plain gray border (never DIM-only/faded/dark-teal); borders stay
+  intact across resize and narrow layouts, and custom Rust border configuration
+  remains scoped and honored;
+- **editor split pane boundaries**: adjacent split windows reserve one-cell
+  separator gaps rendered as box-drawing borders (`│`, `─`, junction glyphs),
+  with bold bright active-adjacent segments and visible gray inactive segments;
+  focus changes update styling immediately, and cursor/view/wrap/resize geometry
+  accounts for separator gaps;
 - floating terminal default geometry 80% x 80% of usable viewport (Card chrome
   excluded from PTY content), global `Ctrl-\` toggle, exit code 0 and nonzero
   auto-close/cleanup/focus restoration, hide vs close lifecycle;
@@ -49,15 +55,15 @@ This validation covers the native UI system and the follow-up completion fixes:
 Commands actually executed on Linux/Wayland with rustc/cargo 1.100.1, tmux 3.8a:
 
 - `cargo fmt --all -- --check` — PASS
-- `cargo test --workspace --no-fail-fast` — **152 passed, 0 failed**
+- `cargo test --workspace --no-fail-fast` — **153 passed, 0 failed**
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings` — PASS
 - `cargo check --workspace --all-features --locked` — PASS
 - `cargo build --workspace --release --locked` — PASS
 - `cargo check --manifest-path examples/extensions/Cargo.toml` — PASS
-- `scripts/tmux_qa.sh` against fresh release binary — **91 passed, 0 failed,
+- `scripts/tmux_qa.sh` against fresh release binary — **92 passed, 0 failed,
   0 skipped**
 
-### Test breakdown (152)
+### Test breakdown (153)
 
 | Suite | Passed | Coverage highlights |
 |---|---:|---|
@@ -67,7 +73,7 @@ Commands actually executed on Linux/Wayland with rustc/cargo 1.100.1, tmux 3.8a:
 | `lugide-core` feature tests | 17 | Native hints; global terminal modes; command completion/incremental search preview+cancel; notification history/expiry/disable; `open_path_at`/`focus_buffer_at`; terminal exit focus restoration + hidden exit cleanup; macros/multicursor/directory/statusline/wrapping regressions |
 | `lugide-ex` | 3 | `FindFiles` works, `FindFile` remains Unknown; completion commands; `:FindGrep`/`:FindGitFiles`/`:FindCommands` parsing + `command_names()` |
 | `lugide-finder` | 11 | Provider/session ranking/cancellation; live grep smartcase/ignore/binary/limits/highlight indices; bounded preview/syntax/matches/focus/CRLF/binary/missing/empty/buffer snapshot; latest-wins async preview; query cancellation/stale-generation rejection |
-| `lugide-tui` | 15 | Transparent full-width keyhint panel; prompts/completion/feedback/disabled top fallback/custom border/background; two-column finder preview/focus marker/selected-match highlight; notification 45% cap/compact/wrap/no overlap/custom/disabled; overlay/confirm shared Card; Card header/body/footer/focus; LayoutManager statusline reservation/collision/release/resize; single global statusline/no legacy row/terminal no internal statusline; **default borders and focus-state updates across keyhints, prompt, notification, finder + preview sub-panel, overlay, confirm, terminal; narrow/resize border safety; custom finder/popup border scoping**; floating 80% geometry/content sizes; statusline; directory metadata |
+| `lugide-tui` | 16 | Transparent full-width keyhint panel; prompts/completion/feedback/disabled top fallback/custom border/background; two-column finder preview/focus marker/selected-match highlight; notification 45% cap/compact/wrap/no overlap/custom/disabled; overlay/confirm shared Card; Card header/body/footer/focus; LayoutManager statusline reservation/collision/release/resize; single global statusline/no legacy row/terminal no internal statusline; **default lightcyan/gray borders and focus-state updates across keyhints, prompt, notification, finder + preview sub-panel, overlay, confirm, terminal; narrow/resize border safety; custom finder/popup border scoping**; **editor split pane separators, junctions, focus changes, and narrow resize safety**; floating 80% geometry/content sizes; statusline; directory metadata |
 | `lugide-config` | 7 | New UI defaults (all panel borders default rounded/not none; top cmdline/search; compact spacing; 45% notification cap; 80% terminal; finder defaults), validation rejection, scoped customization, snapshot compatibility/UI overrides |
 | `lugide-config-sdk` | 5 | Complete default snapshot incl. 80% terminal/45% notifications/finder/rounded default borders; typed builders for keyhints/cmdline/search/notifications max width/popup/terminal/finder; invalid builder rejection |
 | `lugide-fs` | 9 | Directory model/plan/rollback/errors regressions |
@@ -79,7 +85,7 @@ Commands actually executed on Linux/Wayland with rustc/cargo 1.100.1, tmux 3.8a:
 
 Isolated server `lugide-qa-e2e`, `-f /dev/null`, temp HOME/XDG/workspace/tmp,
 `SHELL=/bin/sh`, headless clipboard/graphics, cleanup trap; refuses to reuse an
-existing socket. Ran against fresh `target/release/lugide`: **91 passed, 0
+existing socket. Ran against fresh `target/release/lugide`: **92 passed, 0
 failed, 0 skipped**.
 
 ### Key hints / Which-Key (17 checks)
@@ -128,7 +134,7 @@ copy, refresh, unsaved guard E37 + `:e!` discard, Esc close, explicit
 - **Commands source:** `:FindCommands` listed Ex commands, filtering
   `messages`, and Enter pre-filled `:messages` in command line.
 
-### Native UI, cards, borders, statusline, and adjacent regressions (20 checks)
+### Native UI, cards, borders, statusline, and adjacent regressions (21 checks)
 
 - Command popup at top with completion, Tab completion, reflow at 70x20.
 - Search popup top with live count, cancellation restoring prior `/beta [2]`.
@@ -144,7 +150,9 @@ copy, refresh, unsaved guard E37 + `:e!` discard, Esc close, explicit
   `╭─ Messages` title, divider `├`/`┤`, footer `j/k scroll`, with global
   statusline still at bottom.
 - **Default visible borders + focus distinction (`default_panel_borders_and_focus_distinction`):**
-  raw `capture-pane -e` ANSI rows verified visible colored border glyphs for:
+  raw `capture-pane -e` ANSI rows verified visible bright lightcyan (`38;5;14`)
+  colored border glyphs for focused cards and notification/default borders, and
+  visible gray (`38;5;7`) non-bold/non-faint borders for unfocused Which-Key:
   Which-Key, command prompt, notification, Finder outer Card, Finder preview
   sub-panel (separately bordered and unfocused/gray while outer is focused),
   search popup, confirmation dialog, Messages overlay, floating terminal; all
@@ -153,6 +161,13 @@ copy, refresh, unsaved guard E37 + `:e!` discard, Esc close, explicit
   prompt + unfocused notification and focused command prompt + unfocused
   Which-Key were distinguishable; Finder borders survived resize 140x40 →
   100x30 → 140x40.
+- **Editor split pane borders (`editor_split_panes_visible_borders_and_focus`):**
+  `:vs` rendered a visible vertical box-drawing separator between panes with
+  focused bright bold `│`; adding `:sp` rendered a horizontal `─` separator and
+  junction; after `Ctrl-W j` focus move, the top vertical segment switched to
+  visible gray (`38;5;7m│`, not bold) while the active bottom segment switched to
+  bright bold lightcyan (`1m38;5;14m│`); focus styling updated immediately and
+  `:only` restored one pane.
 - `:messages` history/clear regression passes; statusline updates/narrow resize
   pass.
 - Adjacent editor regressions in this group: macros, multicursor, clipboard
@@ -213,6 +228,12 @@ copy, refresh, unsaved guard E37 + `:e!` discard, Esc close, explicit
 - Some native root standalone/motion entries are a curated catalogue of actual
   editor-handled bindings rather than every possible Normal-mode leaf command;
   parameter prompts (`f`, `r`, registers, macros) show compact continuation hints.
+- Editor splits use one-cell separator walls between adjacent windows (with tee/
+  cross junctions), not full frames around every pane or around a single editor
+  window; the global statusline remains the only bottom status element.
+- Default border color is bright `lightcyan`; unfocused borders use visible ANSI
+  gray. Users preferring other palette colors can override each panel's
+  `border_color` through the existing Rust UI builders.
 - Unfocused border color is a shared visible gray default; users can customize
   each panel's focused `border_color` and `inactive_colors` through the shared
   Card API, but there is no new per-panel `inactive_border_color` Rust config

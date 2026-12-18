@@ -127,12 +127,15 @@ limitations of the current milestone.
   messages/history, confirmation dialogs, finder preview, key hints, and the
   floating terminal (see [Native UI](UI.md)). Defaults are complete without
   configuration and can be customized through `config.ui()`. Every panel has a
-  visible rounded border by default; focused panels use bold configured border/
-  title colors while unfocused panels keep a visible plain gray border (never
-  DIM-only/faded). The Finder preview is a separately bordered sub-panel. A
-  centralized layout manager reserves the single global statusline and resolves
-  docked surface collisions per frame; legacy bottom/center positions for
-  command, search, and notifications map to top placement.
+  visible rounded border by default with bright lightcyan focused/default border
+  color; focused panels use bold configured border/title colors while unfocused
+  panels keep a visible plain gray border (never DIM-only/faded/dark teal).
+  Editor split panes reserve one-cell separator gaps rendered as box-drawing
+  borders (active-adjacent segments bold bright, inactive segments visible gray).
+  The Finder preview is a separately bordered sub-panel. A centralized layout
+  manager reserves the single global statusline and resolves docked surface
+  collisions per frame; legacy bottom/center positions for command, search, and
+  notifications map to top placement.
 - The UI style is not a full Noice/Nui clone: there are no Lua/Vimscript
   expressions or arbitrary filter/route/component trees, no animation
   framework, no mouse dismissal for notifications/popups, and no external

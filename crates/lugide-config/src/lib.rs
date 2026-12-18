@@ -494,7 +494,7 @@ impl Default for KeyHintsUiConfig {
             enabled: true,
             transparent: true,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             key_color: "yellow".to_string(),
             desc_color: "reset".to_string(),
             group_color: "magenta".to_string(),
@@ -547,7 +547,7 @@ impl Default for CmdlineUiConfig {
             min_width: 24,
             max_width: 120,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             background: None,
             show_completion: true,
@@ -602,7 +602,7 @@ impl Default for SearchUiConfig {
             min_width: 24,
             max_width: 120,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             background: None,
             show_count: true,
@@ -668,7 +668,7 @@ impl Default for NotificationsUiConfig {
             width: 120,
             max_width_percent: 45,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             info_color: "cyan".to_string(),
             success_color: "green".to_string(),
             warning_color: "yellow".to_string(),
@@ -732,7 +732,7 @@ impl Default for FinderUiConfig {
             min_width: 40,
             min_height: 10,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             background: None,
             preview: true,
@@ -776,7 +776,7 @@ impl Default for PopupUiConfig {
     fn default() -> Self {
         Self {
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             selection_background: "blue".to_string(),
             selection_foreground: "black".to_string(),
@@ -818,7 +818,7 @@ impl Default for TerminalUiConfig {
             min_width: 32,
             min_height: 8,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             background: Some("#11131e".to_string()),
         }
@@ -1787,6 +1787,17 @@ mod tests {
         ] {
             assert_eq!(border, "rounded");
             assert_ne!(border, "none");
+        }
+        for color in [
+            &ui.keyhints.border_color,
+            &ui.cmdline.border_color,
+            &ui.search.border_color,
+            &ui.notifications.border_color,
+            &ui.finder.border_color,
+            &ui.popup.border_color,
+            &ui.terminal.border_color,
+        ] {
+            assert_eq!(color, "lightcyan");
         }
         let mut scoped = ui.clone();
         scoped.popup.border = "none".to_string();

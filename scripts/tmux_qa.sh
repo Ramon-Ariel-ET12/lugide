@@ -2029,6 +2029,72 @@ else
     fail "splits_and_ctrl_w_close" "scratch not active before split test"
 fi
 
+# Editor split panes must render visible focus-aware border separators.
+if wait_screen_all 2000 "alpha one"; then
+    ex_cmd "vs"
+    if wait_count_ge "alpha one" 2 2500; then
+        split_ok=1
+        split_detail=""
+        row1="$(screen | sed -n '1p')"
+        row1_colored="$(colored_screen | sed -n '1p')"
+        if ! printf '%s' "$row1" | grep -q '│'; then
+            split_ok=0; split_detail="vertical split separator border not visible between panes"
+        fi
+        if ! printf '%s' "$row1_colored" | grep -q $'\x1b\\[1m\x1b\\[38;5;14m│'; then
+            split_ok=0; split_detail="active vertical split separator missing focused bright border styling"
+        fi
+        if [ "$split_ok" = "1" ]; then
+            ex_cmd "sp"
+            if wait_count_ge "alpha one" 3 2500; then
+                hline="$(screen | sed -n '20p')"
+                hline_colored="$(colored_screen | sed -n '20p')"
+                if ! printf '%s' "$hline" | grep -q '─'; then
+                    split_ok=0; split_detail="horizontal split separator border not visible between panes"
+                fi
+                if ! printf '%s' "$hline_colored" | grep -q $'\x1b\\[1m\x1b\\[38;5;14m─'; then
+                    split_ok=0; split_detail="active horizontal split separator missing focused bright border styling"
+                fi
+                # Move focus down: separator segments adjacent to the new active
+                # pane become focused while unrelated segments stay visible gray.
+                if [ "$split_ok" = "1" ]; then
+                    send_key C-w
+                    send_key j
+                    sleep 0.15
+                    top_colored="$(colored_screen | sed -n '5p')"
+                    bottom_colored="$(colored_screen | sed -n '25p')"
+                    if printf '%s' "$top_colored" | grep -q $'\x1b\\[1m\x1b\\[38;5;14m│'; then
+                        split_ok=0; split_detail="inactive split separator stayed focused after Ctrl-W j"
+                    fi
+                    if ! printf '%s' "$top_colored" | grep -q $'\x1b\\[38;5;7m│'; then
+                        split_ok=0; split_detail="inactive split separator is not visible in subdued gray"
+                    fi
+                    if ! printf '%s' "$bottom_colored" | grep -q $'\x1b\\[1m\x1b\\[38;5;14m│'; then
+                        split_ok=0; split_detail="new active pane split separator did not become focused"
+                    fi
+                fi
+                ex_cmd "only"
+                wait_screen_absent "alpha one.*alpha one" 2000 || true
+                if [ "$split_ok" = "1" ]; then
+                    pass "editor_split_panes_visible_borders_and_focus" "vertical/horizontal split panes rendered visible box-drawing separators; focused segments used bright bold border, inactive segments stayed visible gray, and focus changes updated styling immediately"
+                else
+                    fail "editor_split_panes_visible_borders_and_focus" "$split_detail"
+                fi
+            else
+                fail "editor_split_panes_visible_borders_and_focus" ":sp did not create three panes for horizontal separator check"
+                ex_cmd "only"
+            fi
+        else
+            fail "editor_split_panes_visible_borders_and_focus" "$split_detail"
+            ex_cmd "only"
+        fi
+    else
+        fail "editor_split_panes_visible_borders_and_focus" ":vs did not create two panes for separator check"
+        ex_cmd "only"
+    fi
+else
+    fail "editor_split_panes_visible_borders_and_focus" "scratch not active before split separator check"
+fi
+
 ex_cmd "bnext"
 if wait_screen_absent "alpha one" 3000; then
     ex_cmd "bprevious"
@@ -2341,7 +2407,7 @@ send_lit " "
 if wait_screen_all 1500 "╭─ NORMAL · prefix <Space>" "Save file"; then
     kh_border_line="$(colored_line_for '╭─ NORMAL · prefix <Space>')"
     if ! printf '%s' "$kh_border_line" | grep -q '╭' || \
-       ! printf '%s' "$kh_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;' ; then
+       ! printf '%s' "$kh_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;14m' ; then
         border_fail "default Which-Key border is not a visible focused colored border"
     fi
     send_key Escape
@@ -2360,12 +2426,12 @@ if wait_screen_all 2500 "ERROR" "E492: Not an editor command: notacommand"; then
         cmd_border_line="$(colored_line_for '╭─ Command')"
         note_border_line="$(colored_line_for '╭─ ✖ ERROR')"
         if ! printf '%s' "$cmd_border_line" | grep -q '╭' || \
-           ! printf '%s' "$cmd_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;' ; then
+           ! printf '%s' "$cmd_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;14m' ; then
             border_fail "command prompt border missing or not prominently focused"
         fi
         if ! printf '%s' "$note_border_line" | grep -q '╭' || \
-           ! printf '%s' "$note_border_line" | grep -q $'\x1b\\[38;5;' ; then
-            border_fail "unfocused notification border missing/not colored"
+           ! printf '%s' "$note_border_line" | grep -q $'\x1b\\[38;5;14m' ; then
+            border_fail "unfocused notification border missing/not bright colored"
         fi
         if printf '%s' "$note_border_line" | grep -q $'\x1b\\[2m\x1b\\[38;5;[0-9]*m╭' ; then
             border_fail "unfocused notification border relies on faint DIM styling"
@@ -2395,8 +2461,8 @@ if wait_screen_all 1800 "COMMAND · prefix z" "╭─ Command"; then
     kh_unfocused_line="$(colored_line_for 'COMMAND · prefix z')"
     prompt_line="$(colored_line_for '╭─ Command')"
     if ! printf '%s' "$kh_unfocused_line" | grep -q '╭' || \
-       ! printf '%s' "$kh_unfocused_line" | grep -q $'\x1b\\[38;5;' ; then
-        border_fail "unfocused Which-Key border is not visibly rendered while command prompt is focused"
+       ! printf '%s' "$kh_unfocused_line" | grep -q $'\x1b\\[38;5;7m' ; then
+        border_fail "unfocused Which-Key border is not visibly rendered in subdued gray while command prompt is focused"
     fi
     if printf '%s' "$kh_unfocused_line" | grep -q $'\x1b\\[1m' ; then
         border_fail "Which-Key border remained bold/focused while command prompt had focus"

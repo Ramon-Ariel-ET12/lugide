@@ -22,12 +22,20 @@ All floating surfaces use `crates/lugide-tui/src/ui.rs`:
   (`border = "rounded"`, colored border; a border is never disabled unless the
   user explicitly configures `border("none")` for that surface).
 - Focus follows the actual active input surface each frame: focused cards use
-  bold configured border/title colors; unfocused panels use a visible plain gray
-  (or configured inactive) border and title — never `DIM`-only/faded styling
-  that can disappear depending on the terminal. Unfocused borders remain
-  visible, so adjacent and temporarily unfocused panels are still clearly
-  bounded and distinguishable. Borders remain intact across resize and narrow
-  layouts, and padding/body geometry accounts for border dimensions.
+  bold configured border/title colors; the default border color is bright
+  `lightcyan` (visible on dark terminal themes); unfocused panels use a visible
+  plain gray (or configured inactive) border and title — never `DIM`-only or
+  dark-teal/faded styling that can disappear depending on the terminal.
+  Unfocused borders remain visible, so adjacent and temporarily unfocused panels
+  are still clearly bounded and distinguishable. Borders remain intact across
+  resize and narrow layouts, and padding/body geometry accounts for border
+  dimensions.
+- **Editor split panes** reserve a one-cell row/column between adjacent windows
+  and render box-drawing border separators (`│`, `─`, and tee/cross junctions).
+  Segments touching the active editor window use bold bright border styling;
+  segments between inactive panes stay visible in subdued gray. Separator gaps
+  are included in window layout, cursor/view sizing, wrapping, and resize
+  calculations so content never overwrites pane boundaries.
 - Placement and collision management:
   - `LayoutManager` reserves the single global statusline row at the absolute
     bottom and computes the usable editor area above it.
@@ -114,7 +122,7 @@ config.ui()
     .keyhints()
     .transparent(true)
     .border("rounded")
-    .border_color("cyan")
+    .border_color("lightcyan")
     .key_color("yellow")
     .desc_color("reset")
     .group_color("magenta")

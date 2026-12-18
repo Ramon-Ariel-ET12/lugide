@@ -1514,7 +1514,7 @@ impl Default for KeyHintsUiBuilder {
             enabled: true,
             transparent: true,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             key_color: "yellow".to_string(),
             desc_color: "reset".to_string(),
             group_color: "magenta".to_string(),
@@ -1630,7 +1630,7 @@ impl Default for CmdlineUiBuilder {
             min_width: 24,
             max_width: 120,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             background: None,
             show_completion: true,
@@ -1762,7 +1762,7 @@ impl Default for SearchUiBuilder {
             min_width: 24,
             max_width: 120,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             background: None,
             show_count: true,
@@ -1902,7 +1902,7 @@ impl Default for NotificationsUiBuilder {
             width: 120,
             max_width_percent: 45,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             info_color: "cyan".to_string(),
             success_color: "green".to_string(),
             warning_color: "yellow".to_string(),
@@ -2074,7 +2074,7 @@ impl Default for PopupUiBuilder {
     fn default() -> Self {
         Self {
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             selection_background: "blue".to_string(),
             selection_foreground: "black".to_string(),
@@ -2161,7 +2161,7 @@ impl Default for TerminalUiBuilder {
             min_width: 32,
             min_height: 8,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             background: Some("#11131e".to_string()),
         }
@@ -2270,7 +2270,7 @@ impl Default for FinderUiBuilder {
             min_width: 40,
             min_height: 10,
             border: "rounded".to_string(),
-            border_color: "cyan".to_string(),
+            border_color: "lightcyan".to_string(),
             title_color: "yellow".to_string(),
             background: None,
             preview: true,
@@ -2881,10 +2881,10 @@ mod tests {
         assert!(snapshot.contains("\"max_width_percent\":45"));
         assert!(snapshot.contains("\"finder\":{\"width_percent\":88,\"height_percent\":85"));
         for marker in [
-            "\"keyhints\":{\"enabled\":true,\"transparent\":true,\"border\":\"rounded\"",
+            "\"keyhints\":{\"enabled\":true,\"transparent\":true,\"border\":\"rounded\",\"border_color\":\"lightcyan\"",
             "\"cmdline\":{\"enabled\":true,\"position\":\"top\"",
-            "\"finder\":{\"width_percent\":88,\"height_percent\":85,\"min_width\":40,\"min_height\":10,\"border\":\"rounded\"",
-            "\"terminal\":{\"width_percent\":80,\"height_percent\":80,\"min_width\":32,\"min_height\":8,\"border\":\"rounded\"",
+            "\"finder\":{\"width_percent\":88,\"height_percent\":85,\"min_width\":40,\"min_height\":10,\"border\":\"rounded\",\"border_color\":\"lightcyan\"",
+            "\"terminal\":{\"width_percent\":80,\"height_percent\":80,\"min_width\":32,\"min_height\":8,\"border\":\"rounded\",\"border_color\":\"lightcyan\"",
         ] {
             assert!(snapshot.contains(marker), "missing default UI marker {marker}");
         }

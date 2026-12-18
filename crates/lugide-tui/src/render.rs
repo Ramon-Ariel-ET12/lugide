@@ -6,7 +6,7 @@ use crate::{FinderDisplay, FinderRow, Overlay, PlacementSpec};
 use lugide_config::{KeyHintsUiConfig, Options, UiConfig};
 use lugide_core::{
     keyhints::KeyHintState, Buffer, BufferId, CmdlineKind, Cursor, Editor, MessageLevel, Mode,
-    VisualKind, VisualSelection, WindowRect,
+    VisualKind, VisualSelection, WindowId, WindowRect,
 };
 use lugide_syntax::HighlightGroup;
 use lugide_terminal::{TermCell, TermColor, TerminalManager, TerminalSnapshot};
@@ -14,6 +14,7 @@ use ratatui::buffer::Buffer as RenderBuffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
+use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -454,6 +455,7 @@ pub(crate) fn render_frame(
             rects,
             cell_px,
             graphics_any,
+            &palette,
         );
         if let Some(rect) = layout.terminal {
             render_floating_terminal(
@@ -596,6 +598,7 @@ pub(crate) fn nudge_wrap_scroll(editor: &mut Editor, rects: &[WindowRect]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_editor(
     buf: &mut RenderBuffer,
     area: Rect,
@@ -604,6 +607,7 @@ fn render_editor(
     rects: &[WindowRect],
     cell_px: Option<(u32, u32)>,
     graphics_any: bool,
+    palette: &UiPalette,
 ) -> (Option<(u16, u16)>, Vec<PlacementSpec>) {
     let mode = editor.mode();
     let active_wid = editor.active_window_id();
@@ -697,7 +701,177 @@ fn render_editor(
         }
     }
 
+    draw_split_separators(buf, area, rects, active_wid, palette);
     (cursor, placements)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SplitCell {
+    vertical: bool,
+    horizontal: bool,
+}
+
+/// Draw visible box-drawing borders in the one-cell gaps reserved between
+/// editor split panes. Segments touching the active window use the focused
+/// bold configured border color; other split segments stay visible in the
+/// subdued unfocused color. Junction glyphs are derived from segment neighbors.
+fn draw_split_separators(
+    buf: &mut RenderBuffer,
+    area: Rect,
+    rects: &[WindowRect],
+    active_wid: WindowId,
+    palette: &UiPalette,
+) {
+    if rects.len() < 2 || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut cells: BTreeMap<(u16, u16), SplitCell> = BTreeMap::new();
+    let mark = |cells: &mut BTreeMap<(u16, u16), SplitCell>,
+                x: u16,
+                y: u16,
+                vertical: bool,
+                horizontal: bool| {
+        if x < area.left() || x >= area.right() || y < area.top() || y >= area.bottom() {
+            return;
+        }
+        let entry = cells.entry((x, y)).or_default();
+        entry.vertical |= vertical;
+        entry.horizontal |= horizontal;
+    };
+
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            let a = &rects[i];
+            let b = &rects[j];
+            // Side-by-side panes: gap column between left.right() and right.x.
+            for (left, right) in [(a, b), (b, a)] {
+                if left.x.saturating_add(left.width).saturating_add(1) == right.x {
+                    let x = left.x.saturating_add(left.width);
+                    let y0 = left.y.max(right.y);
+                    let y1 = left
+                        .y
+                        .saturating_add(left.height)
+                        .min(right.y.saturating_add(right.height));
+                    for y in y0..y1 {
+                        mark(&mut cells, x, y, true, false);
+                    }
+                }
+            }
+            // Stacked panes: gap row between top.bottom() and bottom.y.
+            for (top, bottom) in [(a, b), (b, a)] {
+                if top.y.saturating_add(top.height).saturating_add(1) == bottom.y {
+                    let y = top.y.saturating_add(top.height);
+                    let x0 = top.x.max(bottom.x);
+                    let x1 = top
+                        .x
+                        .saturating_add(top.width)
+                        .min(bottom.x.saturating_add(bottom.width));
+                    for x in x0..x1 {
+                        mark(&mut cells, x, y, false, true);
+                    }
+                }
+            }
+        }
+    }
+
+    // Extend endpoints to meet at junctions in asymmetric/2x2 layouts.
+    for _ in 0..3 {
+        let snapshot = cells.clone();
+        for (&(x, y), cell) in &snapshot {
+            if cell.horizontal {
+                for nx in [x.checked_sub(1), x.checked_add(1)].into_iter().flatten() {
+                    let meets_vertical = [
+                        y.checked_sub(1).map(|yy| (nx, yy)),
+                        y.checked_add(1).map(|yy| (nx, yy)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|key| snapshot.get(&key).is_some_and(|c| c.vertical));
+                    if meets_vertical {
+                        mark(&mut cells, nx, y, true, true);
+                    }
+                }
+            }
+            if cell.vertical {
+                for ny in [y.checked_sub(1), y.checked_add(1)].into_iter().flatten() {
+                    let meets_horizontal = [
+                        x.checked_sub(1).map(|xx| (xx, ny)),
+                        x.checked_add(1).map(|xx| (xx, ny)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|key| snapshot.get(&key).is_some_and(|c| c.horizontal));
+                    if meets_horizontal {
+                        mark(&mut cells, x, ny, true, true);
+                    }
+                }
+            }
+        }
+    }
+
+    let vertical_at = |x: Option<u16>, y: Option<u16>| -> bool {
+        x.zip(y)
+            .and_then(|key| cells.get(&key))
+            .is_some_and(|cell| cell.vertical)
+    };
+    let horizontal_at = |x: Option<u16>, y: Option<u16>| -> bool {
+        x.zip(y)
+            .and_then(|key| cells.get(&key))
+            .is_some_and(|cell| cell.horizontal)
+    };
+    let focused_style = Style::default()
+        .fg(palette.border)
+        .add_modifier(Modifier::BOLD);
+    let unfocused_style = Style::default().fg(palette.inactive);
+
+    for (&(x, y), cell) in &cells {
+        let up = vertical_at(Some(x), y.checked_sub(1));
+        let down = vertical_at(Some(x), y.checked_add(1));
+        let left = horizontal_at(x.checked_sub(1), Some(y));
+        let right = horizontal_at(x.checked_add(1), Some(y));
+        let glyph = if cell.vertical && cell.horizontal {
+            match (up, down, left, right) {
+                (true, true, true, true) => '┼',
+                (true, true, false, true) => '├',
+                (true, true, true, false) => '┤',
+                (false, true, true, true) => '┬',
+                (true, false, true, true) => '┴',
+                (true, true, _, _) => '│',
+                (_, _, true, true) => '─',
+                _ if cell.vertical => '│',
+                _ => '─',
+            }
+        } else if cell.vertical {
+            '│'
+        } else {
+            '─'
+        };
+        let touches_active = rects.iter().any(|r| {
+            if r.window != active_wid {
+                return false;
+            }
+            let right = r.x.saturating_add(r.width);
+            let bottom = r.y.saturating_add(r.height);
+            if cell.vertical && (x == r.x.saturating_sub(1) || x == right) && y >= r.y && y < bottom
+            {
+                return true;
+            }
+            if cell.horizontal
+                && (y == r.y.saturating_sub(1) || y == bottom)
+                && x >= r.x
+                && x < right
+            {
+                return true;
+            }
+            false
+        });
+        let style = if touches_active {
+            focused_style
+        } else {
+            unfocused_style
+        };
+        ui::put_cell(buf, area, x, y, glyph, style);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3474,7 +3648,7 @@ mod tests {
         let spec = CardSpec::new(
             "Title",
             BorderKind::Rounded,
-            Color::Cyan,
+            Color::LightCyan,
             Color::Yellow,
             None,
         )
@@ -3700,7 +3874,7 @@ mod tests {
         );
         let cell = focused.cell((panel.rect.x, panel.rect.y)).unwrap();
         assert_eq!(cell.symbol(), "╭");
-        assert_eq!(cell.fg, Color::Cyan);
+        assert_eq!(cell.fg, Color::LightCyan);
         assert!(cell.modifier.contains(Modifier::BOLD));
         let mut unfocused = RenderBuffer::empty(area);
         render_key_hints(
@@ -3726,7 +3900,7 @@ mod tests {
             let _ = render_prompt_popup(&mut buffer, area, rect, &editor, &palette);
             let cell = buffer.cell((rect.x, rect.y)).unwrap();
             assert_eq!(cell.symbol(), "╭", "prompt border missing for {prefix}");
-            assert_eq!(cell.fg, Color::Cyan);
+            assert_eq!(cell.fg, Color::LightCyan);
             assert!(cell.modifier.contains(Modifier::BOLD));
             press(&mut editor, KeyEvent::plain(KeyCode::Esc));
         }
@@ -3799,7 +3973,7 @@ mod tests {
         );
         let outer = finder_buf.cell((popup.x, popup.y)).unwrap();
         assert_eq!(outer.symbol(), "╭");
-        assert_eq!(outer.fg, Color::Cyan);
+        assert_eq!(outer.fg, Color::LightCyan);
         assert!(outer.modifier.contains(Modifier::BOLD));
         let inner_corners: Vec<_> = (0..finder_area.height)
             .flat_map(|y| (0..finder_area.width).map(move |x| (x, y)))
@@ -3872,7 +4046,7 @@ mod tests {
             .cell((notify_card.rect.x, notify_card.rect.y))
             .unwrap();
         assert_eq!(notify_cell.symbol(), "╭");
-        assert_eq!(notify_cell.fg, Color::Cyan);
+        assert_eq!(notify_cell.fg, Color::LightCyan);
         assert!(!notify_cell.modifier.contains(Modifier::DIM));
         editor.dismiss_notifications();
 
@@ -3891,7 +4065,7 @@ mod tests {
         );
         let ov = ov_buf.cell((overlay_rect.x, overlay_rect.y)).unwrap();
         assert_eq!(ov.symbol(), "╭");
-        assert_eq!(ov.fg, Color::Cyan);
+        assert_eq!(ov.fg, Color::LightCyan);
         assert!(ov.modifier.contains(Modifier::BOLD));
         let mut ov_unfocused = RenderBuffer::empty(area);
         render_overlay(
@@ -3923,7 +4097,7 @@ mod tests {
         );
         let confirm_cell = confirm_buf.cell((confirm_rect.x, confirm_rect.y)).unwrap();
         assert_eq!(confirm_cell.symbol(), "╭");
-        assert_eq!(confirm_cell.fg, Color::Cyan);
+        assert_eq!(confirm_cell.fg, Color::LightCyan);
         assert!(confirm_cell.modifier.contains(Modifier::BOLD));
         press(&mut editor, KeyEvent::char('n'));
 
@@ -3949,7 +4123,7 @@ mod tests {
             .cell((term_rect.x, term_rect.y))
             .unwrap();
         assert_eq!(term_cell.symbol(), "╭");
-        assert_eq!(term_cell.fg, Color::Cyan);
+        assert_eq!(term_cell.fg, Color::LightCyan);
         assert!(term_cell.modifier.contains(Modifier::BOLD));
 
         let mut unfocused_term = RenderBuffer::empty(finder_area);
@@ -4014,7 +4188,7 @@ mod tests {
         let (buf, kh_rect, _) = draw_focus(&focus_editor, &hints);
         let cell = buf.cell((kh_rect.x, kh_rect.y)).unwrap();
         assert_eq!(cell.symbol(), "╭");
-        assert_eq!(cell.fg, Color::Cyan);
+        assert_eq!(cell.fg, Color::LightCyan);
         assert!(cell.modifier.contains(Modifier::BOLD));
 
         press(&mut focus_editor, KeyEvent::char(':'));
@@ -4027,14 +4201,14 @@ mod tests {
         assert!(!kh_cell.modifier.contains(Modifier::DIM));
         let prompt_cell = buf.cell((prompt_rect.x, prompt_rect.y)).unwrap();
         assert_eq!(prompt_cell.symbol(), "╭");
-        assert_eq!(prompt_cell.fg, Color::Cyan);
+        assert_eq!(prompt_cell.fg, Color::LightCyan);
         assert!(prompt_cell.modifier.contains(Modifier::BOLD));
 
         press(&mut focus_editor, KeyEvent::plain(KeyCode::Esc));
         let (buf, kh_rect, _) = draw_focus(&focus_editor, &hints);
         let cell = buf.cell((kh_rect.x, kh_rect.y)).unwrap();
         assert_eq!(cell.symbol(), "╭");
-        assert_eq!(cell.fg, Color::Cyan);
+        assert_eq!(cell.fg, Color::LightCyan);
         assert!(cell.modifier.contains(Modifier::BOLD));
 
         // Narrow terminal dimensions: borders stay intact and never corrupt
@@ -4120,5 +4294,202 @@ mod tests {
             "╯"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn split_panes_render_visible_focus_aware_separators_and_survive_resize() {
+        let dir = temp_dir("split-separators");
+        let file = dir.join("split.txt");
+        std::fs::write(&file, "split pane content\nsecond line\n").unwrap();
+        let mut editor = Editor::new(Options::default(), dir.clone());
+        editor.open_files(std::slice::from_ref(&file));
+        editor.set_view_sizes(&[(editor.active_window_id(), 100, 29)]);
+
+        editor.execute_ex_text("vsplit");
+        let rects = editor.layout(100, 29);
+        assert_eq!(rects.len(), 2);
+        assert!(
+            rects[0].x.saturating_add(rects[0].width).saturating_add(1) == rects[1].x
+                || rects[1].x.saturating_add(rects[1].width).saturating_add(1) == rects[0].x,
+            "vertical split must reserve one separator column: {rects:?}"
+        );
+        let gap_x = rects
+            .iter()
+            .map(|r| r.x.saturating_add(r.width))
+            .find(|x| *x < 100)
+            .unwrap();
+
+        let draw = |editor: &mut Editor, w: u16, h: u16| -> (RenderBuffer, Vec<WindowRect>) {
+            let area_h = h.saturating_sub(1).max(1);
+            let rects = editor.layout(w, area_h);
+            let sizes: Vec<_> = rects
+                .iter()
+                .map(|r| (r.window, r.width, r.height))
+                .collect();
+            editor.set_view_sizes(&sizes);
+            let rects = editor.layout(w, area_h);
+            let terminals = TerminalManager::new();
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))
+                .expect("test terminal");
+            let rects_ref = &rects;
+            terminal
+                .draw(|frame| {
+                    render_frame(
+                        frame, editor, &terminals, None, None, None, rects_ref, None, false,
+                    );
+                })
+                .expect("draw split frame");
+            (terminal.backend().buffer().clone(), rects)
+        };
+
+        let (buf, _) = draw(&mut editor, 100, 30);
+        let sep = buf.cell((gap_x, 2)).unwrap();
+        assert_eq!(sep.symbol(), "│", "vertical split border missing");
+        assert_eq!(sep.fg, Color::LightCyan);
+        assert!(sep.modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            buffer_text(&buf).matches("split pane content").count(),
+            2,
+            "both panes must still render their content"
+        );
+
+        // Split the active pane horizontally to create focused and unfocused
+        // segments plus a junction between split panes.
+        editor.execute_ex_text("split");
+        let (buf, rects) = draw(&mut editor, 100, 30);
+        assert_eq!(rects.len(), 3);
+        let active = editor.active_window_id();
+        let active_rect = rects.iter().find(|r| r.window == active).copied().unwrap();
+        let other_rects: Vec<_> = rects
+            .iter()
+            .filter(|r| r.window != active)
+            .copied()
+            .collect();
+        assert_eq!(other_rects.len(), 2);
+        // The horizontal separator lies in the gap row within the split subtree.
+        let horizontal_y = rects
+            .iter()
+            .find_map(|r| {
+                let y = r.y.saturating_add(r.height);
+                let has_below = rects.iter().any(|other| other.y == y.saturating_add(1));
+                has_below.then_some(y)
+            })
+            .expect("horizontal split gap row");
+        let horizontal = buf.cell((active_rect.x + 1, horizontal_y)).unwrap();
+        assert_eq!(horizontal.symbol(), "─", "horizontal split border missing");
+        assert_eq!(horizontal.fg, Color::LightCyan);
+        assert!(horizontal.modifier.contains(Modifier::BOLD));
+
+        // A vertical segment not touching the active pane is visible but
+        // unfocused (gray, not bold, not DIM).
+        let unfocused_y = other_rects
+            .iter()
+            .find(|r| {
+                !ranges_touch_vertical(**r, active_rect)
+                    && r.x > 0
+                    && r.y >= horizontal_y.saturating_add(1)
+            })
+            .map(|r| r.y + 1)
+            .or_else(|| {
+                other_rects
+                    .iter()
+                    .filter(|r| !rects_touch(**r, active_rect))
+                    .map(|r| r.y + 1)
+                    .next()
+            });
+        if let Some(y) = unfocused_y {
+            let cell = buf.cell((gap_x, y)).unwrap();
+            assert_eq!(cell.symbol(), "│");
+            assert_eq!(cell.fg, Color::Gray);
+            assert!(!cell.modifier.contains(Modifier::BOLD));
+            assert!(!cell.modifier.contains(Modifier::DIM));
+        }
+
+        // Junction cells connect the separator lines.
+        let junction = buf
+            .cell((gap_x, horizontal_y))
+            .or_else(|| {
+                buf.cell((
+                    active_rect.x.saturating_add(active_rect.width),
+                    horizontal_y,
+                ))
+            })
+            .unwrap();
+        assert!(
+            matches!(junction.symbol(), "├" | "┤" | "┬" | "┴" | "┼" | "│" | "─"),
+            "split junction border missing: {}",
+            junction.symbol()
+        );
+
+        // Move focus down to the bottom pane: split segment focus styling
+        // updates immediately based on actual active window.
+        let before_focus = editor.active_window_id();
+        editor.handle_key(KeyEvent::ctrl('w'));
+        editor.handle_key(KeyEvent::char('j'));
+        assert_ne!(
+            before_focus,
+            editor.active_window_id(),
+            "Ctrl-W j should move active focus to a lower window"
+        );
+        let (buf, rects) = draw(&mut editor, 100, 30);
+        let active = editor.active_window_id();
+        let active_rect = rects.iter().find(|r| r.window == active).copied().unwrap();
+        let active_sep_y = active_rect.y.saturating_add(1).min(
+            active_rect
+                .y
+                .saturating_add(active_rect.height.saturating_sub(1)),
+        );
+        let active_sep = buf.cell((gap_x, active_sep_y)).unwrap();
+        assert_eq!(active_sep.symbol(), "│");
+        assert_eq!(active_sep.fg, Color::LightCyan);
+        assert!(active_sep.modifier.contains(Modifier::BOLD));
+        // A segment between two now-inactive panes switches to visible gray.
+        if let Some(top_inactive) = rects
+            .iter()
+            .find(|r| r.window != active && r.y < active_rect.y)
+            .copied()
+        {
+            let inactive_sep = buf.cell((gap_x, top_inactive.y + 1)).unwrap();
+            assert_eq!(inactive_sep.symbol(), "│");
+            assert_eq!(inactive_sep.fg, Color::Gray);
+            assert!(!inactive_sep.modifier.contains(Modifier::BOLD));
+        }
+
+        // Narrow resize remains safe: panes do not overlap, gaps/borders remain.
+        let (narrow_buf, narrow_rects) = draw(&mut editor, 40, 12);
+        assert_eq!(narrow_rects.len(), 3);
+        for a in &narrow_rects {
+            assert!(a.x.saturating_add(a.width) <= 40);
+            assert!(a.y.saturating_add(a.height) <= 11);
+            for b in &narrow_rects {
+                if a.window == b.window {
+                    continue;
+                }
+                let overlaps = a.x < b.x.saturating_add(b.width)
+                    && b.x < a.x.saturating_add(a.width)
+                    && a.y < b.y.saturating_add(b.height)
+                    && b.y < a.y.saturating_add(a.height);
+                assert!(
+                    !overlaps,
+                    "split panes overlap after narrow resize: {a:?} {b:?}"
+                );
+            }
+        }
+        assert!(
+            buffer_text(&narrow_buf).contains('│') || buffer_text(&narrow_buf).contains('─'),
+            "split borders disappeared on narrow resize"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn ranges_touch_vertical(rect: WindowRect, active: WindowRect) -> bool {
+        rect.x <= active.x.saturating_add(active.width)
+            && active.x <= rect.x.saturating_add(rect.width)
+    }
+
+    fn rects_touch(a: WindowRect, b: WindowRect) -> bool {
+        a.x < b.x.saturating_add(b.width)
+            && b.x < a.x.saturating_add(a.width)
+            && a.y < b.y.saturating_add(b.height)
+            && b.y < a.y.saturating_add(a.height)
     }
 }
