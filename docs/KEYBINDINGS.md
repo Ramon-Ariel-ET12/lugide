@@ -27,17 +27,23 @@ was removed because native `Ctrl-W c` / `Ctrl-W q` already manage windows; no
 leader shortcut duplicates native window-management commands.
 
 Any valid incomplete shortcut prefix opens the full-width bottom which-key
-panel: Space leader mappings, custom/extension mappings, native `Ctrl-W`, `g`,
-`z`, operator-pending motions/text objects, Visual `g`, Insert `Ctrl-R`, and
-parameter prefixes. The panel is transparent by default, sits above the global
-statusline, and stays visible no matter how long you pause; it closes when the
-mapping completes, `Esc` cancels, or an unrelated key abandons the prefix.
-During any pending mapping or native prefix, `Backspace` rewinds the last key
-(repeatedly down to the root mapping view) without editing text or forwarding
-to a PTY; normal `Backspace` works again when no prefix is active. An ordinary
-standalone key with no continuation shows no panel. Press `<Leader>f` for
-nested hints. Runtime `:map`/`:nmap`/`:unmap`, Rust-configuration rebuilds
-(including leader changes), and extension mappings update hints automatically.
+panel: Space leader mappings, custom/config/runtime/extension mappings, native
+`Ctrl-W`, `g`, `z`, operator-pending motions/text objects, Visual `g`, Insert
+`Ctrl-R`, and parameter prefixes. The panel is transparent by default (with a
+visible border), sits above the global statusline, and stays visible no matter
+how long you pause; it closes when the mapping completes, `Esc` cancels, or an
+unrelated key abandons the prefix. During any pending mapping or native prefix,
+`Backspace` rewinds the last key (repeatedly through arbitrary depth) without
+editing text or forwarding to a PTY; normal `Backspace` works again when no
+prefix is active. An ordinary standalone key with no continuation shows no
+panel. Press `<Leader>f` for nested hints. Rewinding to empty shows the complete
+root catalogue for the current mode — Leader, native `Ctrl-W`/`g`/`z`/`d`/
+`c`/`y` groups, standalone native bindings such as `v`, and registered user/
+config/runtime/extension mappings — without duplicates. The root view is
+display-only and does not consume the next key, so `Ctrl-W`, `g`, `d`, or `v`
+still dispatch normally. Runtime `:map`/`:nmap`/`:unmap`, Rust-configuration
+rebuilds (including leader changes), mode changes, and extension mappings update
+hints automatically.
 
 ## Modes
 

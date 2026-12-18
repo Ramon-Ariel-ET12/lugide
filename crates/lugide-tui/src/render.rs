@@ -48,6 +48,7 @@ struct NotificationCardLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusTarget {
     Editor,
+    KeyHints,
     Prompt,
     Confirm,
     Finder,
@@ -127,6 +128,11 @@ impl FrameLayout {
                     frame.keyhints = Some(panel);
                 }
             }
+        }
+        // Which-Key is a passive panel: it receives the focused border only
+        // when no active input surface (prompt/terminal/etc.) owns focus.
+        if frame.keyhints.is_some() && frame.focused == FocusTarget::Editor {
+            frame.focused = FocusTarget::KeyHints;
         }
 
         // Command-line / search prompt: always top anchored.
@@ -458,6 +464,7 @@ pub(crate) fn render_frame(
                 terminals,
                 cell_px,
                 graphics_any,
+                layout.focused == FocusTarget::Terminal,
                 &mut cursor,
                 &mut placements,
             );
@@ -518,6 +525,7 @@ pub(crate) fn render_frame(
                 hints,
                 &editor.ui_config().keyhints,
                 &palette,
+                layout.focused == FocusTarget::KeyHints,
             );
         }
         render_global_statusline(buf, area, layout.statusline, editor, terminals);
@@ -701,13 +709,14 @@ fn render_floating_terminal(
     terminals: &TerminalManager,
     cell_px: Option<(u32, u32)>,
     graphics_any: bool,
+    focused: bool,
     cursor_out: &mut Option<(u16, u16)>,
     placements: &mut Vec<PlacementSpec>,
 ) {
     let Some(view) = editor.floating_terminal() else {
         return;
     };
-    if !view.visible || panel.width < 4 || panel.height < 4 {
+    if !view.visible || panel.width < 2 || panel.height < 2 {
         return;
     }
     let terminal_ui = &editor.ui_config().terminal;
@@ -731,12 +740,12 @@ fn render_floating_terminal(
     )
     .footer(footer, ui::color_from_spec("gray"))
     .padding(Padding::none())
-    .focus(if editor.mode() == Mode::Terminal {
+    .focus(if focused {
         FocusState::Focused
     } else {
         FocusState::Unfocused
     })
-    .inactive_colors(ui::color_from_spec("darkgray"), ui::color_from_spec("gray"));
+    .inactive_colors(Color::Gray, Color::Gray);
     let chrome = ui::render_card(buf, area, panel, &spec);
     let content = chrome.body;
     if content.width == 0 || content.height == 0 {
@@ -747,7 +756,7 @@ fn render_floating_terminal(
     match &snap {
         Some(s) => {
             render_terminal_grid(buf, content, s);
-            if editor.mode() == Mode::Terminal {
+            if focused {
                 if let Some((cr, cc)) = s.cursor {
                     let max_x = content.x.saturating_add(content.width.saturating_sub(1));
                     let max_y = content.y.saturating_add(content.height.saturating_sub(1));
@@ -1564,7 +1573,7 @@ fn render_overlay(
     } else {
         FocusState::Unfocused
     })
-    .inactive_colors(palette.muted, palette.muted);
+    .inactive_colors(palette.inactive, palette.inactive);
     let chrome = ui::render_card(buf, area, popup, &spec);
     let content = chrome.body;
     if content.width == 0 || content.height == 0 {
@@ -1596,7 +1605,7 @@ fn render_finder(
     palette: &UiPalette,
     focused: bool,
 ) -> Option<(u16, u16)> {
-    if popup.width < 8 || popup.height < 5 {
+    if popup.width == 0 || popup.height == 0 {
         return None;
     }
     let finder_cfg = &ui_config.finder;
@@ -1632,7 +1641,7 @@ fn render_finder(
     } else {
         FocusState::Unfocused
     })
-    .inactive_colors(palette.muted, palette.muted);
+    .inactive_colors(palette.inactive, palette.inactive);
     let chrome = ui::render_card(buf, area, popup, &spec);
     let body = chrome.body;
     if body.width == 0 || body.height < 3 {
@@ -1646,30 +1655,30 @@ fn render_finder(
         .bg(bg)
         .add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(palette.muted).bg(bg);
-    let border_dim = Style::default().fg(palette.border).bg(bg);
 
     // Two-column Telescope-style layout: left input/results, right preview.
-    let (left_w, right_x, right_w, divider_x) = if show_preview {
-        let right_w =
-            ((u32::from(body.width) * u32::from(finder_cfg.preview_width_percent)) / 100) as u16;
-        let right_w = right_w.max(20).min(body.width.saturating_sub(22));
-        let left_w = body.width.saturating_sub(right_w).saturating_sub(1).max(1);
-        let divider_x = body.x.saturating_add(left_w);
+    // The preview is its own bordered sub-Card; its left border is also the
+    // visible column separator.
+    let (left_w, preview_rect) = if show_preview {
+        let max_preview = body.width.saturating_sub(22);
+        let preview_w = (((u32::from(body.width) * u32::from(finder_cfg.preview_width_percent))
+            / 100) as u16)
+            .max(20)
+            .min(max_preview.max(1));
+        let preview_w = preview_w.min(body.width.saturating_sub(1)).max(1);
+        let left_w = body.width.saturating_sub(preview_w).max(1);
         (
             left_w,
-            divider_x.saturating_add(1),
-            right_w.saturating_sub(1),
-            Some(divider_x),
+            Some(Rect::new(
+                body.x.saturating_add(left_w),
+                body.y,
+                preview_w,
+                body.height,
+            )),
         )
     } else {
-        (body.width, body.x, 0u16, None)
+        (body.width, None)
     };
-
-    if let Some(divider_x) = divider_x {
-        for y in body.y..body.bottom() {
-            ui::put_cell(buf, area, divider_x, y, '│', border_dim);
-        }
-    }
 
     // Left: search input with real cursor and horizontal scrolling.
     let input_styles = ui::InputStyle {
@@ -1812,8 +1821,8 @@ fn render_finder(
         }
     }
 
-    // Right: bounded synchronized preview with syntax and match highlighting.
-    if show_preview && right_w > 0 {
+    // Right: bounded synchronized preview inside a visible bordered sub-panel.
+    if let Some(preview_rect) = preview_rect {
         let preview = finder.preview.as_ref();
         let header = match preview {
             Some(preview) if !preview.title.is_empty() => {
@@ -1827,34 +1836,29 @@ fn render_finder(
             Some(_) => "Preview".to_string(),
             None => "Preview".to_string(),
         };
-        ui::put_text(
-            buf,
-            area,
-            right_x,
-            body.y,
-            right_w as usize,
+        let preview_bg = ui::option_color(&finder_cfg.background).or(palette.popup_background);
+        let preview_spec = CardSpec::new(
             &header,
-            accent,
-        );
-        let sep: String = "─".repeat(right_w as usize);
-        ui::put_text(
-            buf,
-            area,
-            right_x,
-            body.y.saturating_add(1),
-            right_w as usize,
-            &sep,
-            dim,
-        );
-        if visible_rows > 0 {
+            BorderKind::parse(&finder_cfg.border),
+            ui::color_from_spec(&finder_cfg.border_color),
+            ui::color_from_spec(&finder_cfg.title_color),
+            preview_bg,
+        )
+        .padding(Padding::none())
+        .focus(FocusState::Unfocused)
+        .inactive_colors(palette.inactive, palette.inactive);
+        let preview_chrome = ui::render_card(buf, area, preview_rect, &preview_spec);
+        let preview_area = preview_chrome.body;
+        let preview_rows = preview_area.height as usize;
+        if preview_area.width > 0 && preview_rows > 0 {
             match preview {
                 None => {
                     ui::put_text(
                         buf,
                         area,
-                        right_x,
-                        list_top,
-                        right_w as usize,
+                        preview_area.x,
+                        preview_area.y,
+                        preview_area.width as usize,
                         "No preview",
                         dim,
                     );
@@ -1870,15 +1874,15 @@ fn render_finder(
                     ui::put_text(
                         buf,
                         area,
-                        right_x,
-                        list_top,
-                        right_w as usize,
+                        preview_area.x,
+                        preview_area.y,
+                        preview_area.width as usize,
                         &message,
                         dim,
                     );
                 }
                 Some(preview) => {
-                    let max_start = preview.lines.len().saturating_sub(visible_rows);
+                    let max_start = preview.lines.len().saturating_sub(preview_rows);
                     let mut start = preview.scroll.min(max_start);
                     // On fresh selection/query (scroll 0) keep the focused grep
                     // line visible; explicit preview scrolling is respected.
@@ -1886,8 +1890,8 @@ fn render_finder(
                         if let Some(focus) = preview.focused_line {
                             if focus < start {
                                 start = focus;
-                            } else if focus >= start + visible_rows {
-                                start = focus.saturating_add(1).saturating_sub(visible_rows);
+                            } else if focus >= start + preview_rows {
+                                start = focus.saturating_add(1).saturating_sub(preview_rows);
                             }
                         }
                     }
@@ -1903,10 +1907,10 @@ fn render_finder(
                         .iter()
                         .enumerate()
                         .skip(start)
-                        .take(visible_rows)
+                        .take(preview_rows)
                     {
-                        let y = list_top.saturating_add((offset - start) as u16);
-                        let mut x = right_x;
+                        let y = preview_area.y.saturating_add((offset - start) as u16);
+                        let mut x = preview_area.x;
                         let marker = if line.is_focus { "▌" } else { " " };
                         let marker_style = if line.is_focus { accent } else { dim };
                         ui::put_text(buf, area, x, y, 1, marker, marker_style);
@@ -1915,7 +1919,9 @@ fn render_finder(
                         let number_style = if line.is_focus { accent } else { dim };
                         ui::put_text(buf, area, x, y, number_width + 1, &number, number_style);
                         x = x.saturating_add(number_width as u16 + 1);
-                        let text_w = right_w.saturating_sub(1 + number_width as u16 + 1);
+                        let text_w = preview_area
+                            .width
+                            .saturating_sub(1 + number_width as u16 + 1);
                         render_preview_text(
                             buf,
                             area,
@@ -2062,6 +2068,7 @@ fn render_key_hints(
     hints: &KeyHintState,
     config: &KeyHintsUiConfig,
     palette: &UiPalette,
+    focused: bool,
 ) {
     if panel.rect.width < 4 || panel.rect.height < 3 {
         return;
@@ -2094,7 +2101,12 @@ fn render_key_hints(
     )
     .footer(&panel.footer, palette.muted)
     .padding(Padding::horizontal(1))
-    .focus(FocusState::Focused);
+    .focus(if focused {
+        FocusState::Focused
+    } else {
+        FocusState::Unfocused
+    })
+    .inactive_colors(palette.inactive, palette.inactive);
     let chrome = ui::render_card(buf, area, panel.rect, &spec);
     let content = chrome.body;
     if content.width == 0 || content.height == 0 {
@@ -2253,7 +2265,8 @@ fn render_prompt_popup(
     )
     .footer(footer, palette.muted)
     .padding(Padding::horizontal(1))
-    .focus(FocusState::Focused);
+    .focus(FocusState::Focused)
+    .inactive_colors(palette.inactive, palette.inactive);
     let chrome = ui::render_card(buf, area, popup, &spec);
     let content = chrome.body;
     if content.width == 0 || content.height == 0 {
@@ -2393,7 +2406,7 @@ fn render_confirm_popup(
     } else {
         FocusState::Unfocused
     })
-    .inactive_colors(palette.muted, palette.muted);
+    .inactive_colors(palette.inactive, palette.inactive);
     let chrome = ui::render_card(buf, area, popup, &spec);
     let content = chrome.body;
     let lines = ui::wrap_text_natural(prompt.trim_end(), content.width.max(1) as usize);
@@ -2757,7 +2770,7 @@ mod tests {
     use super::*;
     use crate::{FinderPreview, FinderPreviewHighlight, FinderPreviewLine, FinderRow};
     use lugide_core::keyhints::KeyHintEntry;
-    use lugide_input::{KeyCode, MapMode};
+    use lugide_input::{KeyCode, KeyEvent, MapMode};
     use ratatui::buffer::Buffer as RenderBuffer;
 
     fn buffer_text(buffer: &RenderBuffer) -> String {
@@ -2786,7 +2799,7 @@ mod tests {
         let Some(panel) = layout_key_hints(&mut manager, work, hints, config) else {
             return;
         };
-        render_key_hints(buffer, area, &panel, hints, config, palette);
+        render_key_hints(buffer, area, &panel, hints, config, palette, true);
     }
 
     #[test]
@@ -3489,17 +3502,30 @@ mod tests {
             .modifier
             .contains(Modifier::BOLD));
 
-        // Unfocused cards use a visibly different (dim + muted) style and
-        // borderless/news cards without footers/titles still render safely.
+        // Unfocused cards keep a visible border with a plain subdued color,
+        // never relying on SGR DIM (which can vanish on some terminals).
         let mut unfocused = RenderBuffer::empty(area);
         let mut unfocused_spec = spec.clone();
         unfocused_spec.focus = FocusState::Unfocused;
-        unfocused_spec.inactive_border_color = Some(Color::DarkGray);
+        unfocused_spec.inactive_border_color = Some(Color::Gray);
         unfocused_spec.inactive_title_color = Some(Color::Gray);
         ui::render_card(&mut unfocused, area, area, &unfocused_spec);
         let cell = unfocused.cell((0, 0)).unwrap();
-        assert!(cell.modifier.contains(Modifier::DIM));
-        assert_eq!(cell.fg, Color::DarkGray);
+        assert_eq!(cell.symbol(), "╭");
+        assert!(!cell.modifier.contains(Modifier::DIM));
+        assert!(!cell.modifier.contains(Modifier::BOLD));
+        assert_eq!(cell.fg, Color::Gray);
+        // With no explicit inactive color, the shared Card default remains a
+        // visible gray border (not the focused color and not hidden).
+        let mut default_unfocused = RenderBuffer::empty(area);
+        let mut default_spec = spec.clone();
+        default_spec.focus = FocusState::Unfocused;
+        ui::render_card(&mut default_unfocused, area, area, &default_spec);
+        let default_cell = default_unfocused.cell((0, 0)).unwrap();
+        assert_eq!(default_cell.symbol(), "╭");
+        assert_eq!(default_cell.fg, Color::Gray);
+        assert!(!default_cell.modifier.contains(Modifier::DIM));
+        assert!(!default_cell.modifier.contains(Modifier::BOLD));
 
         let mut plain = RenderBuffer::empty(Rect::new(0, 0, 12, 3));
         let no_chrome = CardSpec::new("", BorderKind::None, Color::Reset, Color::Reset, None);
@@ -3623,6 +3649,475 @@ mod tests {
         assert!(
             term_text.contains('╭'),
             "bordered card missing: {term_text}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn default_panels_have_visible_borders_and_focus_states_update() {
+        let dir = temp_dir("borders");
+        let file = dir.join("alpha.txt");
+        std::fs::write(&file, "fn main() {}\n// second\n").unwrap();
+        let mut editor = Editor::new(Options::default(), dir.clone());
+        editor.open_files(std::slice::from_ref(&file));
+        editor.set_view_sizes(&[(editor.active_window_id(), 100, 28)]);
+        let ui = UiConfig::default();
+        let palette = UiPalette::from_ui(&ui);
+        let hints = KeyHintState {
+            mode: MapMode::Normal,
+            prefix: "(root)".to_string(),
+            entries: vec![
+                KeyHintEntry {
+                    next_key: "g".to_string(),
+                    remaining: "g".to_string(),
+                    description: "g motions".to_string(),
+                    group: true,
+                },
+                KeyHintEntry {
+                    next_key: "v".to_string(),
+                    remaining: "v".to_string(),
+                    description: "Enter Visual mode".to_string(),
+                    group: false,
+                },
+            ],
+        };
+
+        // Default Which-Key Card: visible border, focused bold cyan vs visible
+        // unfocused gray border (never DIM-only).
+        let area = Rect::new(0, 0, 100, 24);
+        let mut manager = LayoutManager::new(area);
+        let work_area = manager.work_area();
+        let panel =
+            layout_key_hints(&mut manager, work_area, &hints, &ui.keyhints).expect("keyhint panel");
+        let mut focused = RenderBuffer::empty(area);
+        render_key_hints(
+            &mut focused,
+            area,
+            &panel,
+            &hints,
+            &ui.keyhints,
+            &palette,
+            true,
+        );
+        let cell = focused.cell((panel.rect.x, panel.rect.y)).unwrap();
+        assert_eq!(cell.symbol(), "╭");
+        assert_eq!(cell.fg, Color::Cyan);
+        assert!(cell.modifier.contains(Modifier::BOLD));
+        let mut unfocused = RenderBuffer::empty(area);
+        render_key_hints(
+            &mut unfocused,
+            area,
+            &panel,
+            &hints,
+            &ui.keyhints,
+            &palette,
+            false,
+        );
+        let cell = unfocused.cell((panel.rect.x, panel.rect.y)).unwrap();
+        assert_eq!(cell.symbol(), "╭");
+        assert_eq!(cell.fg, Color::Gray);
+        assert!(!cell.modifier.contains(Modifier::BOLD));
+        assert!(!cell.modifier.contains(Modifier::DIM));
+
+        // Default command and search panels have visible focused borders.
+        for prefix in [":", "/"] {
+            press_text(&mut editor, prefix);
+            let rect = prompt_rect(area, &editor);
+            let mut buffer = RenderBuffer::empty(area);
+            let _ = render_prompt_popup(&mut buffer, area, rect, &editor, &palette);
+            let cell = buffer.cell((rect.x, rect.y)).unwrap();
+            assert_eq!(cell.symbol(), "╭", "prompt border missing for {prefix}");
+            assert_eq!(cell.fg, Color::Cyan);
+            assert!(cell.modifier.contains(Modifier::BOLD));
+            press(&mut editor, KeyEvent::plain(KeyCode::Esc));
+        }
+
+        // Default Finder outer Card + independently bordered preview sub-panel.
+        let display = FinderDisplay {
+            query: "a".to_string(),
+            cursor: 1,
+            kind_label: "files".to_string(),
+            result_count: 1,
+            rows: vec![FinderRow {
+                title: "alpha.txt".to_string(),
+                subtitle: "/tmp/alpha.txt".to_string(),
+                indices: vec![0],
+                subtitle_indices: vec![],
+            }],
+            selected: 0,
+            loading: false,
+            empty_text: None,
+            preview_enabled: true,
+            preview: Some(FinderPreview {
+                title: "/tmp/alpha.txt".to_string(),
+                first_line: 1,
+                total_lines: 2,
+                lines: vec![
+                    FinderPreviewLine {
+                        number: 1,
+                        text: "fn main() {}".to_string(),
+                        syntax: vec![],
+                        matches: vec![],
+                        is_focus: true,
+                    },
+                    FinderPreviewLine {
+                        number: 2,
+                        text: "// second".to_string(),
+                        syntax: vec![],
+                        matches: vec![],
+                        is_focus: false,
+                    },
+                ],
+                focused_line: Some(0),
+                selected_match: None,
+                truncated: false,
+                loading: false,
+                message: None,
+                scroll: 0,
+            }),
+        };
+        let finder_area = Rect::new(0, 0, 100, 30);
+        let mut finder_manager = LayoutManager::new(finder_area);
+        let popup = finder_manager
+            .place_centered(
+                SurfaceId::Finder,
+                ui.finder.width_percent,
+                ui.finder.height_percent,
+                ui.finder.min_width,
+                ui.finder.min_height,
+                0,
+            )
+            .unwrap();
+        let mut finder_buf = RenderBuffer::empty(finder_area);
+        render_finder(
+            &mut finder_buf,
+            finder_area,
+            popup,
+            &display,
+            &ui,
+            &palette,
+            true,
+        );
+        let outer = finder_buf.cell((popup.x, popup.y)).unwrap();
+        assert_eq!(outer.symbol(), "╭");
+        assert_eq!(outer.fg, Color::Cyan);
+        assert!(outer.modifier.contains(Modifier::BOLD));
+        let inner_corners: Vec<_> = (0..finder_area.height)
+            .flat_map(|y| (0..finder_area.width).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                finder_buf
+                    .cell((*x, *y))
+                    .is_some_and(|cell| cell.symbol() == "╭")
+            })
+            .collect();
+        assert!(
+            inner_corners.len() >= 2,
+            "preview sub-panel border missing: {inner_corners:?}"
+        );
+        let preview_corner = inner_corners
+            .iter()
+            .find(|(x, y)| *x > popup.x && *y == popup.y + 1)
+            .copied()
+            .or_else(|| {
+                inner_corners
+                    .iter()
+                    .copied()
+                    .find(|(x, y)| (*x, *y) != (popup.x, popup.y))
+            })
+            .expect("preview border corner");
+        let preview_cell = finder_buf.cell(preview_corner).unwrap();
+        assert_eq!(preview_cell.fg, Color::Gray);
+        assert!(!preview_cell.modifier.contains(Modifier::DIM));
+        assert!(!preview_cell.modifier.contains(Modifier::BOLD));
+
+        // Custom borders remain scoped and visible (finder single, overlay
+        // double via popup config).
+        let mut custom = UiConfig::default();
+        custom.finder.border = "single".to_string();
+        custom.finder.border_color = "magenta".to_string();
+        custom.popup.border = "double".to_string();
+        let custom_palette = UiPalette::from_ui(&custom);
+        let mut custom_finder = RenderBuffer::empty(finder_area);
+        render_finder(
+            &mut custom_finder,
+            finder_area,
+            popup,
+            &display,
+            &custom,
+            &custom_palette,
+            true,
+        );
+        let custom_outer = custom_finder.cell((popup.x, popup.y)).unwrap();
+        assert_eq!(custom_outer.symbol(), "┌");
+        assert_eq!(custom_outer.fg, Color::Magenta);
+        assert!(custom_outer.modifier.contains(Modifier::BOLD));
+
+        // Notifications remain visible closed Cards even though they never
+        // take keyboard focus.
+        editor.notify(MessageLevel::Info, "border visibility notice");
+        let notify_layout = FrameLayout::compute(finder_area, &editor, None, None, None);
+        let notify_card = notify_layout
+            .notifications
+            .iter()
+            .find(|card| card.title.contains("INFO"))
+            .expect("notification card");
+        let mut notify_buf = RenderBuffer::empty(finder_area);
+        render_notifications(
+            &mut notify_buf,
+            finder_area,
+            &notify_layout.notifications,
+            &editor,
+            &palette,
+        );
+        let notify_cell = notify_buf
+            .cell((notify_card.rect.x, notify_card.rect.y))
+            .unwrap();
+        assert_eq!(notify_cell.symbol(), "╭");
+        assert_eq!(notify_cell.fg, Color::Cyan);
+        assert!(!notify_cell.modifier.contains(Modifier::DIM));
+        editor.dismiss_notifications();
+
+        // Overlay and confirmation dialogs use visible focused/unfocused borders.
+        let overlay = Overlay::new("Messages", "body line".to_string());
+        let overlay_rect = Rect::new(5, 5, 40, 8);
+        let mut ov_buf = RenderBuffer::empty(area);
+        render_overlay(
+            &mut ov_buf,
+            area,
+            overlay_rect,
+            &overlay,
+            &ui,
+            &palette,
+            true,
+        );
+        let ov = ov_buf.cell((overlay_rect.x, overlay_rect.y)).unwrap();
+        assert_eq!(ov.symbol(), "╭");
+        assert_eq!(ov.fg, Color::Cyan);
+        assert!(ov.modifier.contains(Modifier::BOLD));
+        let mut ov_unfocused = RenderBuffer::empty(area);
+        render_overlay(
+            &mut ov_unfocused,
+            area,
+            overlay_rect,
+            &overlay,
+            &ui,
+            &palette,
+            false,
+        );
+        let ov = ov_unfocused.cell((overlay_rect.x, overlay_rect.y)).unwrap();
+        assert_eq!(ov.symbol(), "╭");
+        assert_eq!(ov.fg, Color::Gray);
+        assert!(!ov.modifier.contains(Modifier::DIM));
+
+        press_text(&mut editor, ":s/main/other/c");
+        press(&mut editor, KeyEvent::plain(KeyCode::Enter));
+        let confirm_layout = FrameLayout::compute(finder_area, &editor, None, None, None);
+        let confirm_rect = confirm_layout.confirm.expect("confirm rect");
+        let mut confirm_buf = RenderBuffer::empty(finder_area);
+        render_confirm_popup(
+            &mut confirm_buf,
+            finder_area,
+            confirm_rect,
+            &editor,
+            &palette,
+            true,
+        );
+        let confirm_cell = confirm_buf.cell((confirm_rect.x, confirm_rect.y)).unwrap();
+        assert_eq!(confirm_cell.symbol(), "╭");
+        assert_eq!(confirm_cell.fg, Color::Cyan);
+        assert!(confirm_cell.modifier.contains(Modifier::BOLD));
+        press(&mut editor, KeyEvent::char('n'));
+
+        // Floating terminal Card: focused and unfocused borders are visible and
+        // distinct; it is driven by actual focus passed from the layout.
+        editor.toggle_floating_terminal();
+        let terminal_layout = FrameLayout::compute(finder_area, &editor, None, None, None);
+        let term_rect = terminal_layout.terminal.expect("terminal rect");
+        let terminals = TerminalManager::new();
+        let rects = editor.layout(100, 29);
+        let mut frame_term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+            .expect("test terminal");
+        frame_term
+            .draw(|frame| {
+                render_frame(
+                    frame, &editor, &terminals, None, None, None, &rects, None, false,
+                );
+            })
+            .expect("draw terminal");
+        let term_cell = frame_term
+            .backend()
+            .buffer()
+            .cell((term_rect.x, term_rect.y))
+            .unwrap();
+        assert_eq!(term_cell.symbol(), "╭");
+        assert_eq!(term_cell.fg, Color::Cyan);
+        assert!(term_cell.modifier.contains(Modifier::BOLD));
+
+        let mut unfocused_term = RenderBuffer::empty(finder_area);
+        let mut cursor_out = None;
+        let mut placements = Vec::new();
+        render_floating_terminal(
+            &mut unfocused_term,
+            finder_area,
+            term_rect,
+            &editor,
+            &terminals,
+            None,
+            false,
+            false,
+            &mut cursor_out,
+            &mut placements,
+        );
+        let term_cell = unfocused_term.cell((term_rect.x, term_rect.y)).unwrap();
+        assert_eq!(term_cell.symbol(), "╭");
+        assert_eq!(term_cell.fg, Color::Gray);
+        assert!(!term_cell.modifier.contains(Modifier::DIM));
+
+        // Focus follows the actual active surface per frame: entering
+        // command-line takes focus from Which-Key immediately, then returning
+        // restores its focused border.
+        let mut focus_editor = Editor::new(Options::default(), dir.clone());
+        focus_editor.open_files(std::slice::from_ref(&file));
+        focus_editor.set_view_sizes(&[(focus_editor.active_window_id(), 100, 28)]);
+        let focus_area = Rect::new(0, 0, 100, 30);
+        let draw_focus = |editor: &Editor,
+                          hints: &KeyHintState|
+         -> (RenderBuffer, Rect, Option<Rect>) {
+            let layout = FrameLayout::compute(focus_area, editor, None, None, Some(hints));
+            let kh = layout.keyhints.as_ref().map(|panel| panel.rect);
+            let prompt = layout.prompt;
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+                .expect("test terminal");
+            let rects = editor.layout(100, 29);
+            let terminals = TerminalManager::new();
+            terminal
+                .draw(|frame| {
+                    render_frame(
+                        frame,
+                        editor,
+                        &terminals,
+                        None,
+                        None,
+                        Some(hints),
+                        &rects,
+                        None,
+                        false,
+                    );
+                })
+                .expect("draw focus frame");
+            let _ = &terminals;
+            (
+                terminal.backend().buffer().clone(),
+                kh.expect("keyhint rect"),
+                prompt,
+            )
+        };
+        let (buf, kh_rect, _) = draw_focus(&focus_editor, &hints);
+        let cell = buf.cell((kh_rect.x, kh_rect.y)).unwrap();
+        assert_eq!(cell.symbol(), "╭");
+        assert_eq!(cell.fg, Color::Cyan);
+        assert!(cell.modifier.contains(Modifier::BOLD));
+
+        press(&mut focus_editor, KeyEvent::char(':'));
+        let (buf, kh_rect, prompt_rect) = draw_focus(&focus_editor, &hints);
+        let prompt_rect = prompt_rect.expect("prompt rect");
+        let kh_cell = buf.cell((kh_rect.x, kh_rect.y)).unwrap();
+        assert_eq!(kh_cell.symbol(), "╭");
+        assert_eq!(kh_cell.fg, Color::Gray);
+        assert!(!kh_cell.modifier.contains(Modifier::BOLD));
+        assert!(!kh_cell.modifier.contains(Modifier::DIM));
+        let prompt_cell = buf.cell((prompt_rect.x, prompt_rect.y)).unwrap();
+        assert_eq!(prompt_cell.symbol(), "╭");
+        assert_eq!(prompt_cell.fg, Color::Cyan);
+        assert!(prompt_cell.modifier.contains(Modifier::BOLD));
+
+        press(&mut focus_editor, KeyEvent::plain(KeyCode::Esc));
+        let (buf, kh_rect, _) = draw_focus(&focus_editor, &hints);
+        let cell = buf.cell((kh_rect.x, kh_rect.y)).unwrap();
+        assert_eq!(cell.symbol(), "╭");
+        assert_eq!(cell.fg, Color::Cyan);
+        assert!(cell.modifier.contains(Modifier::BOLD));
+
+        // Narrow terminal dimensions: borders stay intact and never corrupt
+        // content/corners across finder, terminal, overlay.
+        let narrow_area = Rect::new(0, 0, 24, 8);
+        let mut narrow_manager = LayoutManager::new(narrow_area);
+        let narrow_popup = narrow_manager
+            .place_centered(SurfaceId::Finder, 88, 85, 24, 6, 0)
+            .unwrap();
+        let mut narrow_buf = RenderBuffer::empty(narrow_area);
+        render_finder(
+            &mut narrow_buf,
+            narrow_area,
+            narrow_popup,
+            &FinderDisplay {
+                query: String::new(),
+                cursor: 0,
+                kind_label: "files".to_string(),
+                result_count: 0,
+                rows: Vec::new(),
+                selected: 0,
+                loading: false,
+                empty_text: Some("No matches".to_string()),
+                preview_enabled: true,
+                preview: None,
+            },
+            &ui,
+            &palette,
+            true,
+        );
+        assert_eq!(
+            narrow_buf
+                .cell((narrow_popup.x, narrow_popup.y))
+                .unwrap()
+                .symbol(),
+            "╭"
+        );
+        assert_eq!(
+            narrow_buf
+                .cell((
+                    narrow_popup.x + narrow_popup.width - 1,
+                    narrow_popup.y + narrow_popup.height - 1
+                ))
+                .unwrap()
+                .symbol(),
+            "╯"
+        );
+        let mut narrow_term_editor = Editor::new(Options::default(), dir.clone());
+        narrow_term_editor.toggle_floating_terminal();
+        let narrow_layout =
+            FrameLayout::compute(narrow_area, &narrow_term_editor, None, None, None);
+        let narrow_term = narrow_layout.terminal.expect("narrow terminal rect");
+        let mut narrow_term_buf = RenderBuffer::empty(narrow_area);
+        let mut cursor_out = None;
+        let mut placements = Vec::new();
+        render_floating_terminal(
+            &mut narrow_term_buf,
+            narrow_area,
+            narrow_term,
+            &narrow_term_editor,
+            &terminals,
+            None,
+            false,
+            true,
+            &mut cursor_out,
+            &mut placements,
+        );
+        assert_eq!(
+            narrow_term_buf
+                .cell((narrow_term.x, narrow_term.y))
+                .unwrap()
+                .symbol(),
+            "╭"
+        );
+        assert_eq!(
+            narrow_term_buf
+                .cell((
+                    narrow_term.x + narrow_term.width - 1,
+                    narrow_term.y + narrow_term.height - 1
+                ))
+                .unwrap()
+                .symbol(),
+            "╯"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -126,10 +126,13 @@ limitations of the current milestone.
   command/search popups, completion suggestions, compact notifications,
   messages/history, confirmation dialogs, finder preview, key hints, and the
   floating terminal (see [Native UI](UI.md)). Defaults are complete without
-  configuration and can be customized through `config.ui()`. A centralized
-  layout manager reserves the single global statusline and resolves docked
-  surface collisions per frame; legacy bottom/center positions for command,
-  search, and notifications map to top placement.
+  configuration and can be customized through `config.ui()`. Every panel has a
+  visible rounded border by default; focused panels use bold configured border/
+  title colors while unfocused panels keep a visible plain gray border (never
+  DIM-only/faded). The Finder preview is a separately bordered sub-panel. A
+  centralized layout manager reserves the single global statusline and resolves
+  docked surface collisions per frame; legacy bottom/center positions for
+  command, search, and notifications map to top placement.
 - The UI style is not a full Noice/Nui clone: there are no Lua/Vimscript
   expressions or arbitrary filter/route/component trees, no animation
   framework, no mouse dismissal for notifications/popups, and no external
@@ -143,18 +146,23 @@ limitations of the current milestone.
   `Ctrl-D`/`Ctrl-U`, PageUp/PageDown, and Insert arrow keys. `H`/`M`/`L` and
   half-page scrolling still use logical lines for viewport positioning where
   wrapped folds are collapsed. Smooth scrolling animations are not implemented.
-- Which-key hints are a transparent full-width bottom panel showing next-key
-  groups and descriptions from the real registry plus curated native prefixes
-  (`Ctrl-W`, `g`, `z`, operator-pending/text objects, Visual `g`, Insert
-  `Ctrl-R`). They never hide on an inactivity timer; exact mappings dispatch
-  immediately (deterministic over longer prefixes), non-exact prefixes wait
-  indefinitely until completion or `Esc`. Backspace rewinds active mapping and
-  native prefixes (repeatedly down to a root mapping view) without forwarding
-  keys; normal Backspace resumes once no prefix is active. Custom arbitrary
-  grouping trees and `<expr>` conditions are not supported; parameter-taking
-  prompts (`f`, `r`, registers, macros) show a compact `<char>`/register-group
-  hint rather than every possible character. The legacy `timeoutlen` field is
-  accepted for snapshot compatibility but does not flush pending prefixes.
+- Which-key hints are a transparent full-width bottom panel with a visible
+  border, showing next-key groups and descriptions from the real effective
+  registry plus one native editor binding catalogue (`Ctrl-W`, `g`, `z`,
+  operator groups `d`/`c`/`y`, operator-pending/text objects, Visual `g`, Insert
+  `Ctrl-R`, standalone entries such as `v`). Rewinding to empty shows the
+  complete mode-specific root catalogue (Leader, native groups/standalone
+  bindings, and user/config/runtime/extension mappings, deduplicated); the root
+  view is display-only and the next key dispatches normally. They never hide on
+  an inactivity timer; exact mappings dispatch immediately (deterministic over
+  longer prefixes), non-exact prefixes wait indefinitely until completion or
+  `Esc`. Backspace rewinds active mapping and native prefixes (including counts)
+  without forwarding keys; normal Backspace resumes once no prefix is active,
+  and stale cross-mode prefixes are cleared. Custom arbitrary grouping trees
+  and `<expr>` conditions are not supported; parameter-taking prompts (`f`,
+  `r`, registers, macros) show a compact `<char>`/register-group hint rather
+  than every possible character. The legacy `timeoutlen` field is accepted for
+  snapshot compatibility but does not flush pending prefixes.
 - Message history is in-memory (500 entries), coalesces consecutive identical
   messages, preserves multiline text, and is not persisted. Stacked
   notifications default to 4 s for non-errors; errors persist until dismissed

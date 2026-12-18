@@ -1774,6 +1774,26 @@ mod tests {
         assert_eq!(ui.finder.width_percent, 88);
         assert_eq!(ui.finder.height_percent, 85);
         assert!(ui.finder.preview);
+        // Every panel default enables a visible consistent border; customizing
+        // one surface's border does not disable unrelated panel borders.
+        for border in [
+            &ui.keyhints.border,
+            &ui.cmdline.border,
+            &ui.search.border,
+            &ui.notifications.border,
+            &ui.finder.border,
+            &ui.popup.border,
+            &ui.terminal.border,
+        ] {
+            assert_eq!(border, "rounded");
+            assert_ne!(border, "none");
+        }
+        let mut scoped = ui.clone();
+        scoped.popup.border = "none".to_string();
+        assert_eq!(scoped.finder.border, "rounded");
+        assert_eq!(scoped.keyhints.border, "rounded");
+        assert_eq!(scoped.terminal.border, "rounded");
+        assert!(scoped.validate().is_ok());
 
         let mut custom = ui.clone();
         custom.keyhints.transparent = false;

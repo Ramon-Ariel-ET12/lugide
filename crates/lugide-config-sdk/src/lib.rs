@@ -2880,6 +2880,14 @@ mod tests {
         assert!(snapshot.contains("\"notifications\":{\"enabled\":true,\"position\":\"top_right\""));
         assert!(snapshot.contains("\"max_width_percent\":45"));
         assert!(snapshot.contains("\"finder\":{\"width_percent\":88,\"height_percent\":85"));
+        for marker in [
+            "\"keyhints\":{\"enabled\":true,\"transparent\":true,\"border\":\"rounded\"",
+            "\"cmdline\":{\"enabled\":true,\"position\":\"top\"",
+            "\"finder\":{\"width_percent\":88,\"height_percent\":85,\"min_width\":40,\"min_height\":10,\"border\":\"rounded\"",
+            "\"terminal\":{\"width_percent\":80,\"height_percent\":80,\"min_width\":32,\"min_height\":8,\"border\":\"rounded\"",
+        ] {
+            assert!(snapshot.contains(marker), "missing default UI marker {marker}");
+        }
         for id in ["mode", "filename", "filetype", "position", "progress"] {
             assert!(snapshot.contains(&format!("\"id\":\"{id}\"")));
         }

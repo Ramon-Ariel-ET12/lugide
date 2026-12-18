@@ -1,7 +1,7 @@
 //! Keyboard event types, key notation parsing, and the mode-aware mapping engine.
 
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -222,6 +222,17 @@ pub enum MapMode {
     Terminal,
 }
 
+/// Provenance of a mapping in the effective registry. Ownership matters for
+/// configuration rebuilds, extension reloads, and display metadata; it is not
+/// inferred from human-readable descriptions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MappingOrigin {
+    Builtin,
+    Config,
+    Extension(String),
+    Runtime,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapping {
     pub mode: MapMode,
@@ -237,6 +248,7 @@ pub struct Mapping {
 #[derive(Debug, Clone)]
 pub struct MappingEngine {
     mappings: Vec<Mapping>,
+    origins: HashMap<(MapMode, Vec<KeyEvent>), MappingOrigin>,
     leader: Option<KeyEvent>,
     timeout_ms: u64,
     pending: Vec<KeyEvent>,
@@ -247,6 +259,7 @@ impl Default for MappingEngine {
     fn default() -> Self {
         Self {
             mappings: Vec::new(),
+            origins: HashMap::new(),
             leader: Some(KeyEvent::char(' ')),
             timeout_ms: 1000,
             pending: Vec::new(),
@@ -323,13 +336,42 @@ impl MappingEngine {
                 "empty left-hand side".to_string(),
             ));
         }
+        self.set_mapping_with_origin(
+            mode,
+            lhs,
+            rhs,
+            recursive,
+            description,
+            MappingOrigin::Runtime,
+        )
+    }
+
+    /// Insert or replace an effective mapping with explicit provenance.
+    /// The last registration for a given (mode, lhs) wins; pending prefixes are
+    /// normalized against the resulting effective registry.
+    pub fn set_mapping_with_origin(
+        &mut self,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: Option<String>,
+        origin: MappingOrigin,
+    ) -> Result<(), InputError> {
+        if lhs.is_empty() {
+            return Err(InputError::InvalidMapping(
+                "empty left-hand side".to_string(),
+            ));
+        }
+        let builtin = matches!(origin, MappingOrigin::Builtin);
+        let origin_key = (mode, lhs.clone());
         let mapping = Mapping {
             mode,
             lhs,
             rhs,
             recursive,
             description,
-            builtin: false,
+            builtin,
         };
         let existing = self
             .mappings
@@ -339,8 +381,49 @@ impl MappingEngine {
             Some(index) => self.mappings[index] = mapping,
             None => self.mappings.push(mapping),
         }
+        self.origins.insert(origin_key, origin);
         self.normalize_pending();
         Ok(())
+    }
+
+    /// Register a mapping from the Rust configuration snapshot.
+    pub fn set_config_mapping(
+        &mut self,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: Option<String>,
+    ) -> Result<(), InputError> {
+        self.set_mapping_with_origin(
+            mode,
+            lhs,
+            rhs,
+            recursive,
+            description,
+            MappingOrigin::Config,
+        )
+    }
+
+    /// Register a mapping owned by an extension. Extensions must not replace
+    /// explicit built-in/config/runtime mappings; callers decide conflicts.
+    pub fn set_extension_mapping(
+        &mut self,
+        owner: impl Into<String>,
+        mode: MapMode,
+        lhs: Vec<KeyEvent>,
+        rhs: Vec<KeyEvent>,
+        recursive: bool,
+        description: Option<String>,
+    ) -> Result<(), InputError> {
+        self.set_mapping_with_origin(
+            mode,
+            lhs,
+            rhs,
+            recursive,
+            description,
+            MappingOrigin::Extension(owner.into()),
+        )
     }
 
     /// Insert or replace an application-provided default mapping with a description.
@@ -353,29 +436,58 @@ impl MappingEngine {
         recursive: bool,
         description: impl Into<String>,
     ) -> Result<(), InputError> {
-        if lhs.is_empty() {
-            return Err(InputError::InvalidMapping(
-                "empty left-hand side".to_string(),
-            ));
-        }
-        let mapping = Mapping {
+        self.set_mapping_with_origin(
             mode,
             lhs,
             rhs,
             recursive,
-            description: Some(description.into()),
-            builtin: true,
-        };
-        let existing = self
-            .mappings
-            .iter()
-            .position(|m| m.mode == mapping.mode && m.lhs == mapping.lhs);
-        match existing {
-            Some(index) => self.mappings[index] = mapping,
-            None => self.mappings.push(mapping),
+            Some(description.into()),
+            MappingOrigin::Builtin,
+        )
+    }
+
+    /// Remove extension-owned mappings (all extensions, or just `owner`).
+    /// Explicit built-in/config/runtime mappings are left untouched.
+    pub fn remove_extension_mappings(&mut self, owner: Option<&str>) -> usize {
+        let mut remove_keys = Vec::new();
+        for mapping in &self.mappings {
+            let Some(origin) = self.origins.get(&(mapping.mode, mapping.lhs.clone())) else {
+                continue;
+            };
+            if let MappingOrigin::Extension(recorded) = origin {
+                if owner.is_none_or(|target| target == recorded) {
+                    remove_keys.push((mapping.mode, mapping.lhs.clone()));
+                }
+            }
+        }
+        if remove_keys.is_empty() {
+            return 0;
+        }
+        self.mappings.retain(|mapping| {
+            !remove_keys
+                .iter()
+                .any(|(mode, lhs)| *mode == mapping.mode && *lhs == mapping.lhs)
+        });
+        for key in &remove_keys {
+            self.origins.remove(key);
         }
         self.normalize_pending();
-        Ok(())
+        remove_keys.len()
+    }
+
+    /// Provenance of an effective mapping in this engine.
+    pub fn mapping_origin(&self, mode: MapMode, lhs: &[KeyEvent]) -> Option<MappingOrigin> {
+        self.origins.get(&(mode, lhs.to_vec())).cloned()
+    }
+
+    /// Provenance for a `Mapping` returned by `mappings()`.
+    pub fn origin(&self, mapping: &Mapping) -> MappingOrigin {
+        self.mapping_origin(mapping.mode, &mapping.lhs)
+            .unwrap_or(if mapping.builtin {
+                MappingOrigin::Builtin
+            } else {
+                MappingOrigin::Runtime
+            })
     }
 
     pub fn remove_mapping(&mut self, mode: MapMode, lhs: &[KeyEvent]) -> bool {
@@ -385,6 +497,7 @@ impl MappingEngine {
             .position(|m| m.mode == mode && m.lhs.as_slice() == lhs)
         {
             self.mappings.remove(index);
+            self.origins.remove(&(mode, lhs.to_vec()));
             self.normalize_pending();
             true
         } else {
@@ -396,12 +509,14 @@ impl MappingEngine {
         match mode {
             Some(target) => {
                 self.mappings.retain(|m| m.mode != target);
+                self.origins.retain(|(m, _), _| *m != target);
                 if self.pending_mode == Some(target) {
                     self.clear_pending();
                 }
             }
             None => {
                 self.mappings.clear();
+                self.origins.clear();
                 self.clear_pending();
             }
         }
@@ -463,7 +578,13 @@ impl MappingEngine {
         let mut matched_any = false;
 
         if self.pending_mode.is_some() && self.pending_mode != Some(mode) {
+            let had_pending = !self.pending.is_empty();
             self.clear_pending();
+            if had_pending && is_plain_backspace(&key) {
+                // A stale prefix from another mode must be rewound/consumed,
+                // never forwarded as an editing Backspace.
+                return Resolution::Rewound;
+            }
         }
 
         if !self.pending.is_empty() && self.pending_mode == Some(mode) && is_plain_backspace(&key) {
@@ -961,5 +1082,114 @@ mod tests {
         assert_eq!(engine.pending_keys(), &keys(" ")[..]);
         engine.remove_mapping(MapMode::Normal, &keys(" ff"));
         assert!(engine.pending_keys().is_empty());
+    }
+    #[test]
+    fn stale_mode_backspace_is_rewound_not_forwarded() {
+        let mut engine = MappingEngine::new();
+        engine
+            .set_mapping(MapMode::Insert, keys("jk"), keys("<Esc>"), false)
+            .unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            engine.resolve(MapMode::Insert, KeyEvent::char('j'), now),
+            Resolution::Pending
+        );
+        // A key resolved in the wrong mode clears the stale prefix and a
+        // Backspace must be consumed, never forwarded as editing input.
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Backspace), now),
+            Resolution::Rewound
+        );
+        assert!(engine.pending_keys().is_empty());
+        assert_eq!(engine.pending_mode(), None);
+    }
+
+    #[test]
+    fn mapping_origin_tracks_layers_and_extension_cleanup_preserves_others() {
+        let mut engine = MappingEngine::new();
+        engine
+            .set_builtin_mapping(
+                MapMode::Normal,
+                keys("gx"),
+                keys(":echo builtin<CR>"),
+                false,
+                "Builtin",
+            )
+            .unwrap();
+        engine
+            .set_config_mapping(
+                MapMode::Normal,
+                keys("cy"),
+                keys(":echo config<CR>"),
+                false,
+                Some("Config".to_string()),
+            )
+            .unwrap();
+        engine
+            .set_mapping_with_description(
+                MapMode::Normal,
+                keys("rz"),
+                keys(":echo runtime<CR>"),
+                false,
+                Some("Runtime".to_string()),
+            )
+            .unwrap();
+        engine
+            .set_extension_mapping(
+                "demo",
+                MapMode::Normal,
+                keys("ex"),
+                keys(":echo ext<CR>"),
+                false,
+                Some("Extension: demo".to_string()),
+            )
+            .unwrap();
+        engine
+            .set_extension_mapping(
+                "other",
+                MapMode::Normal,
+                keys("oy"),
+                keys(":echo other<CR>"),
+                false,
+                Some("Extension: other".to_string()),
+            )
+            .unwrap();
+        let origin = |engine: &MappingEngine, lhs: &str| {
+            engine
+                .mappings()
+                .iter()
+                .find(|m| m.mode == MapMode::Normal && format_keys(&m.lhs) == lhs)
+                .and_then(|m| engine.mapping_origin(m.mode, &m.lhs))
+        };
+        assert_eq!(origin(&engine, "gx"), Some(MappingOrigin::Builtin));
+        assert_eq!(origin(&engine, "cy"), Some(MappingOrigin::Config));
+        assert_eq!(origin(&engine, "rz"), Some(MappingOrigin::Runtime));
+        assert_eq!(
+            origin(&engine, "ex"),
+            Some(MappingOrigin::Extension("demo".to_string()))
+        );
+        assert_eq!(
+            origin(&engine, "oy"),
+            Some(MappingOrigin::Extension("other".to_string()))
+        );
+
+        // Removing only the demo extension keeps the other extension and all
+        // explicit layers.
+        assert_eq!(engine.remove_extension_mappings(Some("demo")), 1);
+        assert_eq!(origin(&engine, "ex"), None);
+        assert_eq!(
+            origin(&engine, "oy"),
+            Some(MappingOrigin::Extension("other".to_string()))
+        );
+        assert_eq!(origin(&engine, "gx"), Some(MappingOrigin::Builtin));
+        assert_eq!(origin(&engine, "cy"), Some(MappingOrigin::Config));
+        assert_eq!(origin(&engine, "rz"), Some(MappingOrigin::Runtime));
+
+        // Removing all extensions keeps builtin/config/runtime effective.
+        assert_eq!(engine.remove_extension_mappings(None), 1);
+        assert_eq!(origin(&engine, "oy"), None);
+        assert_eq!(origin(&engine, "gx"), Some(MappingOrigin::Builtin));
+        assert_eq!(origin(&engine, "cy"), Some(MappingOrigin::Config));
+        assert_eq!(origin(&engine, "rz"), Some(MappingOrigin::Runtime));
     }
 }

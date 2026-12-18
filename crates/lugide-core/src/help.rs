@@ -29,14 +29,18 @@ Default leader and mappings (leader = Space; override in Rust config)
               operator-pending, Command-line and Terminal modes)
   No standalone Find File alias or redundant <Leader>q window mapping exists.
   Key hints: any valid incomplete prefix opens a transparent full-width panel
-  above the statusline: mapping registry entries plus native Ctrl-W, g, z,
-  operator-pending text objects, Visual g, Insert Ctrl-R and parameter prompts.
-  It stays visible until the mapping resolves, Esc cancels, or the prefix is
-  abandoned; there is no inactivity timeout. Backspace rewinds the last pending
-  key (repeatedly down to a root mapping view) without editing text or affecting
-  the terminal; normal Backspace resumes when no prefix is active. Ordinary
-  standalone keys with no continuation show no panel. Exact mappings dispatch
-  immediately and take precedence over longer prefixes.
+  above the statusline: live effective registry entries plus native Ctrl-W, g,
+  z, operator groups d/c/y, operator-pending text objects, Visual g, Insert
+  Ctrl-R and parameter prompts. It stays visible until the mapping resolves,
+  Esc cancels, or the prefix is abandoned; there is no inactivity timeout.
+  Backspace rewinds the last pending key (repeatedly down to the complete
+  mode-specific root catalogue: Leader, native groups/standalone entries such
+  as v, and registered user/config/runtime/extension mappings) without editing
+  text or affecting the terminal; normal Backspace resumes when no prefix is
+  active. The root view is display-only: the next key still dispatches normally
+  (e.g. Ctrl-W, g, d, v). Ordinary standalone keys with no continuation show no
+  panel. Exact mappings dispatch immediately and take precedence over longer
+  prefixes.
 
 Normal-mode motions
 -------------------
@@ -131,8 +135,11 @@ Native UI, messages and notifications
   :messages clear  clear history and visible notifications
   History is bounded (500 entries), preserves multiline text, coalesces repeated
   identical messages and evicts older non-error entries before errors.
-  Floating Cards share an integrated-title top border, padded body, separated
-  footer, and focused/unfocused border styling.
+  Floating Cards share a visible rounded border by default, integrated title in
+  the top border, padded body, separated footer, bold colored focused styling,
+  and a visible plain gray unfocused border that remains distinguishable. The
+  Finder preview is its own bordered sub-panel. The single global statusline
+  stays at the absolute bottom.
   Customize with config.ui() (keyhints, cmdline, search, notifications, popup,
   terminal, finder). See docs/UI.md.
 

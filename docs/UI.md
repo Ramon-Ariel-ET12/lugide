@@ -18,9 +18,16 @@ All floating surfaces use `crates/lugide-tui/src/ui.rs`:
   - **Footer**: optional distinct row separated by a rule (`├───┤`), used for
     contextual hints, shortcuts, and status. Components without a footer or
     title still render safely.
-- Focused cards use bold configured border/title colors; unfocused panels use
-  dimmed, muted colors so keyboard focus is visually distinguishable without
-  relying only on background fills. Borders remain visible after resize.
+- Every independently rendered panel (`Card`) has a visible border by default
+  (`border = "rounded"`, colored border; a border is never disabled unless the
+  user explicitly configures `border("none")` for that surface).
+- Focus follows the actual active input surface each frame: focused cards use
+  bold configured border/title colors; unfocused panels use a visible plain gray
+  (or configured inactive) border and title — never `DIM`-only/faded styling
+  that can disappear depending on the terminal. Unfocused borders remain
+  visible, so adjacent and temporarily unfocused panels are still clearly
+  bounded and distinguishable. Borders remain intact across resize and narrow
+  layouts, and padding/body geometry accounts for border dimensions.
 - Placement and collision management:
   - `LayoutManager` reserves the single global statusline row at the absolute
     bottom and computes the usable editor area above it.
@@ -64,21 +71,31 @@ All floating surfaces use `crates/lugide-tui/src/ui.rs`:
   recorded (500-entry bound, coalescing, errors evicted last).
 - **Fuzzy finder**: large centered floating Card occupying 88% x 85% of the
   usable viewport by default, with a two-column layout (left: search input and
-  results; right: preview). File, directory, buffer, recent, live grep, git-file,
-  and command sources are supported. File previews show bounded syntax
-  highlighting; grep previews focus the matching line with surrounding context
-  and highlight the selected occurrence. `PageUp`/`PageDown` scroll the preview.
-  Narrow terminals collapse to a single results column without breaking.
+  results; right: preview). The preview is its own visible bordered sub-Card;
+  its left border separates the two columns, and it uses subdued unfocused
+  border styling while the outer Finder Card owns focus. File, directory,
+  buffer, recent, live grep, git-file, and command sources are supported. File
+  previews show bounded syntax highlighting; grep previews focus the matching
+  line with surrounding context and highlight the selected occurrence.
+  `PageUp`/`PageDown` scroll the preview. Narrow terminals collapse to a single
+  results column without breaking and retain safe outer borders.
 - **Popups and lists**: keymap/messages pagers, confirmation dialogs, finder
   lists, completion lists, and selection rows use the shared Card and palette.
 - **Key hints (Which-Key)**: full-width bottom Card above the global
-  statusline, transparent by default (foreground only, no filled background).
-  Discovers live registry mappings (built-in, `.rs`, runtime, extension) and
-  native prefixes across Normal/Visual/Insert/Cmdline/Terminal/operator-pending
-  contexts. Never dismisses on an inactivity timer. Backspace rewinds the last
-  pending key (repeatedly down to the root mapping view) without forwarding the
-  key to the editor or terminal; normal Backspace works again once no prefix is
-  active.
+  statusline, transparent by default (foreground only, no filled background)
+  with a visible border that is focused bold/colored, or visible unfocused gray
+  when a prompt/terminal owns focus. Discovers live effective registry mappings
+  (built-in, config, runtime, extension, with provenance tracked by the
+  `MappingEngine`) and native editor bindings across Normal/Visual/Insert/
+  Cmdline/Terminal/operator-pending contexts. The root catalogue after rewinding
+  to empty lists all applicable root keys for the current mode — Leader, native
+  prefix groups such as `Ctrl-W`, `g`, `z`, `d`/`c`/`y`, standalone native
+  bindings such as `v`, and user/config/runtime/extension mappings — merged
+  without duplicates. The root view is display-only: the next key dismisses it
+  and dispatches normally. Never dismisses on an inactivity timer. Backspace
+  rewinds the last pending mapping or native prefix layer without forwarding
+  the key to the editor or terminal; normal Backspace works again once no
+  prefix is active.
 - **Floating terminal**: centered Card using **80% x 80%** of the available
   viewport (excluding the global statusline and bottom reservations), with
   minimum dimensions and safe clamping. It has a header and footer but no

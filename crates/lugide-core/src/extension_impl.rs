@@ -205,6 +205,7 @@ impl Editor {
         self.input.pending != Pending::None
             || self.input.operator.is_some()
             || self.input.register.is_some()
+            || self.input.count.is_some()
     }
 
     /// Remove the most recent native prefix layer (used by Which-Key Backspace).
@@ -222,6 +223,10 @@ impl Editor {
         }
         if self.input.register.is_some() {
             self.input.register = None;
+            return true;
+        }
+        if self.input.count.is_some() {
+            self.input.count = None;
             return true;
         }
         false

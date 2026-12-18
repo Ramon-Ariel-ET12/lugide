@@ -138,6 +138,7 @@ pub(crate) fn option_color(spec: &Option<String>) -> Option<Color> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UiPalette {
     pub muted: Color,
+    pub inactive: Color,
     pub border: Color,
     pub title: Color,
     pub selection_fg: Color,
@@ -153,6 +154,9 @@ impl UiPalette {
     pub fn from_ui(ui: &UiConfig) -> Self {
         Self {
             muted: color_from_spec("darkgray"),
+            // Visible, background-independent subdued border/title color for
+            // unfocused panels (ANSI gray, not DarkGray + DIM).
+            inactive: Color::Gray,
             border: color_from_spec(&ui.popup.border_color),
             title: color_from_spec(&ui.popup.title_color),
             selection_fg: color_from_spec(&ui.popup.selection_foreground),
@@ -443,24 +447,25 @@ pub fn render_card(
     }
     let bg = spec.background.unwrap_or(Color::Reset);
     let focused = spec.focus == FocusState::Focused;
+    // Focused panels use a bold, configured border/title color; unfocused
+    // panels stay clearly visible with a plain (never DIM/faded) subdued color.
+    // Unfocused visibility must not depend on the terminal background or on
+    // terminals honoring SGR DIM.
     let border_color = if focused {
         spec.border_color
     } else {
-        spec.inactive_border_color.unwrap_or(spec.border_color)
+        spec.inactive_border_color.unwrap_or(Color::Gray)
     };
     let title_color = if focused {
         spec.title_color
     } else {
-        spec.inactive_title_color.unwrap_or(spec.title_color)
+        spec.inactive_title_color.unwrap_or(Color::Gray)
     };
     let mut border_style = Style::default().fg(border_color).bg(bg);
     let mut title_style = Style::default().fg(title_color).bg(bg);
     if focused {
         border_style = border_style.add_modifier(Modifier::BOLD);
         title_style = title_style.add_modifier(Modifier::BOLD);
-    } else {
-        border_style = border_style.add_modifier(Modifier::DIM);
-        title_style = title_style.add_modifier(Modifier::DIM);
     }
     let footer_style = Style::default().fg(spec.footer_color).bg(bg);
 

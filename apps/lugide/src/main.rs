@@ -11,7 +11,9 @@ use lugide_finder::{
     GitFilesProvider, GrepProvider, PreviewDocument, PreviewRequest, PreviewSession, PreviewStatus,
     SearchProvider, StaticProvider,
 };
-use lugide_input::{format_keys, KeyCode, KeyEvent, MapMode, MappingEngine, Resolution};
+use lugide_input::{
+    format_keys, KeyCode, KeyEvent, MapMode, MappingEngine, MappingOrigin, Resolution,
+};
 use lugide_terminal::{TerminalGeometry, TerminalManager, TerminalSpawnOptions};
 use lugide_tui::{
     floating_terminal_layout, overlay_content_size, FinderDisplay, FinderPreview,
@@ -485,7 +487,6 @@ struct App {
     overlay: Option<Overlay>,
     pending_pagers: VecDeque<Overlay>,
     shell_jobs: Vec<ShellJob>,
-    extension_mappings: Vec<(MapMode, Vec<KeyEvent>, String)>,
     extension_registrations: Vec<ExtensionRegistration>,
     terminal_sizes: HashMap<TerminalId, TerminalGeometry>,
     active_config: Config,
@@ -689,7 +690,6 @@ impl App {
             overlay: None,
             pending_pagers: VecDeque::new(),
             shell_jobs: Vec::new(),
-            extension_mappings: Vec::new(),
             extension_registrations: Vec::new(),
             terminal_sizes: HashMap::new(),
             active_config: config,
@@ -938,19 +938,20 @@ impl App {
         );
         self.editor.set_statusline_config(config.statusline.clone());
         self.editor.set_ui_config(config.ui.clone());
-        // Preserve session `:map` entries (non-builtin, no config/extension
-        // description) across a configuration rebuild unless the new config
-        // explicitly defines the same left-hand side.
+        // Preserve only session `:map` entries (real runtime provenance)
+        // across a configuration rebuild unless the new config explicitly
+        // defines the same left-hand side. Extension mappings are re-applied
+        // from the active registrations below; config/builtin layers are
+        // rebuilt from the new configuration snapshot.
         let runtime_mappings: Vec<_> = self
             .mappings
             .mappings()
             .iter()
             .filter(|mapping| {
-                !mapping.builtin
-                    && mapping
-                        .description
-                        .as_deref()
-                        .is_none_or(|description| !description.starts_with("Extension: "))
+                matches!(
+                    self.mappings.mapping_origin(mapping.mode, &mapping.lhs),
+                    Some(MappingOrigin::Runtime)
+                )
             })
             .cloned()
             .collect();
@@ -961,17 +962,18 @@ impl App {
                 .iter()
                 .any(|existing| existing.mode == mapping.mode && existing.lhs == mapping.lhs);
             if !overridden {
-                let _ = mappings.set_mapping_with_description(
+                let _ = mappings.set_mapping_with_origin(
                     mapping.mode,
                     mapping.lhs,
                     mapping.rhs,
                     mapping.recursive,
                     mapping.description,
+                    MappingOrigin::Runtime,
                 );
             }
         }
         self.mappings = mappings;
-        self.extension_mappings.clear();
+        self.keyhint_root_view = false;
         for err in errors {
             self.editor.notify(lugide_core::MessageLevel::Error, err);
         }
@@ -1243,6 +1245,34 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
+        self.sync_keyhint_context();
+        let handled = self.handle_key_impl(key);
+        self.sync_keyhint_context();
+        handled
+    }
+
+    /// Keep pending mapping state, root view, and the editor's actual mode in
+    /// sync. A mode change invalidates any stale prefix instead of letting it
+    /// render or forward a later Backspace to the wrong surface.
+    fn sync_keyhint_context(&mut self) {
+        let current = self.mapping_mode();
+        if self
+            .mappings
+            .pending_mode()
+            .is_some_and(|pending_mode| pending_mode != current)
+        {
+            self.mappings.clear_pending();
+            self.keyhint_root_view = false;
+        }
+        if self.keyhint_root_view
+            && (!self.mappings.pending_keys().is_empty()
+                || self.editor.has_active_native_sequence())
+        {
+            self.keyhint_root_view = false;
+        }
+    }
+
+    fn handle_key_impl(&mut self, key: KeyEvent) -> bool {
         if self.finder.is_some() {
             self.keyhint_root_view = false;
             return self.handle_finder_key(key);
@@ -1261,6 +1291,7 @@ impl App {
         }
         if let Some(actions) = global_terminal_action(&mut self.editor, &self.mappings, key) {
             self.keyhint_root_view = false;
+            self.mappings.clear_pending();
             self.handle_actions(actions);
             self.drain_editor_events();
             return true;
@@ -1311,7 +1342,8 @@ impl App {
                 self.keyhint_root_view = false;
             }
             Resolution::Rewound => {
-                self.keyhint_root_view = self.mappings.pending_keys().is_empty();
+                self.keyhint_root_view = self.mappings.pending_keys().is_empty()
+                    && !self.editor.has_active_native_sequence();
             }
             Resolution::Emit(keys) => {
                 self.keyhint_root_view = false;
@@ -2087,18 +2119,9 @@ impl App {
 
     fn apply_registrations(&mut self, regs: Vec<ExtensionRegistration>) {
         self.extension_registrations = regs.clone();
-        let old = std::mem::take(&mut self.extension_mappings);
-        for (mode, lhs, owner) in old {
-            let marker = format!("Extension: {owner}");
-            let still_owned = self.mappings.mappings().iter().any(|mapping| {
-                mapping.mode == mode
-                    && mapping.lhs == lhs
-                    && mapping.description.as_deref() == Some(marker.as_str())
-            });
-            if still_owned {
-                self.mappings.remove_mapping(mode, &lhs);
-            }
-        }
+        // Registry provenance makes extension reloads exact: remove every
+        // extension-owned mapping, leaving builtin/config/runtime untouched.
+        self.mappings.remove_extension_mappings(None);
         let mut commands = Vec::new();
         for reg in regs {
             for c in &reg.commands {
@@ -2146,21 +2169,22 @@ impl App {
                         continue;
                     }
                 };
-                // Extension mappings must not overwrite explicit user/config/
-                // runtime mappings with the same left-hand side.
+                // Builtin/config/runtime mappings are authoritative and must
+                // not be overwritten by extensions; only other extension
+                // layers can be replaced (and reloads clear them first).
                 let blocked_by_owner = self.mappings.mappings().iter().any(|existing| {
                     existing.mode == mode
                         && existing.lhs == lhs
-                        && !existing.builtin
-                        && existing
-                            .description
-                            .as_deref()
-                            .is_none_or(|description| !description.starts_with("Extension: "))
+                        && !matches!(
+                            self.mappings.mapping_origin(existing.mode, &existing.lhs),
+                            Some(MappingOrigin::Extension(_))
+                        )
                 });
                 if blocked_by_owner {
                     continue;
                 }
-                if let Err(err) = self.mappings.set_mapping_with_description(
+                if let Err(err) = self.mappings.set_extension_mapping(
+                    reg.extension.clone(),
                     mode,
                     lhs.clone(),
                     rhs,
@@ -2171,9 +2195,6 @@ impl App {
                         lugide_core::MessageLevel::Error,
                         format!("Extension '{}': {err}", reg.extension),
                     );
-                } else {
-                    self.extension_mappings
-                        .push((mode, lhs, reg.extension.clone()));
                 }
             }
         }
@@ -2480,25 +2501,7 @@ fn compute_key_hints_for_with_root(
     if !editor.effective_options(editor.active_window_id()).keyhint {
         return None;
     }
-    let editor_mode = mapping_mode_for(editor.mode());
-    let mode = mappings.pending_mode().unwrap_or(editor_mode);
-    if !mappings.pending_keys().is_empty() {
-        if let Some(hints) = lugide_core::keyhints::compute_key_hints(
-            mode,
-            mappings.pending_keys(),
-            mappings.mappings(),
-        ) {
-            return Some(hints);
-        }
-    }
-    if root_view {
-        if let Some(hints) =
-            lugide_core::keyhints::compute_root_key_hints(mode, mappings.mappings())
-        {
-            return Some(hints);
-        }
-    }
-    lugide_core::keyhints::compute_editor_key_hints(editor)
+    lugide_core::keyhints::discover_key_hints(editor, mappings, root_view)
 }
 
 #[cfg(test)]
@@ -2670,13 +2673,9 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
             .iter()
             .find(|existing| existing.mode == mode && existing.lhs == lhs && existing.rhs == rhs)
             .and_then(|existing| existing.description.clone());
-        if let Err(err) = mappings.set_mapping_with_description(
-            mode,
-            lhs,
-            rhs,
-            m.is_recursive(),
-            preserved_description,
-        ) {
+        if let Err(err) =
+            mappings.set_config_mapping(mode, lhs, rhs, m.is_recursive(), preserved_description)
+        {
             errors.push(err.to_string());
         }
     }
@@ -3235,7 +3234,23 @@ mod tests {
         let root = compute_key_hints_for_with_root(&editor, &engine, false, true)
             .expect("root mapping view");
         assert_eq!(root.prefix, "(root)");
-        assert!(root.entries.iter().any(|entry| entry.next_key == "<Space>"));
+        for required in ["<Space>", "<C-w>", "g", "z", "v", "d", "c", "y", "<C-\\>"] {
+            assert!(
+                root.entries.iter().any(|entry| entry.next_key == required),
+                "root mapping view missing {required}: {:?}",
+                root.entries
+            );
+        }
+        let v = root.entries.iter().find(|e| e.next_key == "v").unwrap();
+        assert!(!v.group, "standalone v must be a leaf entry");
+        let mut root_keys = std::collections::HashSet::new();
+        for entry in &root.entries {
+            assert!(
+                root_keys.insert(entry.next_key.as_str()),
+                "duplicate root key {}",
+                entry.next_key
+            );
+        }
         // With no active prefix, Backspace is ordinary input again.
         assert_eq!(
             engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Backspace), now),
@@ -3425,5 +3440,151 @@ mod tests {
             comma_engine.resolve(MapMode::Normal, KeyEvent::char(';'), now),
             Resolution::Unmatched
         );
+    }
+    #[test]
+    fn root_which_key_catalogue_syncs_modes_registry_leader_and_native_navigation() {
+        let mut config = Config {
+            leader: ";".to_string(),
+            ..Config::default()
+        };
+        config.mappings.push(MappingConfig {
+            mode: "normal".to_string(),
+            lhs: "<Leader>x".to_string(),
+            rhs: ":Messages<CR>".to_string(),
+            recursive: false,
+            noremap: None,
+        });
+        config.mappings.push(MappingConfig {
+            mode: "insert".to_string(),
+            lhs: "jk".to_string(),
+            rhs: "<Esc>".to_string(),
+            recursive: false,
+            noremap: None,
+        });
+        let (mut engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+        // Builtin and config origins are tracked in the effective registry.
+        assert!(engine.mappings().iter().any(|m| {
+            engine.mapping_origin(m.mode, &m.lhs) == Some(MappingOrigin::Builtin)
+                && m.lhs.len() == 2
+        }));
+        assert!(engine.mappings().iter().any(|m| {
+            format_keys(&m.lhs) == ";x"
+                && engine.mapping_origin(m.mode, &m.lhs) == Some(MappingOrigin::Config)
+        }));
+        // Runtime + extension layers.
+        let runtime_lhs = engine.parse_keys(";r").unwrap();
+        engine
+            .set_mapping_with_origin(
+                MapMode::Normal,
+                runtime_lhs,
+                engine.parse_keys(":echo runtime<CR>").unwrap(),
+                false,
+                Some("Runtime action".to_string()),
+                MappingOrigin::Runtime,
+            )
+            .unwrap();
+        let ext_lhs = engine.parse_keys(";e").unwrap();
+        engine
+            .set_extension_mapping(
+                "demo",
+                MapMode::Normal,
+                ext_lhs,
+                engine.parse_keys(":echo extension<CR>").unwrap(),
+                false,
+                Some("Extension: demo".to_string()),
+            )
+            .unwrap();
+        let mut editor = Editor::new(Options::default(), std::env::temp_dir());
+        let root =
+            compute_key_hints_for_with_root(&editor, &engine, false, true).expect("root catalogue");
+        assert_eq!(root.mode, MapMode::Normal);
+        assert!(root
+            .entries
+            .iter()
+            .any(|e| e.next_key == ";" && e.group && e.description == "Leader mappings"));
+        assert!(!root.entries.iter().any(|e| e.next_key == "<Space>"));
+        for required in ["<C-w>", "g", "z", "v", "d", "c", "y"] {
+            assert!(
+                root.entries.iter().any(|e| e.next_key == required),
+                "native root {required} missing"
+            );
+        }
+        assert!(root.entries.iter().all(|e| root
+            .entries
+            .iter()
+            .filter(|o| o.next_key == e.next_key)
+            .count()
+            == 1));
+
+        // From the root view, native Ctrl-W and g navigation still work.
+        editor.handle_key(KeyEvent::ctrl('w'));
+        let cw = compute_key_hints_for(&editor, &engine, false).expect("Ctrl-W hints");
+        assert_eq!(cw.prefix, "<C-w>");
+        assert!(cw.entries.iter().any(|e| e.next_key == "s"));
+        assert!(editor.rewind_native_prefix());
+        let root = compute_key_hints_for_with_root(&editor, &engine, false, true).unwrap();
+        assert!(root.entries.iter().any(|e| e.next_key == "v"));
+        editor.handle_key(KeyEvent::char('g'));
+        let g = compute_key_hints_for(&editor, &engine, false).expect("g hints");
+        assert_eq!(g.prefix, "g");
+        assert!(g.entries.iter().any(|e| e.next_key == "g"));
+        assert!(editor.rewind_native_prefix());
+
+        // Operator pending d rewinds to root with operator groups present.
+        editor.handle_key(KeyEvent::char('d'));
+        editor.handle_key(KeyEvent::char('i'));
+        let di = compute_key_hints_for(&editor, &engine, false).expect("di hints");
+        assert_eq!(di.prefix, "di");
+        assert!(editor.rewind_native_prefix());
+        assert!(editor.rewind_native_prefix());
+        let root = compute_key_hints_for_with_root(&editor, &engine, false, true).unwrap();
+        for required in ["d", "c", "y"] {
+            assert!(root.entries.iter().any(|e| e.next_key == required));
+        }
+
+        // Dynamic unmap and extension removal update root/pending discovery.
+        engine.clear_pending();
+        engine.remove_mapping(MapMode::Normal, &engine.parse_keys(";r").unwrap());
+        engine.remove_extension_mappings(Some("demo"));
+        assert_eq!(
+            engine.resolve(
+                MapMode::Normal,
+                KeyEvent::char(';'),
+                std::time::Instant::now()
+            ),
+            Resolution::Pending
+        );
+        let pending = compute_key_hints_for(&editor, &engine, false).expect("leader pending");
+        assert!(pending.entries.iter().any(|e| e.next_key == "x"));
+        assert!(!pending.entries.iter().any(|e| e.next_key == "r"));
+        assert!(!pending.entries.iter().any(|e| e.next_key == "e"));
+        engine.clear_pending();
+
+        // Insert mode root has insert mappings and native insert prefixes only.
+        editor.handle_key(KeyEvent::char('i'));
+        let insert_root = compute_key_hints_for_with_root(&editor, &engine, false, true).unwrap();
+        assert_eq!(insert_root.mode, MapMode::Insert);
+        assert!(insert_root
+            .entries
+            .iter()
+            .any(|e| e.next_key == "j" && e.group));
+        assert!(insert_root.entries.iter().any(|e| e.next_key == "<C-r>"));
+        assert!(!insert_root.entries.iter().any(|e| e.next_key == "g"));
+        assert!(!insert_root.entries.iter().any(|e| e.next_key == "v"));
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Visual mode root is mode-specific and includes standalone v.
+        editor.handle_key(KeyEvent::char('v'));
+        let visual_root = compute_key_hints_for_with_root(&editor, &engine, false, true).unwrap();
+        assert_eq!(visual_root.mode, MapMode::Visual);
+        assert!(visual_root.entries.iter().any(|e| e.next_key == "g"));
+        let v = visual_root
+            .entries
+            .iter()
+            .find(|e| e.next_key == "v")
+            .unwrap();
+        assert!(!v.group);
+        assert!(!visual_root.entries.iter().any(|e| e.next_key == "<C-w>"));
     }
 }

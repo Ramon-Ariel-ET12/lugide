@@ -8,18 +8,25 @@ It is a polished keybinding guide, not a small centered popup, and it keeps a
 transparent background by default: foreground text only, with no opaque filled
 surface.
 
-- Hints are discovered from two real sources and merged consistently:
-  - the live `MappingEngine` registry: built-in defaults, runtime `:map`,
-    Rust-configuration mappings, and extension mappings;
-  - native editor prefixes that are not registered as custom mappings:
-    `Ctrl-w` window management, `g` and `z` prefixes, operator-pending motions
-    and text objects (`d`, `c`, `y`, then `i`/`a`), Visual `g`, Insert
-    `Ctrl-r` register selection, plus parameter prompts (`"` registers,
+- Hints are discovered from two live sources merged through one discovery
+  interface (`lugide_core::keyhints::discover_key_hints`) and consumed directly
+  by the app/renderer without a separate renderer-side mapping list:
+  - the effective `MappingEngine` registry: built-in defaults, `.rs`
+    configuration mappings, runtime `:map`/`:unmap`, and extension mappings.
+    Provenance (`Builtin`/`Config`/`Extension`/`Runtime`) is tracked by the
+    engine so overrides, rebuilds, and extension reloads resolve ownership
+    correctly;
+  - native editor root bindings and prefixes that are dispatched directly by
+    the editor: `Ctrl-w` window management, `g` and `z` prefixes, operator
+    groups `d`/`c`/`y` (then motions and `i`/`a` text objects), Visual `g`,
+    Insert `Ctrl-r` register selection, parameter prompts (`"` registers,
     `f`/`F`/`t`/`T` character lookup, `r` replace character, `q` macro record,
-    `@` macro replay) shown as a compact continuation hint (for example
-    `<char>` or register groups) rather than listing every possible character.
+    `@` macro replay), global `Ctrl-\`, and standalone root actions such as
+    `v` (Visual mode). Parameter prompts show a compact continuation hint
+    (for example `<char>` or register groups) rather than every character.
   Nothing is invented to fill groups; every displayed next key is an actual
-  native or registered continuation.
+  native or registered continuation. Effective registered mappings take
+  precedence for the same key, preventing duplicates.
 - The panel header shows the current mode, the pending prefix, and the number
   of available next keys. Rows show the next key, its description, and a `▸`
   marker for nested groups whose continuations appear after pressing that key.
@@ -33,28 +40,45 @@ surface.
   `Esc` (or `Ctrl-C`) to cancel, or when the wrong key abandons the pending
   prefix and it is flushed normally. An ordinary standalone key with no valid
   continuation never opens the panel.
+- **Root catalogue:** once the pending sequence has been rewound to empty, the
+  panel shows the complete applicable root-level catalogue for the current
+  mode, not just Leader. It includes Leader (using the configured leader key),
+  every other registered root mapping/group from the effective registry
+  (user/config/runtime/extension), native mapping groups (`<C-w>`, `g`, `z`,
+  `d`, `c`, `y`, parameter groups), standalone native bindings such as `v`
+  (without fabricating prefix trees for leaves), and the global terminal
+  toggle. Entries are deduplicated by next key with accurate descriptions and
+  ownership. The root view is display-only: the next key is not consumed and
+  dispatches normally, so pressing `<C-w>`, `g`, `d`, or `v` from the root view
+  enters the real native prefix/mode and shows its continuations where
+  applicable.
 - **Backspace rewinds:** while a mapping or native prefix is active, plain
   `Backspace` removes the last pending key instead of being forwarded to the
   editor or terminal, recomputes the available mappings, and can be repeated
-  down to the root mapping view (all top-level mappings for the current mode).
+  through arbitrary depth down to the complete root mapping catalogue.
   Once the sequence is empty, the next key is handled normally—including
   `Backspace`—so normal editing behavior is preserved. This works in Normal,
   Insert, Visual, Command-line, and Terminal mappings as well as native
-  operator/text-object prefixes.
+  operator/text-object prefixes and count-only prefixes. A stale prefix from
+  another mode is cleared on mode change and never forwards Backspace.
 - **Determinism:** an exact mapping dispatches immediately, even if it is also
   a prefix of a longer mapping; a non-exact prefix waits indefinitely for the
   next key. No timeout is used to guess intent. `timeoutlen` remains accepted
   in configuration snapshots for compatibility but does not hide or flush
   pending mappings.
-- Descriptions come from built-in mapping metadata, mapping RHS display for
-  user mappings, and extension names/descriptions for extension mappings.
+- Descriptions come from built-in mapping metadata and native binding
+  descriptions, mapping RHS display for user mappings, and extension
+  names/descriptions for extension mappings. Ownership is tracked explicitly in
+  the mapping registry, never inferred only from description text.
 - The panel adapts to terminal width/height by rearranging entries into a
   multi-column grid, dropping/truncating descriptions on narrow widths, and
   showing `+N more` if there are more entries than fit. Resizing redraws the
   panel at the new full width. `config.ui().keyhints()` controls `enabled`,
   `transparent`, border, colors, background, and `max_height`.
-- `:map`, `:unmap`, `:mapclear`, configuration rebuilds, and extension reloads
-  update hints immediately.
+- `:map`, `:unmap`, `:mapclear`, configuration rebuilds (including leader
+  changes), mode changes, and extension loading/unloading/reloading update
+  hints immediately. The root catalogue is computed from live state each
+  frame; there is no cached incomplete mapping list.
 
 Conflict detection checks exact duplicate mappings and prefix-shadowing (a
 complete mapping that is also a prefix of a longer mapping). Adding a runtime
@@ -66,14 +90,14 @@ description/RHS.
 
 ### Limitations
 
-- Hints show next-key groups, not a rendered key tree with arbitrary custom
-  grouping.
+- Hints show next-key groups/catalogue entries, not a rendered key tree with
+  arbitrary custom grouping.
 - Built-in descriptions exist for default mappings; runtime `:map` mappings
   show their RHS unless registered with a description by an extension.
-- Native prefix entries are curated to keys the editor actually handles;
-  parameter prompts show a compact `<char>`/register-group hint instead of
-  every possible character. There is no arbitrary key tree or `<expr>` mapping
-  condition support.
+- Native bindings are exposed from one core native binding catalogue covering
+  keys the editor actually handles; parameter prompts show a compact
+  `<char>`/register-group hint instead of every possible character. There is
+  no arbitrary key tree or `<expr>` mapping condition support.
 
 ## Notification and message history
 

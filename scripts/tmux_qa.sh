@@ -44,6 +44,16 @@ screen() {
 colored_screen() {
     tmux -L "$SOCKET" capture-pane -e -p -t "$SESSION" 2>/dev/null || true
 }
+# Colored capture of the row containing the first plain-text match.
+colored_line_for() {
+    local needle="$1"
+    local row
+    row="$(screen | grep -n -F -m1 -- "$needle" | cut -d: -f1)"
+    if [ -z "$row" ]; then
+        return 0
+    fi
+    colored_screen | sed -n "${row}p"
+}
 
 fail() {
     FAIL_COUNT=$((FAIL_COUNT + 1))
@@ -770,11 +780,13 @@ if wait_screen_all 1500 "NORMAL · prefix <Space>" "Save file"; then
         send_key BSpace
         if wait_screen_all 1500 "NORMAL · prefix <Space>" "Save file"; then
             send_key BSpace
-            if wait_screen_all 1500 "NORMAL · prefix (root)" "<Space>"; then
+            if wait_screen_all 1500 "NORMAL · prefix (root)" "<Space>" "<C-w>" \
+                "Window management" "g motions" "Viewport and folds" \
+                "Delete operator" "Change operator" "Yank operator" "Enter Visual mode"; then
                 send_key BSpace
                 if wait_screen_absent "prefix (root)" 1500 && wait_screen_absent "prefix <Space>" 1500; then
                     if screen | grep -q "alpha one"; then
-                        pass "keyhints_backspace_rewind_and_root" "Backspace rewound Leader+f -> Leader -> root mapping view and normal Backspace outside a prefix did not edit text"
+                        pass "keyhints_backspace_rewind_and_root" "Backspace rewound Leader+f -> Leader -> complete root view (Leader, Ctrl-W, g, z, d, c, y, v and native groups) and normal Backspace outside a prefix did not edit text"
                     else
                         fail "keyhints_backspace_rewind_and_root" "editor text changed while rewinding Which-Key"
                     fi
@@ -826,6 +838,106 @@ if wait_screen_all 1200 "NORMAL · prefix d" "Delete line"; then
     fi
 else
     fail "keyhints_native_backspace_rewind" "operator-pending hints did not appear"
+fi
+
+# Native dispatch from the root catalogue must not be consumed by the view:
+# Ctrl-W, g, standalone v (Visual mode) and operator d all dispatch normally,
+# and Backspace from each active native prefix returns to the complete root.
+ex_cmd "e! scratch.txt"
+wait_screen_all 2500 "alpha one" || true
+send_lit " "
+wait_screen_all 1500 "NORMAL · prefix <Space>" "Save file" || true
+send_key BSpace
+if wait_screen_all 1500 "NORMAL · prefix (root)" "<C-w>" "g motions" "Enter Visual mode"; then
+    root_native_ok=1
+    root_native_detail=""
+    send_key C-w
+    if wait_screen_all 1200 "NORMAL · prefix <C-w>" "Split horizontally"; then
+        send_key BSpace
+        if ! wait_screen_all 1500 "NORMAL · prefix (root)" "<C-w>" "Window management"; then
+            root_native_ok=0; root_native_detail="Backspace from Ctrl-W did not return to complete root"
+        fi
+    else
+        root_native_ok=0; root_native_detail="root view consumed Ctrl-W instead of showing window continuations"
+        send_key Escape
+    fi
+    if [ "$root_native_ok" = "1" ]; then
+        send_lit "g"
+        if wait_screen_all 1200 "NORMAL · prefix g" "Go to first line"; then
+            send_key BSpace
+            if ! wait_screen_all 1500 "NORMAL · prefix (root)" "g motions" "Viewport and folds"; then
+                root_native_ok=0; root_native_detail="Backspace from g prefix did not return to complete root"
+            fi
+        else
+            root_native_ok=0; root_native_detail="root view consumed g instead of showing g continuations"
+            send_key Escape
+        fi
+    fi
+    if [ "$root_native_ok" = "1" ]; then
+        send_lit "v"
+        if wait_screen_all 1200 "VISUAL" && wait_screen_absent "prefix (root)" 1200; then
+            send_key Escape
+            wait_screen_all 1500 "NORMAL" || true
+        else
+            root_native_ok=0; root_native_detail="root view consumed standalone v instead of entering Visual mode"
+            send_key Escape
+        fi
+    fi
+    if [ "$root_native_ok" = "1" ]; then
+        send_lit " "
+        wait_screen_all 1200 "NORMAL · prefix <Space>" || true
+        send_key BSpace
+        wait_screen_all 1200 "NORMAL · prefix (root)" || true
+        send_lit "d"
+        if wait_screen_all 1200 "NORMAL · prefix d" "Delete line"; then
+            send_key BSpace
+            if ! wait_screen_all 1500 "NORMAL · prefix (root)" "Delete operator" "Yank operator"; then
+                root_native_ok=0; root_native_detail="Backspace from operator d did not return to complete root"
+            fi
+        else
+            root_native_ok=0; root_native_detail="operator d did not enter native operator-pending hints from root"
+            send_key Escape
+        fi
+    fi
+    if [ "$root_native_ok" = "1" ]; then
+        pass "which_key_root_native_dispatch_and_backspace" "complete root view displays native groups; Ctrl-W, g, standalone v and d dispatch normally and Backspace returns to root"
+    else
+        fail "which_key_root_native_dispatch_and_backspace" "$root_native_detail"
+    fi
+    send_key Escape
+    wait_screen_absent "prefix " 1200 || true
+else
+    fail "which_key_root_native_dispatch_and_backspace" "complete root view did not show native groups after Backspace"
+    send_key Escape
+fi
+
+# Root catalogue updates live for runtime mapping additions/removals.
+ex_cmd "nnoremap <C-k> :Messages<CR>"
+send_lit " "
+wait_screen_all 1200 "NORMAL · prefix <Space>" || true
+send_key BSpace
+if wait_screen_all 1500 "NORMAL · prefix (root)" "<C-k>" ":Messages<CR>"; then
+    send_key Escape
+    wait_screen_absent "prefix (root)" 1200 || true
+    ex_cmd "nunmap <C-k>"
+    send_lit " "
+    wait_screen_all 1200 "NORMAL · prefix <Space>" || true
+    send_key BSpace
+    if wait_screen_all 1500 "NORMAL · prefix (root)"; then
+        if screen | grep -q '<C-k>'; then
+            fail "which_key_root_dynamic_runtime_sync" "removed runtime mapping remained in root view"
+        else
+            pass "which_key_root_dynamic_runtime_sync" "runtime mapping appeared in root view live and disappeared after :nunmap"
+        fi
+        send_key Escape
+        wait_screen_absent "prefix (root)" 1200 || true
+    else
+        fail "which_key_root_dynamic_runtime_sync" "root view missing after unmap"
+        send_key Escape
+    fi
+else
+    fail "which_key_root_dynamic_runtime_sync" "runtime mapping did not appear in root view"
+    send_key Escape
 fi
 
 # Live mapping registry changes update hints and removed mappings disappear.
@@ -2215,6 +2327,203 @@ if wait_screen_all 2000 "alpha one" "NORMAL"; then
     fi
 else
     fail "terminal_toggle_intercepts_shortcut" "scratch not active before interception test"
+fi
+
+# ---------------------------------------------------------------------------
+# Default visible borders and focused/unfocused border distinction
+# ---------------------------------------------------------------------------
+border_ok=1
+border_detail=""
+border_fail() { border_ok=0; border_detail="$1"; }
+# All panels must have a visible border glyph with an explicit color sequence.
+wait_screen_all 2000 "alpha one" "NORMAL" || true
+send_lit " "
+if wait_screen_all 1500 "╭─ NORMAL · prefix <Space>" "Save file"; then
+    kh_border_line="$(colored_line_for '╭─ NORMAL · prefix <Space>')"
+    if ! printf '%s' "$kh_border_line" | grep -q '╭' || \
+       ! printf '%s' "$kh_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;' ; then
+        border_fail "default Which-Key border is not a visible focused colored border"
+    fi
+    send_key Escape
+    wait_screen_absent "prefix <Space>" 1200 || true
+else
+    border_fail "Which-Key panel did not open for border check"
+    send_key Escape
+fi
+
+# Focused command prompt vs unfocused persisted notification simultaneously.
+ex_cmd "messages clear"
+ex_cmd "notacommand"
+if wait_screen_all 2500 "ERROR" "E492: Not an editor command: notacommand"; then
+    send_lit ":mes"
+    if wait_screen_all 2200 "╭─ Command" "Tab complete"; then
+        cmd_border_line="$(colored_line_for '╭─ Command')"
+        note_border_line="$(colored_line_for '╭─ ✖ ERROR')"
+        if ! printf '%s' "$cmd_border_line" | grep -q '╭' || \
+           ! printf '%s' "$cmd_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;' ; then
+            border_fail "command prompt border missing or not prominently focused"
+        fi
+        if ! printf '%s' "$note_border_line" | grep -q '╭' || \
+           ! printf '%s' "$note_border_line" | grep -q $'\x1b\\[38;5;' ; then
+            border_fail "unfocused notification border missing/not colored"
+        fi
+        if printf '%s' "$note_border_line" | grep -q $'\x1b\\[2m\x1b\\[38;5;[0-9]*m╭' ; then
+            border_fail "unfocused notification border relies on faint DIM styling"
+        fi
+        if ! printf '%s' "$cmd_border_line" | grep -q $'\x1b\\[1m' || \
+           printf '%s' "$note_border_line" | grep -q $'\x1b\\[1m' ; then
+            border_fail "focused command prompt and unfocused notification are not distinguishable by border emphasis"
+        fi
+        send_key Escape
+        wait_screen_absent "╭─ Command" 1200 || true
+    else
+        border_fail "command prompt border missing for focus distinction check"
+        send_key Escape
+    fi
+    send_key Escape
+    wait_screen_absent "ERROR" 1500 || true
+else
+    border_fail "notification missing for border check"
+fi
+ex_cmd "messages clear"
+
+# Two visible panels where cmdline prompt owns focus while Which-Key is unfocused.
+ex_cmd "cnoremap zz <Esc>"
+send_lit ":"
+send_lit "z"
+if wait_screen_all 1800 "COMMAND · prefix z" "╭─ Command"; then
+    kh_unfocused_line="$(colored_line_for 'COMMAND · prefix z')"
+    prompt_line="$(colored_line_for '╭─ Command')"
+    if ! printf '%s' "$kh_unfocused_line" | grep -q '╭' || \
+       ! printf '%s' "$kh_unfocused_line" | grep -q $'\x1b\\[38;5;' ; then
+        border_fail "unfocused Which-Key border is not visibly rendered while command prompt is focused"
+    fi
+    if printf '%s' "$kh_unfocused_line" | grep -q $'\x1b\\[1m' ; then
+        border_fail "Which-Key border remained bold/focused while command prompt had focus"
+    fi
+    if ! printf '%s' "$prompt_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;' ; then
+        border_fail "focused command prompt border lost bold/color alongside unfocused panel"
+    fi
+    send_key Escape
+    wait_screen_absent "COMMAND · prefix z" 1200 || true
+    send_key Escape
+    wait_screen_absent "╭─ Command" 1200 || true
+else
+    border_fail "simultaneous focused command prompt + unfocused Which-Key not rendered"
+    send_key Escape
+    send_key Escape
+fi
+ex_cmd "cunmap zz"
+
+# Fuzzy Finder outer border + separately bordered preview sub-panel + resize.
+send_lit " ff"
+if wait_screen_all 3500 "╭─ Find files" "╭─ Preview" "Preview ·"; then
+    finder_outer_line="$(colored_line_for '╭─ Find files')"
+    preview_border_line="$(colored_line_for '╭─ Preview')"
+    if ! printf '%s' "$finder_outer_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;' ; then
+        border_fail "Finder outer border missing focused color/bold"
+    fi
+    if ! printf '%s' "$preview_border_line" | grep -q $'\x1b\\[38;5;[0-9]*m╭' ; then
+        border_fail "Finder preview sub-panel border missing/not visibly styled"
+    fi
+    if printf '%s' "$preview_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;[0-9]*m╭' ; then
+        border_fail "Finder preview sub-panel border improperly shares focused styling"
+    fi
+    if [ "$(screen | grep -o '╭' | wc -l | tr -d ' ')" -lt 2 ]; then
+        border_fail "Finder outer and preview borders are not simultaneously visible"
+    fi
+    # Resize keeps outer and preview borders intact.
+    tmux -L "$SOCKET" resize-window -t "$SESSION" -x 100 -y 30 >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do
+        bsize="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+        [ "$bsize" = "100x30" ] && break
+        sleep "$POLL_SLEEP"
+    done
+    sleep 0.2
+    if ! wait_screen_all 2000 "╭─ Find files" "╭─ Preview"; then
+        border_fail "Finder borders corrupted/disappeared after resize to 100x30"
+    fi
+    tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do
+        bsize="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+        [ "$bsize" = "140x40" ] && break
+        sleep "$POLL_SLEEP"
+    done
+    sleep 0.2
+    if ! wait_screen_all 2000 "╭─ Find files" "╭─ Preview"; then
+        border_fail "Finder borders corrupted/disappeared after restoring 140x40"
+    fi
+    send_key Escape
+    wait_screen_absent "Find files" 1500 || true
+else
+    border_fail "Finder outer/preview borders missing"
+    send_key Escape
+fi
+
+# Search, confirmation dialog, overlay, and floating terminal default borders.
+send_lit "/beta"
+if wait_screen_all 1800 "╭─ Search · /" "/beta"; then
+    search_border_line="$(colored_line_for '╭─ Search · /')"
+    if ! printf '%s' "$search_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;' ; then
+        border_fail "search popup border missing focused color/bold"
+    fi
+    send_key Escape
+    wait_screen_absent "Search · /" 1200 || true
+else
+    border_fail "search popup border missing"
+    send_key Escape
+fi
+
+ex_cmd "e! scratch.txt"
+wait_screen_all 2000 "alpha one" || true
+send_lit ":s/alpha/omega/c"
+send_key Enter
+if wait_screen_all 2000 "╭─ Confirm"; then
+    confirm_border_line="$(colored_line_for '╭─ Confirm')"
+    if ! printf '%s' "$confirm_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;' ; then
+        border_fail "confirmation dialog border missing focused color/bold"
+    fi
+    send_lit "n"
+    wait_screen_absent "╭─ Confirm" 1500 || true
+else
+    border_fail "confirmation dialog did not show a bordered Card"
+    send_key Escape
+fi
+
+ex_cmd "messages"
+if wait_screen_all 2000 "╭─ Messages"; then
+    overlay_border_line="$(colored_line_for '╭─ Messages')"
+    if ! printf '%s' "$overlay_border_line" | grep -q $'\x1b\\[1m\x1b\\[38;5;' ; then
+        border_fail "Messages overlay border missing focused color/bold"
+    fi
+    send_key Escape
+    wait_screen_absent "╭─ Messages" 1200 || true
+else
+    border_fail "Messages overlay border missing"
+    send_key Escape
+fi
+
+toggle_float_term
+if wait_screen_all 3000 "╭─ Terminal 1" "process stays alive"; then
+    term_border_line="$(colored_line_for '╭─ Terminal 1')"
+    if ! printf '%s' "$term_border_line" | grep -q '╭' || \
+       ! printf '%s' "$term_border_line" | grep -q $'\x1b\\[1m' || \
+       ! printf '%s' "$term_border_line" | grep -q $'\x1b\\[38;5;' ; then
+        border_fail "floating terminal border missing focused color/bold"
+    fi
+    toggle_float_term
+    wait_screen_absent "process stays alive" 2000 || true
+    ex_cmd "TerminalClose"
+    wait_screen_all 2000 "NORMAL" || true
+else
+    border_fail "floating terminal border not visible on open"
+    send_key Escape
+fi
+
+if [ "$border_ok" = "1" ]; then
+    pass "default_panel_borders_and_focus_distinction" "default Cards for keyhints/prompt/notification/finder+preview/search/confirm/overlay/terminal all render visible colored borders; focused bold vs visible unfocused/neutral borders update with actual focus and survive resize"
+else
+    fail "default_panel_borders_and_focus_distinction" "$border_detail"
 fi
 
 # ---------------------------------------------------------------------------

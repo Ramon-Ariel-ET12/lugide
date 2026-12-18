@@ -133,18 +133,22 @@ The default leader is `Space`. There is no standalone `Find File` alias and no
 redundant leader window-close shortcut (`<Leader>q` was removed in favor of
 native `Ctrl-W c`/`q`). Pressing any valid incomplete prefix opens the
 full-width Which-Key panel above the global statusline: registered mappings
-plus native prefixes (`Ctrl-W`, `g`, `z`, operator-pending, Visual `g`, Insert
-`Ctrl-R`, parameter prompts). `Backspace` rewinds pending mappings/native
-prefixes without editing text, down to the root mapping view. The panel is
-transparent by default, stays visible through idle pauses, and closes when the
-mapping completes, `Esc` cancels, or the prefix is abandoned. Exact mappings
-dispatch immediately (also when they are prefixes of longer mappings); non-exact
-prefixes wait indefinitely. `timeoutlen` remains accepted for snapshot
+plus native bindings (`Ctrl-W`, `g`, `z`, operator-pending `d`/`c`/`y`, Visual
+`g`, Insert `Ctrl-R`, parameter prompts, standalone `v`, etc.). `Backspace`
+rewinds pending mappings/native prefixes without editing text, down to the
+complete root catalogue for the current mode (Leader + native groups/standalone
+entries + user/config/runtime/extension mappings, deduplicated). The root view
+is display-only and does not consume the next key. The panel is transparent by
+default with a visible border, stays visible through idle pauses, and closes
+when the mapping completes, `Esc` cancels, or the prefix is abandoned. Exact
+mappings dispatch immediately (also when they are prefixes of longer mappings);
+non-exact prefixes wait indefinitely. `timeoutlen` remains accepted for snapshot
 compatibility but no longer flushes or hides pending mappings. Runtime `:map`
-changes and configuration rebuilds (including leader changes) update hints
-live; session `:map` entries are preserved across a rebuild unless the new
-config defines the same left-hand side, and extension reloads only remove
-extension-owned mappings.
+changes, mode changes, extension reloads, and configuration rebuilds (including
+leader changes) update hints live. Mapping provenance is tracked explicitly:
+session `:map` entries are preserved across a rebuild unless the new config
+defines the same left-hand side, and extension reloads only remove
+extension-owned mappings without disrupting builtin/config/runtime layers.
 
 ## SDK API overview
 

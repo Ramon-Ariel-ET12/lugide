@@ -38,22 +38,27 @@ to a verified host terminal.
 - **Clipboard**: `"+`/`"*` registers use native clipboard APIs when available
   and OSC 52 copy fallback for SSH/remote terminals, with explicit errors when
   paste is unavailable.
-- **Discoverability**: native prefixes (`Ctrl-W`, `g`, `z`, operator-pending,
-  Visual, Insert `Ctrl-R`, parameter prompts) and registered prefixes
-  (including Space leader, runtime, `.rs`, and extension mappings) open a
+- **Discoverability**: native prefixes (`Ctrl-W`, `g`, `z`, operator-pending
+  groups `d`/`c`/`y`, Visual, Insert `Ctrl-R`, parameter prompts) and registered
+  mappings/prefixes (including the configured Leader, standalone native
+  bindings such as `v`, and runtime, `.rs`, and extension mappings) open a
   persistent, full-width, transparent-background Which-Key panel above the
-  global statusline. Backspace rewinds active prefixes down to a root mapping
-  view without editing text; hints stay synchronized with live registry and
-  leader changes. `<Leader>?` lists all mappings. Redundant leader shortcuts
-  were removed; native `Ctrl-W` remains the primary window-management interface
-  and `:FindFiles`/`<Leader>ff` remains the single file fuzzy finder.
+  global statusline. Backspace rewinds active prefixes down to a complete root
+  mapping catalogue for the current mode; the catalogue is display-only, so
+  the next key still dispatches normally (`Ctrl-W`, `g`, `v`, etc.). Hints stay
+  synchronized with the effective registry, ownership layers, mode changes,
+  and leader changes. `<Leader>?` lists all mappings. Redundant leader
+  shortcuts were removed; native `Ctrl-W` remains the primary window-management
+  interface and `:FindFiles`/`<Leader>ff` remains the single file fuzzy finder.
 - **Native UI**: shared Card and layout-manager layer (header integrated in the
-  border, body, separated footer, focus styling, collision-aware placement) for
+  border, body, separated footer, visible rounded borders by default, focused
+  bold colored vs visible unfocused gray borders, collision-aware placement) for
   top command-line/search prompts, completion suggestions, compact
   info/success/warning/error notifications capped at 45% viewport width,
   `:messages` history, confirmation dialogs, popup lists, the two-column fuzzy
-  finder, and the floating terminal. All defaults work without configuration
-  and can be tuned through `.rs` builders.
+  finder with a separately bordered preview panel, and the floating terminal.
+  All defaults work without configuration and can be tuned through `.rs`
+  builders.
 - **Wrapping-aware navigation**: Unicode- and tab-aware visual-line movement
   for `j`/`k`/`gj`/`gk`, half-page and page scrolling, insert-mode arrows, and
   terminal resize handling.

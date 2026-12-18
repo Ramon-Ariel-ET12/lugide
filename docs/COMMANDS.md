@@ -149,11 +149,14 @@ and scopes.
 - Multi-key mapping prefixes are deterministic: an exact mapping dispatches
   immediately, non-exact prefixes wait indefinitely for the next key, and the
   full-width Which-Key panel stays visible until resolution, `Esc` cancellation,
-  Backspace rewrite, or an abandoned prefix. Backspace removes the last pending
-  key without editing text/PTY input, rewinding down to the root mapping view.
-  No inactivity timeout hides the panel; `timeoutlen` is accepted only for
-  configuration snapshot compatibility. Runtime registry changes and `.rs`
-  configuration rebuilds (including leader changes) update hints live.
+  Backspace rewind, or an abandoned prefix. Backspace removes the last pending
+  key without editing text/PTY input, rewinding through arbitrary depth to the
+  complete mode-specific root catalogue (Leader, native groups/standalone
+  bindings, and effective registered mappings). The root view is display-only
+  and does not consume the next key. No inactivity timeout hides the panel;
+  `timeoutlen` is accepted only for configuration snapshot compatibility.
+  Runtime registry changes, mode changes, and `.rs` configuration rebuilds
+  (including leader changes) update hints live.
 - Key notation: `<Esc>`, `<CR>`, `<Space>`, `<Tab>`, `<BS>`, `<Del>`, arrows,
   `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<F1>`..`<F12>`, `<C-x>`,
   `<S-x>`, `<A-x>`/`<M-x>`, `<Leader>`, `<lt>`, `<Bar>`.
