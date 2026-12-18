@@ -67,11 +67,6 @@ impl MessageHistory {
     /// entries are never silently discarded while an older non-error exists.
     pub fn push(&mut self, level: MessageLevel, text: impl Into<String>) {
         let text = text.into();
-        let text = if text.contains('\n') {
-            text.lines().next().unwrap_or("").to_string()
-        } else {
-            text
-        };
         if let Some(last) = self.entries.back_mut() {
             if last.level == level && last.text == text {
                 last.repeat = last.repeat.saturating_add(1);
@@ -107,15 +102,23 @@ impl MessageHistory {
         for entry in &self.entries {
             let label = match entry.level {
                 MessageLevel::Info => "INFO",
+                MessageLevel::Success => "SUCCESS",
                 MessageLevel::Warning => "WARN",
                 MessageLevel::Error => "ERROR",
             };
             let time = format_time(entry.timestamp);
-            out.push_str(&format!("{time} [{label}] {}", entry.text));
+            let mut lines = entry.text.split('\n');
+            let first = lines.next().unwrap_or("");
+            out.push_str(&format!("{time} [{label}] {first}"));
             if entry.repeat > 1 {
                 out.push_str(&format!(" (x{})", entry.repeat));
             }
             out.push('\n');
+            for continuation in lines {
+                out.push_str("             ");
+                out.push_str(continuation);
+                out.push('\n');
+            }
         }
         out
     }
@@ -161,13 +164,19 @@ mod tests {
     }
 
     #[test]
-    fn errors_are_kept_and_display_formatted() {
-        let mut history = MessageHistory::new(2);
+    fn errors_and_multiline_messages_are_preserved_in_display() {
+        let mut history = MessageHistory::new(3);
         history.push(MessageLevel::Error, "E1 boom");
         history.push(MessageLevel::Error, "E2 crash");
+        history.push(
+            MessageLevel::Success,
+            "first line\nsecond line with full detail",
+        );
         let rendered = history.format_for_display();
         assert!(rendered.contains("[ERROR] E1 boom"));
         assert!(rendered.contains("[ERROR] E2 crash"));
+        assert!(rendered.contains("[SUCCESS] first line"));
+        assert!(rendered.contains("second line with full detail"));
         history.clear();
         assert!(history.is_empty());
     }

@@ -1,9 +1,11 @@
-use lugide_config::Options;
+use lugide_config::{Options, UiConfig};
+use lugide_core::keyhints::compute_editor_key_hints;
 use lugide_core::{Editor, EditorAction, MessageLevel, Mode};
 use lugide_input::{KeyCode, KeyEvent};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -846,5 +848,306 @@ fn statusline_model_tracks_modes_buffers_search_selection_and_readonly() {
         let mut restore = fs::metadata(&ro_path).unwrap().permissions();
         restore.set_mode(0o644);
         fs::set_permissions(&ro_path, restore).unwrap();
+    }
+}
+
+#[test]
+fn native_prefix_hints_cover_window_g_z_operator_text_objects_and_modes() {
+    let dir = TempDir::new("native-hints");
+    let mut editor = editor_with_file(&dir, "text.txt", "alpha beta\ngamma delta\nline three\n");
+    assert!(compute_editor_key_hints(&editor).is_none());
+    editor.handle_key(ch('h'));
+    assert!(compute_editor_key_hints(&editor).is_none());
+
+    // g prefix with native continuations, then execute gg and clear hints.
+    editor.handle_key(ch('g'));
+    let hints = compute_editor_key_hints(&editor).expect("g hints");
+    assert_eq!(hints.mode, lugide_input::MapMode::Normal);
+    assert_eq!(hints.prefix, "g");
+    for key in ["g", "J", "j", "k"] {
+        assert!(
+            hints.entries.iter().any(|e| e.next_key == key),
+            "missing g {key}"
+        );
+    }
+    editor.handle_key(ch('g'));
+    assert!(compute_editor_key_hints(&editor).is_none());
+    assert_eq!(editor.current_window().cursor().line, 0);
+
+    // Ctrl+w native window prefix.
+    editor.handle_key(ctrl('w'));
+    let hints = compute_editor_key_hints(&editor).expect("C-w hints");
+    assert_eq!(hints.prefix, "<C-w>");
+    for key in [
+        "w", "p", "h", "j", "k", "l", "c", "q", "o", "s", "v", "+", "=",
+    ] {
+        assert!(
+            hints.entries.iter().any(|e| e.next_key == key),
+            "missing C-w {key}"
+        );
+    }
+    editor.handle_key(esc());
+    assert!(compute_editor_key_hints(&editor).is_none());
+
+    // z native prefix (fold commands enabled by default).
+    editor.handle_key(ch('z'));
+    let hints = compute_editor_key_hints(&editor).expect("z hints");
+    assert_eq!(hints.prefix, "z");
+    for key in ["z", "t", "b", "a", "o", "c", "R", "M", "j", "k"] {
+        assert!(
+            hints.entries.iter().any(|e| e.next_key == key),
+            "missing z {key}"
+        );
+    }
+    editor.handle_key(esc());
+    assert!(compute_editor_key_hints(&editor).is_none());
+
+    // Operator-pending and text-object prefixes.
+    editor.handle_key(ch('d'));
+    let hints = compute_editor_key_hints(&editor).expect("d hints");
+    assert_eq!(hints.prefix, "d");
+    assert!(hints.entries.iter().any(|e| e.next_key == "d"));
+    assert!(hints.entries.iter().any(|e| e.next_key == "i"));
+    editor.handle_key(ch('i'));
+    let hints = compute_editor_key_hints(&editor).expect("di hints");
+    assert_eq!(hints.prefix, "di");
+    for key in ["w", "(", "[", "{", "\"", "'"] {
+        assert!(
+            hints.entries.iter().any(|e| e.next_key == key),
+            "missing di {key}"
+        );
+    }
+    editor.handle_key(esc());
+    assert!(compute_editor_key_hints(&editor).is_none());
+
+    // Visual g prefix and insert Ctrl-r prefix.
+    editor.handle_key(ch('v'));
+    editor.handle_key(ch('g'));
+    let hints = compute_editor_key_hints(&editor).expect("visual g hints");
+    assert_eq!(hints.mode, lugide_input::MapMode::Visual);
+    assert_eq!(hints.prefix, "g");
+    assert!(hints.entries.iter().any(|e| e.next_key == "g"));
+    editor.handle_key(esc());
+    editor.handle_key(esc());
+    assert_eq!(editor.mode(), Mode::Normal);
+
+    editor.handle_key(ch('i'));
+    editor.handle_key(ctrl('r'));
+    let hints = compute_editor_key_hints(&editor).expect("insert register hints");
+    assert_eq!(hints.mode, lugide_input::MapMode::Insert);
+    assert_eq!(hints.prefix, "<C-r>");
+    assert!(hints.entries.iter().any(|e| e.next_key == "a-z"));
+    editor.handle_key(esc());
+    editor.handle_key(esc());
+
+    // Parameter-taking native prefixes also expose continuations.
+    for (key, prefix, expected) in [
+        ('"', "\"", "a-z"),
+        ('f', "f", "<char>"),
+        ('r', "r", "<char>"),
+        ('q', "q", "a-z"),
+        ('@', "@", "a-z"),
+    ] {
+        editor.handle_key(ch(key));
+        let hints = compute_editor_key_hints(&editor).expect("parameter prefix hints");
+        assert_eq!(hints.prefix, prefix);
+        assert!(
+            hints.entries.iter().any(|entry| entry.next_key == expected),
+            "missing {expected} for {prefix}"
+        );
+        editor.handle_key(esc());
+        assert!(compute_editor_key_hints(&editor).is_none());
+    }
+}
+
+#[test]
+fn global_terminal_toggle_works_from_every_editor_mode() {
+    let dir = TempDir::new("global-terminal");
+    let mut editor = editor_with_file(&dir, "file.txt", "hello\n");
+
+    // Normal -> open, hide, reopen same instance without a new process request.
+    let actions = editor.global_terminal_toggle();
+    assert!(matches!(
+        actions.first(),
+        Some(EditorAction::OpenFloatingTerminal { restart: false, .. })
+    ));
+    assert!(editor.floating_terminal().is_some());
+    assert_eq!(editor.mode(), Mode::Terminal);
+    let id = editor.floating_terminal().unwrap().terminal_id;
+    assert!(editor.global_terminal_toggle().is_empty());
+    assert!(editor.floating_terminal().is_none());
+    assert_eq!(editor.mode(), Mode::Normal);
+    let reopen = editor.global_terminal_toggle();
+    assert!(matches!(
+        reopen.first(),
+        Some(EditorAction::OpenFloatingTerminal { restart: false, .. })
+    ));
+    assert_eq!(editor.floating_terminal().unwrap().terminal_id, id);
+    assert!(editor.global_terminal_toggle().is_empty());
+
+    // Insert mode: toggle out and back to Normal cleanly, preserving edits.
+    editor.handle_key(ch('i'));
+    type_text(&mut editor, "XY");
+    assert_eq!(editor.mode(), Mode::Insert);
+    let actions = editor.global_terminal_toggle();
+    assert!(matches!(
+        actions.first(),
+        Some(EditorAction::OpenFloatingTerminal { .. })
+    ));
+    assert_eq!(editor.mode(), Mode::Terminal);
+    editor.global_terminal_toggle();
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert_eq!(editor.current_buffer().text(), "XYhello");
+
+    // Visual mode.
+    editor.handle_key(ch('v'));
+    assert!(matches!(editor.mode(), Mode::Visual(_)));
+    editor.global_terminal_toggle();
+    assert_eq!(editor.mode(), Mode::Terminal);
+    editor.global_terminal_toggle();
+    assert_eq!(editor.mode(), Mode::Normal);
+
+    // Operator-pending mode (d waits for a motion/object).
+    let before = editor.current_buffer().text();
+    editor.handle_key(ch('d'));
+    editor.global_terminal_toggle();
+    assert_eq!(editor.mode(), Mode::Terminal);
+    editor.global_terminal_toggle();
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert_eq!(editor.current_buffer().text(), before);
+    assert!(!editor.has_native_prefix());
+
+    // Command-line mode, including pending search preview cleanup.
+    editor.handle_key(ch(':'));
+    type_text(&mut editor, "abc");
+    assert_eq!(editor.mode(), Mode::CommandLine);
+    editor.global_terminal_toggle();
+    assert_eq!(editor.mode(), Mode::Terminal);
+    assert!(editor.cmdline().is_none());
+    editor.global_terminal_toggle();
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert!(editor.cmdline().is_none());
+
+    editor.handle_key(ch('/'));
+    type_text(&mut editor, "no-such-text");
+    let origin = editor.current_window().cursor();
+    editor.global_terminal_toggle();
+    assert!(editor.cmdline().is_none());
+    editor.global_terminal_toggle();
+    assert_eq!(editor.current_window().cursor(), origin);
+}
+
+#[test]
+fn cmdline_completion_and_incremental_search_preview() {
+    let dir = TempDir::new("cmdline-ui");
+    let mut editor = editor_with_file(&dir, "search.txt", "alpha one\nbeta two\nbeta three\n");
+    send(&mut editor, &[ch(':'), ch('m'), ch('e'), ch('s')]);
+    let completions = editor.cmdline_completions();
+    assert!(completions.iter().any(|name| name == "messages"));
+    editor.handle_key(KeyCode::Tab.into_key());
+    let text = editor.cmdline().unwrap().text.clone();
+    assert!(text == "messages" || text.contains("messages"));
+    editor.handle_key(esc());
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert!(editor.cmdline().is_none());
+
+    let origin = editor.current_window().cursor();
+    send(&mut editor, &[ch('/'), ch('b'), ch('e'), ch('t'), ch('a')]);
+    let feedback = editor.cmdline_search_feedback().expect("search feedback");
+    assert_eq!(feedback.query, "beta");
+    assert_eq!(feedback.matches, Some(2));
+    assert!(feedback.error.is_none());
+    assert_eq!(editor.current_window().cursor().line, 1);
+    assert_eq!(editor.cmdline().unwrap().text, "beta");
+    // Cancel restores cursor, pattern, and clears search preview.
+    editor.handle_key(esc());
+    assert_eq!(editor.current_window().cursor(), origin);
+    assert_eq!(editor.search_pattern(), None);
+    assert!(editor.cmdline_search_feedback().is_none());
+
+    // Submit accepts the match and persists the pattern.
+    send(
+        &mut editor,
+        &[ch('/'), ch('b'), ch('e'), ch('t'), ch('a'), enter()],
+    );
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert_eq!(editor.current_window().cursor().line, 1);
+    assert_eq!(editor.search_pattern(), Some("beta"));
+
+    // Disabling incremental preview keeps the cursor until submission.
+    let mut ui = UiConfig::default();
+    ui.search.incremental = false;
+    editor.set_ui_config(ui);
+    goto_line(&mut editor, 0);
+    let origin = editor.current_window().cursor();
+    send(&mut editor, &[ch('/'), ch('a'), ch('l')]);
+    assert_eq!(editor.current_window().cursor(), origin);
+    editor.handle_key(enter());
+    assert_eq!(editor.current_window().cursor().line, 0);
+}
+
+#[test]
+fn notifications_and_long_messages_preserve_full_text_and_can_dismiss() {
+    let dir = TempDir::new("notify");
+    let mut editor = Editor::new(Options::default(), dir.path().to_path_buf());
+    editor.notify(
+        MessageLevel::Info,
+        "first line\nsecond line with full long detail",
+    );
+    editor.notify(MessageLevel::Success, "saved successfully");
+    editor.notify(MessageLevel::Warning, "careful");
+    editor.notify(
+        MessageLevel::Error,
+        "E999: impossible error\nwith a continuation line",
+    );
+    assert_eq!(editor.notifications().count(), 4);
+    assert!(editor
+        .message_history()
+        .entries()
+        .any(|entry| entry.text.contains("second line with full long detail")));
+    let rendered = editor.message_history().format_for_display();
+    assert!(rendered.contains("[SUCCESS] saved successfully"));
+    assert!(rendered.contains("with a continuation line"));
+    let actions = command(&mut editor, "messages");
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        EditorAction::OpenPager { title, content }
+        if title == "Messages" && content.contains("second line with full long detail")
+    )));
+    assert!(command(&mut editor, "messages clear").is_empty());
+    assert!(editor.message_history().is_empty());
+    assert!(!editor.has_notifications());
+
+    // Durations expire from the stack but remain in history; persisted errors stay.
+    editor.dismiss_notifications();
+    editor.notify(MessageLevel::Info, "temporary");
+    editor.notify(MessageLevel::Error, "persistent error");
+    let now = Instant::now();
+    assert!(editor.expire_notifications(now + Duration::from_secs(5)));
+    let remaining: Vec<String> = editor.notifications().map(|n| n.text.clone()).collect();
+    assert_eq!(remaining, vec!["persistent error"]);
+    assert!(editor.message_history().len() >= 2);
+    editor.dismiss_notifications();
+    assert!(!editor.has_notifications());
+
+    // Disabling notifications still records history.
+    let mut ui = UiConfig::default();
+    ui.notifications.enabled = false;
+    editor.set_ui_config(ui);
+    editor.notify(MessageLevel::Info, "history only");
+    assert!(!editor.has_notifications());
+    assert!(editor
+        .message_history()
+        .entries()
+        .any(|entry| entry.text == "history only"));
+}
+
+trait KeyCodeExt {
+    fn into_key(self) -> KeyEvent;
+}
+
+impl KeyCodeExt for KeyCode {
+    fn into_key(self) -> KeyEvent {
+        KeyEvent::plain(self)
     }
 }

@@ -53,7 +53,6 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
     config.leader(Key::Space);
     config.timeoutlen(1000);
     config.map(Mode::Normal, "<Leader>w", Action::Write);
-    config.noremap(Mode::Normal, "<Leader>q", Action::Quit);
     config.map(Mode::Insert, "jk", Action::keys("<Esc>"));
     // Optional statusline override (built-in defaults already work):
     // config.statusline()
@@ -61,6 +60,11 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
     //     .accent("cyan")
     //     .disable("path")
     //     .add_custom("work", "WORK", StatuslineSection::Right);
+    // Optional native UI override (built-in defaults already work):
+    // config.ui()
+    //     .notifications().position("top_right").duration_ms(3000);
+    // config.ui()
+    //     .terminal().width_percent(75).height_percent(75).border("rounded");
     Ok(())
 }
 "#;

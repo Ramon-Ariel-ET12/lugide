@@ -23,9 +23,11 @@ is built in; numbered mappings such as `<Leader>t1` are intentionally not added
 yet, while the core `FloatingTerminalManager` is keyed by instance id so future
 Rust configuration can register and manage additional instances.
 
-- `Ctrl-\` toggles the floating terminal from Normal mode and from Terminal
-  mode. `:terminal [command]` opens the same floating instance (with `$SHELL`
-  by default, or `$SHELL -c "<command>"` when a command is given).
+- `Ctrl-\` toggles the floating terminal globally from Normal, Insert,
+  Visual, operator-pending, Command-line, and Terminal modes (Terminal mode
+  intercepts it before forwarding to the shell). `:terminal [command]` opens the
+  same floating instance (with `$SHELL` by default, or `$SHELL -c "<command>"`
+  when a command is given).
 - Opening displays a centered panel with a rounded border, title, terminal
   grid, its own terminal-context statusline, and help footer.
 - Pressing `Ctrl-\` again hides the panel while leaving the shell process, PTY
@@ -37,10 +39,11 @@ Rust configuration can register and manage additional instances.
 - Closing is separate from hiding: `:TerminalClose` terminates and removes the
   floating terminal. Running `exit` in the shell exits the process; hiding does
   not kill it.
-- The panel scales proportionally with the terminal (about 70% of width/height)
-  and respects minimum/maximum dimensions: width 8..120 (bounded by terminal
-  width), height 5..32 (bounded by editor area). Resizing the outer terminal
-  recalculates the panel and PTY geometry immediately.
+- The panel defaults to 75% of the available editor width and height, centered,
+  with sensible minimum dimensions (32x8) and safe clamping on small terminals;
+  configured percentages/minimums, border style, colors, and background are
+  available via `config.ui().terminal()` (see [Native UI](UI.md)). Resizing
+  the outer terminal recalculates the panel and PTY geometry immediately.
 - Each terminal instance owns its PTY session, VT state, scrollback (10,000
   lines), input/output queues, and image namespace.
 - Up to **16** simultaneous terminal sessions are allowed; further attempts are

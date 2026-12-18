@@ -2,8 +2,9 @@
 
 Lugide ships with a complete default experience. You do **not** need a
 configuration file to use syntax highlighting, folding, the finder, directory
-buffers, macros, clipboard, hints, messages, wrapping navigation, or
-multicursor. Create a configuration only when you want to change defaults.
+buffers, macros, clipboard, native UI popups/notifications, hints, messages,
+wrapping navigation, or multicursor. Create a configuration only when you want
+to change defaults.
 
 Persistent configuration is a small Rust project compiled with Cargo through the
 `lugide-config-sdk` crate. No TOML, YAML, JSON, Lua, or Vimscript file is read
@@ -46,7 +47,6 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
 
     // Change or add mappings.
     config.map(Mode::Normal, "<Leader>w", Action::Write);
-    config.noremap(Mode::Normal, "<Leader>q", Action::Quit);
     config.noremap(Mode::Normal, "<Leader>ff", Action::FindFiles);
     config.noremap(Mode::Normal, "<Leader>?", Action::Keymaps);
     config.map(Mode::Insert, "jk", Action::keys("<Esc>"));
@@ -58,6 +58,11 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
         .accent("magenta")
         .disable("path")
         .add_custom("work", "WORK", StatuslineSection::Right);
+
+    // Customize the native UI without replacing built-in defaults.
+    config.ui().keyhints().border("rounded").transparent(true);
+    config.ui().notifications().position("top_right").duration_ms(3000);
+    config.ui().terminal().width_percent(75).height_percent(75);
     Ok(())
 }
 ```
@@ -106,31 +111,39 @@ your configuration; user config can override any of them.
 
 | Mode | Keys | Action |
 |---|---|---|
-| Normal | `<Leader>ff` | Find files (`:FindFiles`) |
-| Normal | `<Leader>fb` | Find buffers (`:FindBuffers`) |
-| Normal | `<Leader>fr` | Find recent files (`:FindRecent`) |
-| Normal | `<Leader>fd` | Find directories (`:FindDirectories`) |
+| Normal | `<Leader>ff` | File fuzzy finder (`:FindFiles`) |
+| Normal | `<Leader>fb` | Buffer fuzzy finder (`:FindBuffers`) |
+| Normal | `<Leader>fr` | Recent-files fuzzy finder (`:FindRecent`) |
+| Normal | `<Leader>fd` | Directory fuzzy finder (`:FindDirectories`) |
 | Normal | `<Leader>e` | Directory buffer (`:Directory`) |
 | Normal | `<Leader>?` | Show keymaps (`:Keymaps`) |
 | Normal | `<Leader>w` | Write |
-| Normal | `<Leader>q` | Quit window |
 | Normal | `<Leader>m` | Messages (`:Messages`) |
-| Normal, Terminal | `<C-\>` | Toggle floating terminal (`:TerminalToggle`) |
+| Normal, Insert, Visual, Cmdline, Terminal | `<C-\>` | Toggle floating terminal (`:TerminalToggle`) |
 
-The default leader is `Space`. Press it to open the full-width bottom which-key
-panel derived from the active mapping registry. The panel stays visible through
-idle pauses; it closes when the mapping completes, `Esc` cancels, or the prefix
-is abandoned. Exact mappings dispatch immediately (also when they are prefixes
-of longer mappings); non-exact prefixes wait indefinitely. `timeoutlen` remains
-accepted for snapshot compatibility but no longer flushes or hides pending
-mappings.
+The default leader is `Space`. There is no standalone `Find File` alias and no
+redundant leader window-close shortcut (`<Leader>q` was removed in favor of
+native `Ctrl-W c`/`q`). Pressing any valid incomplete prefix opens the
+full-width bottom which-key panel: registered mappings plus native prefixes
+(`Ctrl-W`, `g`, `z`, operator-pending, Visual `g`, Insert `Ctrl-R`). The panel
+is transparent by default, stays visible through idle pauses, and closes when
+the mapping completes, `Esc` cancels, or the prefix is abandoned. Exact
+mappings dispatch immediately (also when they are prefixes of longer mappings);
+non-exact prefixes wait indefinitely. `timeoutlen` remains accepted for
+snapshot compatibility but no longer flushes or hides pending mappings.
 
 ## SDK API overview
 
 - `ConfigBuilder` — `leader(Key)`, `timeoutlen(ms)`, `extensions_dir(path)`,
-  `options()`, `buffer_options()`, `window_options()`, `statusline()`,
+  `options()`, `buffer_options()`, `window_options()`, `statusline()`, `ui()`,
   `map(mode, lhs, action)`, `noremap(mode, lhs, action)`, and
   `map_keys(mode, lhs, rhs, recursive)`.
+- `UiBuilder` — `keyhints()`, `cmdline()`, `search()`, `notifications()`,
+  `popup()`, `terminal()`; each returns a typed builder to enable/disable,
+  change placement, size/percentages/minimums, borders, colors, backgrounds,
+  spacing, completion, search count/incremental preview, notification
+  durations/persistence/dismissal, and terminal 75% geometry/style. See
+  [Native UI](UI.md).
 - `StatuslineBuilder` / `StatuslineComponent` / `StatuslineCondition` /
   `StatuslineSection` — statusline enabled state, separators, accent/muted
   colors, mode colors, inactive dimming, component enable/disable/order,
@@ -148,10 +161,11 @@ mappings.
   listed above. Local builders only serialize values explicitly set.
 - `CONFIG_API_VERSION` / `api_version()` — snapshot API version (`1`).
 
-Snapshots written by older SDK versions that omit the `statusline` object
-load the complete built-in statusline defaults; invalid statusline
-configuration (unknown custom component without text, duplicate ids, invalid
-colors/modes/buffer kinds) is rejected and the previous config remains active.
+Snapshots written by older SDK versions that omit `statusline` or `ui` load the
+complete built-in defaults; invalid statusline or UI configuration (unknown
+custom component without text, duplicate ids, invalid colors/modes/buffer
+kinds/borders/positions/percentages/durations/dimensions) is rejected and the
+previous config remains active.
 
 ## Building, startup, and rollback
 

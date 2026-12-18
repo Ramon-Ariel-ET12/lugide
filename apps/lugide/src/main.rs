@@ -13,8 +13,8 @@ use lugide_finder::{
 use lugide_input::{format_keys, KeyCode, KeyEvent, MapMode, MappingEngine, Resolution};
 use lugide_terminal::{TerminalGeometry, TerminalManager, TerminalSpawnOptions};
 use lugide_tui::{
-    floating_terminal_rect, FinderDisplay, FinderRow, GraphicsSupport, Overlay, RenderState,
-    Renderer, TuiError, TuiEvent,
+    floating_terminal_rect_with, overlay_rect, FinderDisplay, FinderRow, GraphicsSupport, Overlay,
+    RenderState, Renderer, TuiError, TuiEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
@@ -298,6 +298,9 @@ fn run_loop(
         if app.quit || app.editor.should_quit() {
             break;
         }
+        if app.editor.expire_notifications(Instant::now()) {
+            dirty = true;
+        }
         if app.poll_background() {
             dirty = true;
         }
@@ -336,22 +339,7 @@ fn run_loop(
                 );
             }
             let finder_display = app.finder.as_ref().map(FinderUi::display);
-            let keyhints = if finder_display.is_none()
-                && app.overlay.is_none()
-                && app
-                    .editor
-                    .effective_options(app.editor.active_window_id())
-                    .keyhint
-                && !app.mappings.pending_keys().is_empty()
-            {
-                lugide_core::keyhints::compute_key_hints(
-                    app.mapping_mode(),
-                    app.mappings.pending_keys(),
-                    app.mappings.mappings(),
-                )
-            } else {
-                None
-            };
+            let keyhints = app.compute_key_hints(finder_display.is_some());
             let state = RenderState {
                 editor: &mut app.editor,
                 terminals: &app.terminals,
@@ -399,6 +387,7 @@ impl App {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut editor = Editor::new(config.options.clone(), cwd);
         editor.set_statusline_config(config.statusline.clone());
+        editor.set_ui_config(config.ui.clone());
         let (mappings, mapping_errors) = create_mapping_engine(&config);
         editor.open_files(files);
         for notice in notices {
@@ -674,6 +663,7 @@ impl App {
             config.window_options.clone(),
         );
         self.editor.set_statusline_config(config.statusline.clone());
+        self.editor.set_ui_config(config.ui.clone());
         let (mappings, errors) = create_mapping_engine(config);
         self.mappings = mappings;
         self.extension_mappings.clear();
@@ -816,13 +806,15 @@ impl App {
     }
 
     fn mapping_mode(&self) -> MapMode {
-        match self.editor.mode() {
-            Mode::Normal => MapMode::Normal,
-            Mode::Insert | Mode::Replace => MapMode::Insert,
-            Mode::Visual(_) => MapMode::Visual,
-            Mode::CommandLine => MapMode::Cmdline,
-            Mode::Terminal => MapMode::Terminal,
-        }
+        mapping_mode_for(self.editor.mode())
+    }
+
+    fn compute_key_hints(&self, finder_open: bool) -> Option<lugide_core::keyhints::KeyHintState> {
+        compute_key_hints_for(
+            &self.editor,
+            &self.mappings,
+            finder_open || self.overlay.is_some(),
+        )
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
@@ -839,15 +831,38 @@ impl App {
             self.drain_editor_events();
             return true;
         }
+        if let Some(actions) = global_terminal_action(&mut self.editor, &self.mappings, key) {
+            self.handle_actions(actions);
+            self.drain_editor_events();
+            return true;
+        }
         let mode = self.mapping_mode();
+        if key.code == KeyCode::Esc
+            && !key.modifiers.ctrl
+            && !key.modifiers.alt
+            && self.editor.ui_config().notifications.dismiss_on_escape
+            && self.mappings.pending_keys().is_empty()
+            && self.editor.has_notifications()
+            && self.editor.normal_input_clean()
+        {
+            self.editor.dismiss_notifications();
+            return true;
+        }
         let now = Instant::now();
         match self.mappings.resolve(mode, key, now) {
             Resolution::Unmatched => {
                 self.feed_core_key(key);
             }
-            Resolution::Pending => {}
+            Resolution::Pending => {
+                if self.editor.has_native_prefix() {
+                    self.editor.clear_native_prefix();
+                }
+            }
             Resolution::Cancelled => {}
             Resolution::Emit(keys) => {
+                if self.editor.has_native_prefix() {
+                    self.editor.clear_native_prefix();
+                }
                 if mode == MapMode::Terminal {
                     if let Some(command) = terminal_mapped_ex_text(&keys) {
                         let actions = self.editor.execute_ex_text(&command);
@@ -874,6 +889,15 @@ impl App {
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
+        let area = overlay_rect(self.last_screen_size.0, self.last_screen_size.1);
+        let wrapped_width = area.width.saturating_sub(4).max(1) as usize;
+        let view_rows = area.height.saturating_sub(4).max(1) as usize;
+        let wrapped_count = self
+            .overlay
+            .as_ref()
+            .map(|ov| ov.wrapped_lines(wrapped_width).len())
+            .unwrap_or(0);
+        let max_scroll = wrapped_count.saturating_sub(view_rows);
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -890,9 +914,7 @@ impl App {
             }
             return;
         }
-        let line_count = overlay.lines().len();
-        let max_scroll = line_count.saturating_sub(1);
-        let page = 15usize;
+        let page = view_rows;
         if key.modifiers.ctrl && !key.modifiers.alt {
             if let KeyCode::Char(c) = key.code {
                 match c.to_ascii_lowercase() {
@@ -1762,7 +1784,9 @@ impl App {
                 .floating_terminal()
                 .is_some_and(|view| view.terminal_id == id);
             if floating {
-                if let Some((_, _, w, h)) = floating_terminal_rect(width, height) {
+                if let Some((_, _, w, h)) =
+                    floating_terminal_rect_with(width, height, &self.active_config.ui.terminal)
+                {
                     cols = w.saturating_sub(2).max(1);
                     rows = h.saturating_sub(3).max(1);
                 }
@@ -1862,7 +1886,9 @@ impl App {
         }
         // Floating terminal geometry follows terminal resizes.
         if let Some(view) = self.editor.floating_terminal() {
-            if let Some((_, _, w, h)) = floating_terminal_rect(width, height) {
+            if let Some((_, _, w, h)) =
+                floating_terminal_rect_with(width, height, &self.active_config.ui.terminal)
+            {
                 let cols = w.saturating_sub(2).max(1);
                 let rows = h.saturating_sub(3).max(1);
                 let geometry = terminal_geometry(
@@ -1912,6 +1938,74 @@ fn terminal_geometry(
     }
 }
 
+fn mapping_mode_for(mode: Mode) -> MapMode {
+    match mode {
+        Mode::Normal => MapMode::Normal,
+        Mode::Insert | Mode::Replace => MapMode::Insert,
+        Mode::Visual(_) => MapMode::Visual,
+        Mode::CommandLine => MapMode::Cmdline,
+        Mode::Terminal => MapMode::Terminal,
+    }
+}
+
+fn is_global_terminal_toggle(key: &KeyEvent) -> bool {
+    key.modifiers.ctrl
+        && !key.modifiers.alt
+        && matches!(key.code, KeyCode::Char('\\') | KeyCode::Char('4'))
+}
+
+fn has_user_terminal_toggle_mapping(
+    mappings: &MappingEngine,
+    mode: MapMode,
+    key: KeyEvent,
+) -> bool {
+    mappings.mappings().iter().any(|mapping| {
+        mapping.mode == mode && !mapping.builtin && mapping.lhs.len() == 1 && mapping.lhs[0] == key
+    })
+}
+
+/// Handle the global terminal shortcut before mode dispatch (and before
+/// forwarding keys to a terminal PTY). A user mapping for the same key and
+/// mode still overrides the default shortcut.
+fn global_terminal_action(
+    editor: &mut Editor,
+    mappings: &MappingEngine,
+    key: KeyEvent,
+) -> Option<Vec<EditorAction>> {
+    if !is_global_terminal_toggle(&key) {
+        return None;
+    }
+    let mode = mapping_mode_for(editor.mode());
+    if has_user_terminal_toggle_mapping(mappings, mode, key) {
+        return None;
+    }
+    Some(editor.global_terminal_toggle())
+}
+
+fn compute_key_hints_for(
+    editor: &Editor,
+    mappings: &MappingEngine,
+    suppressed: bool,
+) -> Option<lugide_core::keyhints::KeyHintState> {
+    if suppressed {
+        return None;
+    }
+    if !editor.effective_options(editor.active_window_id()).keyhint {
+        return None;
+    }
+    let mode = mapping_mode_for(editor.mode());
+    if !mappings.pending_keys().is_empty() {
+        if let Some(hints) = lugide_core::keyhints::compute_key_hints(
+            mode,
+            mappings.pending_keys(),
+            mappings.mappings(),
+        ) {
+            return Some(hints);
+        }
+    }
+    lugide_core::keyhints::compute_editor_key_hints(editor)
+}
+
 fn terminal_mapped_ex_text(keys: &[KeyEvent]) -> Option<String> {
     if keys.len() < 2 || keys.last().is_none_or(|key| key.code != KeyCode::Enter) {
         return None;
@@ -1953,25 +2047,25 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
             MapMode::Normal,
             "<Leader>ff",
             ":FindFiles<CR>",
-            "Find files",
+            "Find files with fuzzy finder",
         ),
         (
             MapMode::Normal,
             "<Leader>fb",
             ":FindBuffers<CR>",
-            "Find open buffers",
+            "Find buffers with fuzzy finder",
         ),
         (
             MapMode::Normal,
             "<Leader>fr",
             ":FindRecent<CR>",
-            "Find recent files",
+            "Find recent files with fuzzy finder",
         ),
         (
             MapMode::Normal,
             "<Leader>fd",
             ":FindDirectories<CR>",
-            "Find directories",
+            "Find directories with fuzzy finder",
         ),
         (
             MapMode::Normal,
@@ -1986,7 +2080,6 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
             "Show available keymaps",
         ),
         (MapMode::Normal, "<Leader>w", ":w<CR>", "Save file"),
-        (MapMode::Normal, "<Leader>q", ":q<CR>", "Quit window"),
         (
             MapMode::Normal,
             "<Leader>m",
@@ -2000,10 +2093,28 @@ fn create_mapping_engine(config: &Config) -> (MappingEngine, Vec<String>) {
             "Toggle floating terminal",
         ),
         (
+            MapMode::Insert,
+            "<C-\\>",
+            ":TerminalToggle<CR>",
+            "Toggle floating terminal",
+        ),
+        (
+            MapMode::Visual,
+            "<C-\\>",
+            ":TerminalToggle<CR>",
+            "Toggle floating terminal",
+        ),
+        (
+            MapMode::Cmdline,
+            "<C-\\>",
+            ":TerminalToggle<CR>",
+            "Toggle floating terminal",
+        ),
+        (
             MapMode::Terminal,
             "<C-\\>",
             ":TerminalToggle<CR>",
-            "Hide floating terminal",
+            "Toggle floating terminal",
         ),
     ];
     for (mode, lhs_spec, rhs_spec, description) in builtin {
@@ -2109,7 +2220,7 @@ mod tests {
             engine.mappings(),
         )
         .expect("leader hints");
-        for expected in ["?", "f", "e", "w", "q", "m"] {
+        for expected in ["?", "f", "e", "w", "m"] {
             assert!(
                 hints.entries.iter().any(|entry| entry.next_key == expected),
                 "missing keyhint {expected}: {:?}",
@@ -2132,10 +2243,9 @@ mod tests {
             engine.mappings(),
         )
         .unwrap();
-        assert!(nested
-            .entries
-            .iter()
-            .any(|entry| entry.description == "Find files"));
+        assert!(nested.entries.iter().any(|entry| {
+            entry.next_key == "f" && entry.description == "Find files with fuzzy finder"
+        }));
     }
 
     #[test]
@@ -2282,7 +2392,13 @@ mod tests {
         let (mut engine, errors) = create_mapping_engine(&config);
         assert!(errors.is_empty(), "{errors:?}");
         let now = Instant::now();
-        for mode in [MapMode::Normal, MapMode::Terminal] {
+        for mode in [
+            MapMode::Normal,
+            MapMode::Insert,
+            MapMode::Visual,
+            MapMode::Cmdline,
+            MapMode::Terminal,
+        ] {
             let resolved = engine.resolve(mode, KeyEvent::ctrl('\\'), now);
             assert_eq!(
                 resolved,
@@ -2298,5 +2414,272 @@ mod tests {
                 Some("TerminalToggle")
             );
         }
+        assert!(is_global_terminal_toggle(&KeyEvent::ctrl('\\')));
+        assert!(!is_global_terminal_toggle(&KeyEvent::alt('\\')));
+        assert!(!is_global_terminal_toggle(&KeyEvent::char('\\')));
+    }
+
+    #[test]
+    fn global_terminal_shortcut_intercepts_all_modes_before_terminal_forwarding() {
+        let config = Config::default();
+        let (engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+        let key = KeyEvent::ctrl('\\');
+        let mut editor = Editor::new(lugide_config::Options::default(), std::env::temp_dir());
+
+        let actions = global_terminal_action(&mut editor, &engine, key).expect("normal toggle");
+        assert!(matches!(
+            actions.first(),
+            Some(EditorAction::OpenFloatingTerminal { .. })
+        ));
+        assert_eq!(editor.mode(), Mode::Terminal);
+        // Second press arrives in Terminal mode and must hide instead of being
+        // forwarded to the PTY.
+        let hide = global_terminal_action(&mut editor, &engine, key).expect("terminal hide");
+        assert!(!hide
+            .iter()
+            .any(|action| matches!(action, EditorAction::TerminalInput { .. })));
+        assert!(editor.floating_terminal().is_none());
+        assert_eq!(editor.mode(), Mode::Normal);
+
+        // Insert mode.
+        editor.handle_key(KeyEvent::char('i'));
+        assert_eq!(editor.mode(), Mode::Insert);
+        let actions = global_terminal_action(&mut editor, &engine, key).expect("insert toggle");
+        assert!(matches!(
+            actions.first(),
+            Some(EditorAction::OpenFloatingTerminal { .. })
+        ));
+        assert_eq!(editor.mode(), Mode::Terminal);
+        global_terminal_action(&mut editor, &engine, key).expect("insert hide");
+        assert_eq!(editor.mode(), Mode::Normal);
+
+        // Visual mode.
+        editor.handle_key(KeyEvent::char('v'));
+        assert!(matches!(editor.mode(), Mode::Visual(_)));
+        global_terminal_action(&mut editor, &engine, key).expect("visual toggle");
+        assert_eq!(editor.mode(), Mode::Terminal);
+        global_terminal_action(&mut editor, &engine, key).expect("visual hide");
+        assert_eq!(editor.mode(), Mode::Normal);
+
+        // Operator-pending mode.
+        editor.handle_key(KeyEvent::char('d'));
+        assert!(editor.has_native_prefix());
+        global_terminal_action(&mut editor, &engine, key).expect("operator toggle");
+        assert_eq!(editor.mode(), Mode::Terminal);
+        global_terminal_action(&mut editor, &engine, key).expect("operator hide");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert!(!editor.has_native_prefix());
+
+        // Command-line mode.
+        editor.handle_key(KeyEvent::char(':'));
+        editor.handle_key(KeyEvent::char('a'));
+        assert_eq!(editor.mode(), Mode::CommandLine);
+        global_terminal_action(&mut editor, &engine, key).expect("cmdline toggle");
+        assert_eq!(editor.mode(), Mode::Terminal);
+        assert!(editor.cmdline().is_none());
+        global_terminal_action(&mut editor, &engine, key).expect("cmdline hide");
+        assert_eq!(editor.mode(), Mode::Normal);
+
+        // A user mapping for the mode takes precedence over the built-in shortcut.
+        let mut custom = Config::default();
+        custom.mappings.push(MappingConfig {
+            mode: "insert".to_string(),
+            lhs: "<C-\\>".to_string(),
+            rhs: ":Messages<CR>".to_string(),
+            recursive: false,
+            noremap: None,
+        });
+        let (custom_engine, errors) = create_mapping_engine(&custom);
+        assert!(errors.is_empty(), "{errors:?}");
+        editor.handle_key(KeyEvent::char('i'));
+        assert!(global_terminal_action(&mut editor, &custom_engine, key).is_none());
+        assert!(editor.floating_terminal().is_none());
+    }
+
+    #[test]
+    fn mapping_audit_removes_redundant_entries_and_keeps_fuzzy_finder() {
+        let config = Config::default();
+        let (engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mappings = engine.mappings();
+        let normal: Vec<_> = mappings
+            .iter()
+            .filter(|mapping| mapping.mode == MapMode::Normal)
+            .collect();
+        let lhs = |spec: &str| engine.parse_keys(spec).unwrap();
+        // Redundant leader window-close mapping was removed; native Ctrl-w
+        // remains the primary window-management interface.
+        assert!(!normal.iter().any(|mapping| mapping.lhs == lhs("<Space>q")));
+        for duplicate in ["<Space>c", "<Space>o", "<Space>s", "<Space>v"] {
+            assert!(!normal.iter().any(|mapping| mapping.lhs == lhs(duplicate)));
+        }
+        let files = normal
+            .iter()
+            .find(|mapping| mapping.lhs == lhs("<Space>ff"))
+            .expect("fuzzy file finder mapping");
+        assert_eq!(files.rhs, lhs(":FindFiles<CR>"));
+        assert!(files
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("fuzzy finder"));
+        // No standalone Find File entry/description exists.
+        assert!(!normal.iter().any(|mapping| {
+            mapping.description.as_deref().is_some_and(|description| {
+                description.eq_ignore_ascii_case("Find File")
+                    || description.eq_ignore_ascii_case("Find file")
+            })
+        }));
+        // No duplicate left-hand sides within a mode and no duplicate
+        // leader descriptions/actions.
+        let mut seen_lhs = std::collections::HashSet::new();
+        for mapping in mappings {
+            assert!(
+                seen_lhs.insert((mapping.mode, mapping.lhs.clone())),
+                "duplicate mapping {:?} {:?}",
+                mapping.mode,
+                format_keys(&mapping.lhs)
+            );
+        }
+        let mut leader_actions = std::collections::HashSet::new();
+        for mapping in &normal {
+            let name = format_keys(&mapping.lhs);
+            if name.starts_with("<Space>") {
+                assert!(
+                    leader_actions.insert(format_keys(&mapping.rhs)),
+                    "duplicate leader action for {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn which_key_discovers_native_and_registered_prefixes_in_every_mode() {
+        let mut config = Config::default();
+        config.mappings.push(MappingConfig {
+            mode: "normal".to_string(),
+            lhs: "<Leader>z".to_string(),
+            rhs: ":Messages<CR>".to_string(),
+            recursive: false,
+            noremap: None,
+        });
+        config.mappings.push(MappingConfig {
+            mode: "insert".to_string(),
+            lhs: "jk".to_string(),
+            rhs: "<Esc>".to_string(),
+            recursive: false,
+            noremap: None,
+        });
+        config.mappings.push(MappingConfig {
+            mode: "cmdline".to_string(),
+            lhs: "zz".to_string(),
+            rhs: "<Esc>".to_string(),
+            recursive: false,
+            noremap: None,
+        });
+        config.mappings.push(MappingConfig {
+            mode: "terminal".to_string(),
+            lhs: "zx".to_string(),
+            rhs: ":TerminalClose<CR>".to_string(),
+            recursive: false,
+            noremap: None,
+        });
+        let (mut engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty(), "{errors:?}");
+        let now = Instant::now();
+        let mut editor = Editor::new(lugide_config::Options::default(), std::env::temp_dir());
+        editor.set_view_sizes(&[(editor.active_window_id(), 100, 24)]);
+
+        // Leader registry prefix (includes config override) and no removed q.
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), now),
+            Resolution::Pending
+        );
+        let hints = compute_key_hints_for(&editor, &engine, false).expect("leader hints");
+        assert_eq!(hints.prefix, "<Space>");
+        assert!(hints.entries.iter().any(|entry| entry.next_key == "f"));
+        assert!(hints.entries.iter().any(|entry| entry.next_key == "z"));
+        assert!(!hints.entries.iter().any(|entry| entry.next_key == "q"));
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Esc), now),
+            Resolution::Cancelled
+        );
+
+        // Native prefixes not in the mapping registry: g, Ctrl-w, z.
+        editor.handle_key(KeyEvent::char('g'));
+        let hints = compute_key_hints_for(&editor, &engine, false).expect("g hints");
+        assert_eq!(hints.prefix, "g");
+        assert!(hints.entries.iter().any(|entry| entry.next_key == "g"));
+        editor.handle_key(KeyEvent::char('g'));
+        assert!(compute_key_hints_for(&editor, &engine, false).is_none());
+
+        editor.handle_key(KeyEvent::ctrl('w'));
+        let hints = compute_key_hints_for(&editor, &engine, false).expect("C-w hints");
+        assert_eq!(hints.prefix, "<C-w>");
+        assert!(hints.entries.iter().any(|entry| entry.next_key == "s"));
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert!(compute_key_hints_for(&editor, &engine, false).is_none());
+
+        editor.handle_key(KeyEvent::char('z'));
+        let hints = compute_key_hints_for(&editor, &engine, false).expect("z hints");
+        assert_eq!(hints.prefix, "z");
+        assert!(hints.entries.iter().any(|entry| entry.next_key == "a"));
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Standalone key with no continuation shows no hints.
+        editor.handle_key(KeyEvent::char('h'));
+        assert!(compute_key_hints_for(&editor, &engine, false).is_none());
+
+        // Insert mode custom prefix jk.
+        editor.handle_key(KeyEvent::char('i'));
+        assert_eq!(
+            engine.resolve(MapMode::Insert, KeyEvent::char('j'), now),
+            Resolution::Pending
+        );
+        let hints = compute_key_hints_for(&editor, &engine, false).expect("insert jk hints");
+        assert_eq!(hints.mode, MapMode::Insert);
+        assert_eq!(hints.prefix, "j");
+        assert_eq!(hints.entries[0].next_key, "k");
+        assert_eq!(
+            engine.resolve(MapMode::Insert, KeyEvent::plain(KeyCode::Esc), now),
+            Resolution::Cancelled
+        );
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Visual mode native g prefix.
+        editor.handle_key(KeyEvent::char('v'));
+        editor.handle_key(KeyEvent::char('g'));
+        let hints = compute_key_hints_for(&editor, &engine, false).expect("visual g hints");
+        assert_eq!(hints.mode, MapMode::Visual);
+        assert_eq!(hints.prefix, "g");
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Command-line prefix zz.
+        editor.handle_key(KeyEvent::char(':'));
+        assert_eq!(
+            engine.resolve(MapMode::Cmdline, KeyEvent::char('z'), now),
+            Resolution::Pending
+        );
+        let hints = compute_key_hints_for(&editor, &engine, false).expect("cmdline hints");
+        assert_eq!(hints.mode, MapMode::Cmdline);
+        assert_eq!(hints.entries[0].next_key, "z");
+        assert_eq!(
+            engine.resolve(MapMode::Cmdline, KeyEvent::plain(KeyCode::Esc), now),
+            Resolution::Cancelled
+        );
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Terminal mode prefix zx.
+        editor.global_terminal_toggle();
+        assert_eq!(editor.mode(), Mode::Terminal);
+        assert_eq!(
+            engine.resolve(MapMode::Terminal, KeyEvent::char('z'), now),
+            Resolution::Pending
+        );
+        let hints = compute_key_hints_for(&editor, &engine, false).expect("terminal hints");
+        assert_eq!(hints.mode, MapMode::Terminal);
+        assert_eq!(hints.entries[0].next_key, "x");
     }
 }

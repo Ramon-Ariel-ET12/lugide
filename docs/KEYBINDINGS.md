@@ -11,22 +11,30 @@ User configuration can override any of them.
 
 | Mapping | Action |
 |---|---|
-| `<Leader>ff` | Native file fuzzy finder |
-| `<Leader>fb` | Open-buffer fuzzy finder |
-| `<Leader>fr` | Recent-files fuzzy finder |
-| `<Leader>fd` | Directories fuzzy finder |
+| `<Leader>ff` | Native file fuzzy finder (`:FindFiles`) |
+| `<Leader>fb` | Open-buffer fuzzy finder (`:FindBuffers`) |
+| `<Leader>fr` | Recent-files fuzzy finder (`:FindRecent`) |
+| `<Leader>fd` | Directories fuzzy finder (`:FindDirectories`) |
 | `<Leader>e` | Open editable directory buffer |
 | `<Leader>?` | Show all available keymaps |
 | `<Leader>w` | Save current buffer |
-| `<Leader>q` | Close current window / quit if last |
 | `<Leader>m` | Show message history |
-| `Ctrl-\` (Normal and Terminal) | Toggle the centered floating terminal |
+| `Ctrl-\` (every editor mode) | Toggle the centered floating terminal |
 
-Press `<Leader>` to open the full-width bottom which-key panel for the real
-mapping registry. The panel stays visible no matter how long you pause; it
-closes when the mapping completes, `Esc` cancels, or an unrelated key abandons
-the prefix. Press `<Leader>f` for nested hints. Runtime `:map`/`:nmap`/`:unmap`,
-Rust-configuration, and extension mappings update hints automatically.
+The standalone `Find File` command/mapping is intentionally gone; the file
+fuzzy finder lives only under `<Leader>ff` / `:FindFiles`. Leader `<Leader>q`
+was removed because native `Ctrl-W c` / `Ctrl-W q` already manage windows; no
+leader shortcut duplicates native window-management commands.
+
+Any valid incomplete shortcut prefix opens the full-width bottom which-key
+panel: Space leader mappings, custom/extension mappings, native `Ctrl-W`, `g`,
+`z`, operator-pending motions/text objects, Visual `g`, and Insert `Ctrl-R`.
+The panel is transparent by default and stays visible no matter how long you
+pause; it closes when the mapping completes, `Esc` cancels, or an unrelated key
+abandons the prefix. An ordinary standalone key with no continuation shows no
+panel. Press `<Leader>f` for nested hints. Runtime
+`:map`/`:nmap`/`:unmap`, Rust-configuration, and extension mappings update hints
+automatically.
 
 ## Modes
 
@@ -40,7 +48,7 @@ Rust-configuration, and extension mappings update hints automatically.
 | `v` / `V` / `Ctrl-V` | Character / line / block Visual mode |
 | `:` | Ex command line (`:` from Visual inserts `'<,'>`) |
 | `/` / `?` | Forward / backward search |
-| `Ctrl-\` | Toggle floating terminal (Normal and Terminal modes) |
+| `Ctrl-\` | Toggle floating terminal globally (Normal, Insert, Visual, operator-pending, Command-line, Terminal) |
 
 ## Normal mode motions
 
@@ -199,9 +207,15 @@ Press `Ctrl-W` then:
 
 ## Command-line keys
 
-`Left`/`Right`/`Home`/`End`, `Backspace`, `Delete`, `Ctrl-W` (delete word),
-`Ctrl-U` (clear), `Up`/`Down` (history), `Enter` (execute), `Esc` (cancel),
-`Ctrl-C` (cancel). `Backspace` on an empty prompt also cancels.
+Command-line input appears in a popup with command suggestions. `Left`/`Right`/
+`Home`/`End`, `Backspace`, `Delete`, `Ctrl-W` (delete word), `Ctrl-U` (clear),
+`Up`/`Down` (history), `Tab`/`Shift-Tab` (cycle command completion), `Enter`
+(execute), `Esc`/`Ctrl-C` (cancel). Long input scrolls horizontally and the
+popup reflows on resize. Search (`/` `?`) uses the same prompt layer with live
+match count; typing previews matches incrementally, `Enter` commits, and `Esc`
+restores the prior cursor/pattern/highlight state. Disable via
+`config.ui().cmdline().enabled(false)` / `config.ui().search().enabled(false)`
+to fall back to the classic bottom row.
 
 ## Finder keys
 
@@ -211,13 +225,14 @@ While the fuzzy finder is open: type to filter, `Up`/`Down` or `Ctrl-P`/
 
 ## Terminal mode keys
 
-`Ctrl-\` or `:terminal [command]` opens the centered floating terminal panel from
-Normal mode. In Terminal mode, keys are forwarded to the child shell, except
-`Ctrl-\`, which hides the floating panel while leaving the shell process and
-its state alive. Pressing `Ctrl-\` again reopens the same instance (restarting
-it if the process had exited). Hiding and closing are separate: hide with
-`Ctrl-\`; terminate and remove with `:TerminalClose` (or run `exit` in the
-shell and reopen to restart). Resizing the outer terminal recalculates the
+`Ctrl-\` works globally from Normal, Insert, Visual, operator-pending,
+Command-line, and Terminal modes; `:terminal [command]` opens the same floating
+panel. In Terminal mode, `Ctrl-\` is intercepted before forwarding to the shell
+and hides the floating panel while leaving the shell process and its state
+alive. Pressing `Ctrl-\` again reopens the same instance (restarting it if the
+process had exited). Hiding and closing are separate: hide with `Ctrl-\`;
+terminate and remove with `:TerminalClose` (or run `exit` in the shell and
+reopen to restart). Resizing the outer terminal recalculates the
 floating panel and PTY geometry. See [Integrated terminal](TERMINAL.md).
 
 ## Statusline

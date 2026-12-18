@@ -899,7 +899,66 @@ pub fn parse_substitute(args: &str) -> Result<SubstituteCommand, ExError> {
     })
 }
 
+/// Return command-name completions for the first Ex token.
+///
+/// Only canonical names and explicit aliases are considered; no separate
+/// "FindFile" alias exists (the fuzzy finder command is `findfiles`).
+pub fn complete_command_names(prefix: &str) -> Vec<String> {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let prefer_alias = trimmed.chars().any(|ch| ch.is_ascii_uppercase());
+    let mut matches: Vec<String> = Vec::new();
+    let mut add = |candidate: &str| {
+        if candidate.to_ascii_lowercase().starts_with(&lower)
+            && !matches.iter().any(|existing| existing == candidate)
+        {
+            matches.push(candidate.to_string());
+        }
+    };
+    for spec in COMMANDS {
+        let canonical = spec.name;
+        if prefer_alias {
+            let alias = spec
+                .aliases
+                .iter()
+                .find(|alias| alias.to_ascii_lowercase().starts_with(&lower))
+                .copied();
+            match alias {
+                Some(alias) => add(alias),
+                None => add(canonical),
+            }
+        } else {
+            add(canonical);
+        }
+    }
+    for extra in [
+        "LugideConfigInit",
+        "LugideMigrateConfig",
+        "TerminalToggle",
+        "TerminalClose",
+    ] {
+        if extra.to_ascii_lowercase().starts_with(&lower) {
+            add(extra);
+        }
+    }
+    matches.sort_by(|a, b| {
+        a.len()
+            .cmp(&b.len())
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+    matches.truncate(8);
+    matches
+}
+
 fn resolve_command(name: &str) -> Result<Option<&'static CommandSpec>, ExError> {
+    // There is intentionally no standalone `FindFile` command or alias; the
+    // requested fuzzy finder is `findfiles` / `FindFiles` only.
+    if name.eq_ignore_ascii_case("findfile") {
+        return Ok(None);
+    }
     if let Some(spec) = COMMANDS
         .iter()
         .find(|spec| spec.name == name || spec.aliases.contains(&name))
@@ -1257,4 +1316,50 @@ fn split_first_token(input: &str) -> (&str, &str) {
 
 fn skip_ws(input: &str) -> &str {
     input.trim_start_matches(|ch: char| ch.is_whitespace())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn findfile_alias_is_removed_while_fuzzy_finder_remains() {
+        let fuzzy = parse("FindFiles").expect("findfiles parses");
+        assert!(matches!(
+            fuzzy.command,
+            ExCommand::Find {
+                kind: FindKind::Files
+            }
+        ));
+        let lower = parse("findfiles").expect("lowercase findfiles parses");
+        assert!(matches!(
+            lower.command,
+            ExCommand::Find {
+                kind: FindKind::Files
+            }
+        ));
+        for spelling in ["FindFile", "findfile"] {
+            let invocation = parse(spelling).expect("unknown command still parses as Unknown");
+            assert!(
+                matches!(invocation.command, ExCommand::Unknown { .. }),
+                "{spelling} must not resolve to a Find File command"
+            );
+        }
+        let completions = complete_command_names("FindFiles");
+        assert!(completions.iter().any(|name| name == "FindFiles"));
+        assert!(complete_command_names("zzz").is_empty());
+    }
+
+    #[test]
+    fn command_completions_include_useful_editor_commands() {
+        let completions = complete_command_names("mes");
+        assert!(completions.iter().any(|name| name == "messages"));
+        let completions = complete_command_names("Terminal");
+        assert!(completions.iter().any(|name| name == "TerminalToggle"));
+        assert!(completions.iter().any(|name| name == "TerminalClose"));
+        let uppercase = complete_command_names("Fin");
+        assert!(uppercase
+            .iter()
+            .all(|name| !name.eq_ignore_ascii_case("findfile")));
+    }
 }

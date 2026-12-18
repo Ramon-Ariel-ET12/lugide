@@ -8,7 +8,7 @@ use crate::{
     Window, WindowId, WindowRect,
 };
 use lugide_config::{
-    canonical_option_name, is_boolean_option, OptionValue, Options, OptionsOverrides,
+    canonical_option_name, is_boolean_option, OptionValue, Options, OptionsOverrides, UiConfig,
 };
 use lugide_input::{KeyCode, KeyEvent};
 use std::collections::HashMap;
@@ -139,6 +139,9 @@ pub struct Editor {
     pub(crate) cmd_history: Vec<String>,
     pub(crate) cmd_history_index: Option<usize>,
     pub(crate) cmd_draft: String,
+    pub(crate) cmdline_search_origin: Option<Cursor>,
+    pub(crate) cmdline_search_original_pattern: Option<String>,
+    pub(crate) cmdline_search_original_suppressed: bool,
     pub(crate) status: Option<Message>,
     pub(crate) message_history: crate::MessageHistory,
     pub(crate) confirm: Option<ConfirmState>,
@@ -161,6 +164,8 @@ pub struct Editor {
     pub(crate) multicursor: crate::multicursor::MultiCursorState,
     pub(crate) recent_files: Vec<PathBuf>,
     pub(crate) statusline_config: lugide_config::StatuslineConfig,
+    pub(crate) ui_config: UiConfig,
+    pub(crate) notifications: crate::NotificationCenter,
     pub(crate) floating_terminals: crate::FloatingTerminalManager,
 }
 
@@ -187,6 +192,9 @@ impl Editor {
             cmd_history: Vec::new(),
             cmd_history_index: None,
             cmd_draft: String::new(),
+            cmdline_search_origin: None,
+            cmdline_search_original_pattern: None,
+            cmdline_search_original_suppressed: false,
             status: None,
             message_history: crate::MessageHistory::default(),
             confirm: None,
@@ -209,6 +217,8 @@ impl Editor {
             multicursor: crate::multicursor::MultiCursorState::default(),
             recent_files: Vec::new(),
             statusline_config: lugide_config::StatuslineConfig::default(),
+            ui_config: UiConfig::default(),
+            notifications: crate::NotificationCenter::new(),
             floating_terminals: crate::FloatingTerminalManager::default(),
         };
         let bid = editor.next_buffer_id;

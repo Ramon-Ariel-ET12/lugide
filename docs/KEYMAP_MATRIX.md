@@ -1,165 +1,137 @@
 # Keymap Verification Matrix
 
 Notation: `<Leader>` defaults to Space; `<C-x>` = Ctrl+x; `<CR>` = Enter.
-This matrix covers every new default mapping, important existing mappings,
-leader prefixes/hints, conflict handling, and context-sensitive directory
-mappings. Scripted checks are in `scripts/tmux_qa.sh` (isolated tmux server
-`lugide-qa-e2e`). Unit/integration tests are under `cargo test --workspace`.
+This matrix covers default mappings, native prefix discovery, the keymap hint
+panel, native UI interactions, mapping audit rules, and context-sensitive
+directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
+(isolated tmux server `lugide-qa-e2e`). Unit/integration tests are under
+`cargo test --workspace`.
 
-## Default leader mappings (Normal)
+## Default mappings (Normal unless noted)
 
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
-| Normal | `<Leader>ff` | Open file fuzzy finder; Enter opens selected file | `finder_files`; `finder_target` opened, hidden file excluded | PASS |
-| Normal | `<Leader>fb` | Open buffer fuzzy finder; Enter switches buffer | `finder_buffers`; switched to `scratch.txt` | PASS |
-| Normal | `<Leader>fr` | Open recent-files finder; Enter opens file | `finder_recent`; opened `recent_target.txt` | PASS |
-| Normal | `<Leader>fd` | Open directories finder; Enter opens directory buffer | `finder_directories`; opened `nested/deep [dir]` | PASS |
-| Normal | `<Leader>e` | Open directory buffer for current file's directory | `directory_open_hidden_default`, `directory_*` | PASS |
-| Normal | `<Leader>?` | Show all active keymaps with descriptions | `keymaps_overlay`; `Keymaps`, `<Space>ff`, `Find files` shown | PASS |
-| Normal | `<Leader>w` | Save current buffer | `leader_save`; file written with edited content | PASS |
-| Normal | `<Leader>q` | Close current window; quit if last | `splits_and_leader_q`; window count reduced | PASS |
-| Normal | `<Leader>m` | Open message history overlay | `messages_history_and_clear` | PASS |
-| Normal | `<C-\>` | Toggle centered floating terminal panel | `terminal_float_open_normal`, `terminal_float_same_process` | PASS |
-| Normal | `<Leader>` pending | Full-width bottom panel from live registry; persists through idle; Esc cancels | `leader_keyhints_bottom_panel_persistent`; panel remained >1.4s, full 140-col width; `? e f m q w` and descriptions | PASS |
-| Normal | `<Leader>f` pending | Nested full-width group for finders; persists; continuing executes | `leader_keyhints_bottom_panel_persistent`; `+find` then finder entries; `<Leader>ff` opened finder after pause | PASS |
-| Normal | `<Leader>` resize | Panel reflows to full new terminal width | `keyhint_resize_layout`; 140 -> 90 -> 140 border widths verified; TUI width tests 20/40/80/120 | PASS |
-| Normal | `<Leader>?` cancel | Overlay closes cleanly | `keymaps_overlay` sends Esc; returns to NORMAL | PASS |
-| Normal | `.rs` mapping `<Space>z` | Config/extension mappings appear in live hints and execute | `config_mapping_hint_dispatch`; app unit tests for extension/config nested descriptions | PASS |
+| Normal | `<Leader>ff` | File fuzzy finder (`:FindFiles`) | `finder_files`; description in hints is "Find files with fuzzy finder" | PASS |
+| Normal | `<Leader>fb` | Buffer fuzzy finder (`:FindBuffers`) | `finder_buffers`; switched to `scratch.txt` | PASS |
+| Normal | `<Leader>fr` | Recent-files fuzzy finder (`:FindRecent`) | `finder_recent`; opened `recent_target.txt` | PASS |
+| Normal | `<Leader>fd` | Directory fuzzy finder (`:FindDirectories`) | `finder_directories`; opened `nested/deep [dir]` | PASS |
+| Normal | `<Leader>e` | Open editable directory buffer (`:Directory`) | `directory_open_hidden_default`, `directory_*` | PASS |
+| Normal | `<Leader>?` | Show all active keymaps with descriptions | `keymaps_overlay`; registry rows shown, Esc closes | PASS |
+| Normal | `<Leader>w` | Save current buffer (`:w`) | `leader_save`; file written | PASS |
+| Normal | `<Leader>m` | Open message history overlay (`:Messages`) | `messages_history_and_clear` | PASS |
+| Normal, Insert, Visual, Cmdline, Terminal | `<C-\>` / `Ctrl-\` | Global floating terminal toggle; Terminal intercepts before shell forwarding | `terminal_toggle_*_mode`, `terminal_toggle_intercepts_shortcut`, app `global_terminal_shortcut_intercepts_all_modes_before_terminal_forwarding` | PASS |
 | Normal | `:nnoremap <Space>f :q<CR>` | Conflict detection warns on prefix shadowing | `mapping_conflict_warning`; `Mapping conflict:` notice; mapping removed with `:nunmap` | PASS |
 
-## Normal motions and viewport
+### Mapping audit (removed redundant/unrequested entries)
+
+| Requirement | Verification | Result |
+|---|---|---|
+| No standalone `Find File` command/mapping/Which-Key entry | `crates/lugide-ex` `findfile_alias_is_removed_while_fuzzy_finder_remains` (`FindFile`/`findfile` become `Unknown`, `FindFiles` works); app `mapping_audit_removes_redundant_entries_and_keeps_fuzzy_finder` | PASS |
+| Requested native fuzzy finder preserved | `finder_*`, `:FindFiles`/`<Leader>ff`, completion tests | PASS |
+| No leader mapping duplicating native window management | No `<Leader>q`/`c`/`o`/`s`/`v`; native `Ctrl-w s/v/c/q/o/...` verified in `keyhints_native_ctrl_w`, `splits_and_ctrl_w_close` | PASS |
+| No duplicate same-mode LHS, duplicate leader actions, or duplicate descriptions | App mapping audit test checks all default mappings | PASS |
+
+## Which-key panel and global prefix discovery
 
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
-| Normal | `h` `j` `k` `l`, arrows | Character/logical or wrapped visual-row movement | `wrapping_j_and_ctrl_du`; existing motion regression | PASS |
-| Normal | `gj` / `gk` | Move by visual display rows | `wrap_nav` unit tests; same visual movement path as wrapped j/k | PASS |
-| Normal | `j` / `k` on wrapped line | Move within wrapped visual rows preserving screen column | `wrapping_j_and_ctrl_du`; statusline cursor stayed `plain ... 1:<col>` and returned `1:1` | PASS |
-| Normal | `<C-d>` / `<C-u>` | Half viewport movement by visual rows | `wrapping_j_and_ctrl_du`; moved down/up within long wrapped line | PASS |
-| Normal | `PageDown` / `PageUp` | Page by visual rows when wrap is on | `normal::page_move` calls visual movement; manual/unit wrapping coverage | PASS |
-| Normal | `gg` / `G` | First/last line (count targets line) | `fold_toggle_hide_reveal`, `directory_create`, `wrapping_*` | PASS |
-| Normal | `0` `^` `$`, `w` `b` `e`, `f`/`t`/`;`/`,` | Standard motions and repeats | Existing modal regression/manual | PASS |
-| Normal | `zz` / `zt` / `zb` | Center/top/bottom viewport | Manual regression; `normal.rs` pending-Z handler | PASS |
-| Normal | `H` `M` `L` | Viewport top/middle/bottom | Existing motion regression | PASS |
-| Normal | `/pattern` `?pattern` `n` `N` `*` `#` | Search and repeat with default hlsearch/smartcase | Existing search tests + manual regression | PASS |
-| Normal | `]` / `}` paragraph | Previous/next paragraph | Existing motion regression | PASS |
+| Normal | `<Leader>` pending | Full-width bottom transparent panel from live registry; persists >1s; Esc cancels | `leader_keyhints_bottom_panel_persistent`; 140-col border, 1.9s total idle persistence, Esc clears; TUI transparent-bg test | PASS |
+| Normal | `<Leader>f` pending | Nested fuzzy-finder group; continuing executes | `leader_keyhints_bottom_panel_persistent`; `+find`, nested descriptions, `<Space>ff` opens finder after pause | PASS |
+| Normal | `<Leader>` resize | Panel reflows to new terminal width | `keyhint_resize_layout`; 140 -> 90 -> 140 border widths verified; TUI 20/40/80/120 tests | PASS |
+| Normal | `<C-w>` pending | Native window-management continuations from core state, no custom mapping needed | `keyhints_native_ctrl_w`; `w p h j k l c q o s v + - > < =`; `Ctrl-w s` opens a real split | PASS |
+| Normal | `g` pending | Native `g` continuations | `keyhints_native_g`; `g/J/j/k`; persists >1s; Esc cancels | PASS |
+| Normal | `z` pending | Native viewport/fold continuations | `keyhints_native_z`, TUI/default fold list; `z t b a o c R M j k` | PASS |
+| Normal | `d` (operator pending) | Motion/text-object continuations | `keyhints_native_operator_pending`; `dd`, motions, `i`/`a`; Esc cancels | PASS |
+| Normal | `di` (text object) | Text-object continuations | Core/App native hint tests (`native_prefix_hints_cover_window_g_z_operator_text_objects_and_modes`) | PASS |
+| Normal | `"`, `f`/`F`/`t`/`T`, `r`, `q`, `@` | Parameter-taking native prefixes show compact continuation hints (`a-z`, `<char>`, etc.) | Core native prefix test; panel clears on following key/Esc | PASS |
+| Visual | `g` pending | Visual-mode native continuation | `keyhints_native_visual_prefix`; Esc clears, Normal restored | PASS |
+| Insert | `<C-r>` pending | Register-selection continuations | App/Core native hint tests | PASS |
+| Insert | `.rs` mapping `j` prefix (`jk` -> Esc) | Config mapping prefix hints in Insert mode and completion | `config_insert_mapping_hint_dispatch`; `INSERT · prefix j`, `k` returns Normal | PASS |
+| Cmdline | `.rs` mapping `z` prefix (`zz`) | Cmdline mapping prefixes appear in live hints | App `which_key_discovers_native_and_registered_prefixes_in_every_mode` | PASS |
+| Terminal | `.rs` mapping `z` prefix (`zx`) | Terminal registry mapping prefixes appear in hints | App `which_key_discovers_native_and_registered_prefixes_in_every_mode` | PASS |
+| Normal | ordinary standalone `h` | No panel because there is no valid continuation | `keyhints_standalone_hidden`; Core/App tests | PASS |
+| Normal | panel visuals | Transparent background (foreground only, no opaque fill) | `keyhints_transparent_background` (no background SGR); TUI cell background `Reset` checks | PASS |
+| Normal | `Esc` / `Ctrl-C` cancel | Cancels pending prefix without forwarding | Input `escape_cancels_pending_prefix_without_forwarding`; app/tmux Esc checks | PASS |
+| Normal | exact mapping also a prefix | Exact mapping wins deterministically; no timeout guess | Input `pending_prefix_never_expires_and_exact_mapping_wins_deterministically`; 60s simulated pause test | PASS |
+| Normal | extension/config mapping | Appears in live hints and executes | `extension_and_config_mappings_feed_nested_live_keyhints`, `config_mapping_hint_dispatch` | PASS |
+| Any | `:map` / `:unmap` / `:mapclear` | Hints reflect live registry immediately | `mapping_conflict_warning`; app registry tests | PASS |
 
-## Editing, registers, clipboard, undo
-
-| Mode | Key sequence | Expected behavior | Observed / verification method | Result |
-|---|---|---|---|---|
-| Normal | `i` `I` `a` `A` `o` `O` | Enter Insert/open lines with smart indent | `directory_create`, `macros_*`, `smart_indent_adds_a_level_and_dedents_closing_brace` | PASS |
-| Normal | `u` / `<C-r>` | Undo/redo; session/group semantics | `substitute_undo_redo`, `macros_record_play_repeat_undo`, `multicursor_*` | PASS |
-| Normal | `x` `X` `r{char}` `s` `S` `R` | Character/line edits and Replace | Existing editing tests/manual | PASS |
-| Normal | `d` `c` `y` + motion, `dd` `cc` `yy`, text objects | Operators and text objects | Existing editing/motion tests/manual | PASS |
-| Normal | `p` / `P`, `Y`, `J`, `gJ`, `.` | Put, yank-to-EOL, join, repeat | Existing editing tests/manual | PASS |
-| Normal | `"a`..`"z`, `"A`..`"Z`, `"0`, `" _`, `""` | Named/append/last/black-hole/unnamed registers | Existing register behavior/manual | PASS |
-| Normal | `"+yy`, `"+p`, `"+P` | System clipboard register: async copy, paste/unsupported error | `clipboard_plus_copy_paste_headless`; OSC 52 copy emitted, paste reported unsupported, buffer intact | PASS |
-| Visual | `v` `V` `<C-v>` | Character/line/block visual modes | Existing visual regression/manual | PASS |
-| Visual | `d` `x` `c` `y` `p` `r` `~` | Visual operators/case toggle | Existing visual regression; `clipboard` core test covers visual `"+p` action path | PASS |
-| Visual | `:` | Prefill `'<,'>` range | Existing substitute range tests | PASS |
-| Insert | Printable, Enter, Tab, BS, Del | Text entry with expandtab/autoindent defaults | `smart_indent_*`, `directory_*`, `macros_*` | PASS |
-| Insert | `Ctrl-U`, `Ctrl-W`, `Ctrl-R{reg}` | Line/word deletion, insert register | `directory_rename` uses `A` + `Ctrl-U`; existing insert regression | PASS |
-| Insert | closing `}`/`)`/`]` on whitespace line | Dedent one indentation level | `smart_indent_adds_a_level_and_dedents_closing_brace` | PASS |
-| Insert/Replace | Esc, `Ctrl-[`, `Ctrl-C` | Return Normal | `macros_*`, `multicursor_*`, `directory_create` | PASS |
-| Replace | `R` + typing/BS | Overwrite and restore | Existing replace regression/manual | PASS |
-
-## Macros
+## Normal motions, viewport, and editing
 
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
-| Normal | `q{reg}` / `q` | Start/stop recording; `RECORDING @a` visible | `macros_record_play_repeat_undo`; `recorded feedback` core test | PASS |
-| Normal | `@{reg}` | Replay through normal pipeline | `macros_record_play_repeat_undo`; file content `XXline one` | PASS |
-| Normal | `N@{reg}` (`2@a`) | Replay N times | `macros_record_play_repeat_undo`; `XXXXline one` | PASS |
-| Normal | `@@` | Repeat last macro | `macros_record_play_repeat_undo`; `XXXline one` | PASS |
-| Normal | `u` after playback | Whole playback as one undo group | `macros_record_play_repeat_undo`; restored `XXline one` | PASS |
-| Normal | recursive `@b` from inside `b` | Rejected with E223, no hang | `macros_record_playback_count_repeat_recursion_and_undo_group` | PASS |
-| Normal | invalid register `q1` / unknown `@z` | E354 / E748 error, no panic | Core macro test / manual | PASS |
+| Normal | `h` `j` `k` `l`, arrows | Logical/wrapped movement | `wrapping_j_and_ctrl_du`; regression | PASS |
+| Normal | `gj` / `gk` | Visual display rows | `wrap_nav` unit tests / same path as wrapped j/k | PASS |
+| Normal | `<C-d>` / `<C-u>`, PageUp/PageDown | Half/page by visual rows | `wrapping_j_and_ctrl_du`, `wrapping_resize` | PASS |
+| Normal | `gg` / `G`, `0` `^` `$`, `w` `b` `e`, `f`/`t`/`;`/`,` | Motions | Regression/manual | PASS |
+| Normal | `/` `?` `n` `N` `*` `#` | Search and repeat | Search popup tests, `statusline_updates`, core tests | PASS |
+| Normal | `i` `I` `a` `A` `o` `O` `R` | Insert/Replace with smart indent | `smart_indent_*`, `directory_create`, `macros_*` | PASS |
+| Normal | `x` `X` `r{char}` `s` `S` `R` `d` `c` `y` | Character/line edits, operators, text objects | Existing editing tests; native operator hints | PASS |
+| Normal | `u` / `<C-r>` / `.` / `p` `P` `Y` `J` `gJ` | Undo/redo/repeat/put/join | `substitute_undo_redo`, feature tests | PASS |
+| Normal | `"a`..`"z`, `"A`..`"Z`, `"0`, `"_`, `""` | Registers | Existing register behavior | PASS |
+| Normal | `"+yy`, `"+p`, `"+P` | Clipboard: async copy, paste/unsupported error | `clipboard_plus_copy_paste_headless`; OSC 52 emitted, paste unsupported error shown in notifications/history | PASS |
+| Visual | `v` `V` `<C-v>`, `o`/`O`, operators, `:` | Visual modes/selection/operators | `statusline_updates` (`VISUAL`, `1L`), core tests | PASS |
 
-## Multicursor
-
-| Mode | Key sequence | Expected behavior | Observed / verification method | Result |
-|---|---|---|---|---|
-| Normal | `<C-n>` once | Select first/next word occurrence; report cursor count | `multicursor_ctrl_n_ctrl_p_replace_undo`; `2 cursors` after second | PASS |
-| Normal | `<C-n>` again | Add next occurrence | `multicursor_ctrl_n_ctrl_p_replace_undo` | PASS |
-| Normal | `<C-p>` | Remove last cursor; clears when one left | `multicursor_ctrl_n_ctrl_p_replace_undo`; `1 cursor` then Escape clears | PASS |
-| Normal/Insert | `i` + typing `REP` | Replace all selected occurrences / insert at every cursor | `multicursor_ctrl_n_ctrl_p_replace_undo`; `REP bar REP` (multi-char cursor bug fixed) | PASS |
-| Insert | Backspace/Delete | Simultaneous delete at all cursors | `multicursor_delete` implementation + unit coverage in core model | PASS |
-| Normal | `u` | One undo group restores all cursors' edit | `multicursor_ctrl_n_ctrl_p_replace_undo`, core features test | PASS |
-| Normal | unrelated motion/Esc | Clear multicursor predictably | `handle_multicursor_normal_key`; core multicursor test | PASS |
-
-## Folding
+## Macros, multicursor, folding
 
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
-| Normal | `za` | Toggle fold at cursor; placeholder shows hidden count | `fold_toggle_hide_reveal`; `... N lines folded ...` | PASS |
-| Normal | `zo` / `zc` | Open / close fold at cursor | `fold_commands_zc_zo_zM_zR_zj_zk` | PASS |
-| Normal | `zR` / `zM` | Open all / close all folds | `fold_commands_zc_zo_zM_zR_zj_zk` | PASS |
-| Normal | `zj` / `zk` | Jump next/previous fold start | `fold_commands_zc_zo_zM_zR_zj_zk` | PASS |
-| Normal | `j`/`k` with closed fold | Skip hidden folded lines | Core `syntax_highlighting_detection_and_folding_navigation` | PASS |
+| Normal | `q{reg}` / `q` / `@{reg}` / `N@{reg}` / `@@` | Record/stop/replay/count/repeat | `macros_record_play_repeat_undo`, `macros_record_playback_count_repeat_recursion_and_undo_group` | PASS |
+| Normal | recursive `@b` inside `b`, invalid register | E223 rejection, E354/E748; no hang | Core macro tests | PASS |
+| Normal | `<C-n>` / `<C-p>` / `i` typing / `u` | Multicursor select/remove/replace/undo | `multicursor_ctrl_n_ctrl_p_replace_undo` | PASS |
+| Normal | `za` `zo` `zc` `zR` `zM` `zj` `zk` | Fold toggle/open/close/all/jump | `fold_commands_zc_zo_zM_zR_zj_zk`, `fold_toggle_hide_reveal`, core folding test | PASS |
 
-## Directory buffer context mappings (Normal)
-
-| Mode | Key sequence | Expected behavior | Observed / verification method | Result |
-|---|---|---|---|---|
-| Dir Normal | `j` / `k` | Move through entries | `directory_navigation_l_h`, `directory_rename`, etc. | PASS |
-| Dir Normal | `h` | Go to parent directory, preserving hidden toggle | `directory_navigation_l_h`; returned to root listing | PASS |
-| Dir Normal | `l` | Enter selected directory | `directory_navigation_l_h`; entered `src/` | PASS |
-| Dir Normal | `Enter` | Open selected file or directory | `directory_open_file_enter`; opened `notes.md` | PASS |
-| Dir Normal | `a` + text + Esc + `:w` | Create file entry | `directory_create`; `created_by_dir.txt` created empty | PASS |
-| Dir Normal | `a` + `name/` + Esc + `:w` | Create directory entry | `directory_create_dir`; `created_dir_qa/` directory created | PASS |
-| Dir Normal | `A` + Ctrl-U + name + Esc + `:w` | Rename/edit line into rename | `directory_rename`; `a_rename.txt` -> `a_renamed.txt` preserving content | PASS |
-| Dir Normal | line edit destination `nested/deep/c_moved.txt` + `:w` | Move entry | `directory_move`; file moved preserving content | PASS |
-| Dir Normal | `d` + `:w` + `n` / `y` | Stage delete; confirm n cancels, y deletes | `directory_delete_confirm_n_y` | PASS |
-| Dir Normal | `C` + dest + Enter | Copy selected entry via `:DirectoryCopy` | `directory_copy`; `copied_dest.txt` created preserving content | PASS |
-| Dir Normal | `R` | Refresh listing picking external changes | `directory_refresh`; `external_refresh.txt` appeared | PASS |
-| Dir Normal | `.` | Toggle hidden entries | `directory_open_hidden_default`, `directory_hidden_toggle` | PASS |
-| Dir Normal | `r` + Ctrl-U + name + Esc + `:w` | Enter Insert at end of filename to rename | Core directory test `directory_buffer_navigation_...` renames `copied.txt` via `r` + Ctrl-U + `:w` | PASS |
-| Dir Normal | `q` / `Esc` | Close directory buffer | `directory_close_esc`, `directory_explicit_path_and_q_close` | PASS |
-| Dir Normal | `:Directory [path]` / `:Oil` | Open directory buffer | `directory_explicit_path_and_q_close`; `Directory nested` | PASS |
-| Dir Normal | `:w` no changes | Formatting-only edits discarded, buffer clean | Core directory apply path; write_directory_buffer no-op reload | PASS |
-| Dir Normal | edit line / metadata view | Columns show icon, size, permissions, mtime; text stays editable | `directory_columns`; TUI directory render test; metadata never editable | PASS |
-| Dir Normal | modified buffer + `l`/`h`/`e!` | Unsaved edits guarded with E37; `:e!` discards and reloads | `directory_discard_and_guard`; core extra directory test (collision/invalid preserved) | PASS |
-| Dir Normal | `:DirectoryCopy` collision/readonly failures | Collision/permission/invalid path errors preserve pending edits | `lugide-fs` tests (collision, invalid, readonly, rollback); core extra test | PASS |
-
-## Finder, command-line, notifications
+## Directory buffers
 
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
-| Finder | Text typing | Live fuzzy filter with match highlighting | All `finder_*` checks; TUI finder popup render test | PASS |
-| Finder | `Up`/`Down`, `Tab`, `Ctrl-P`/`Ctrl-N` | Move selection with wrap-around | `FinderUi::move_selection`; finder UI render test | PASS |
-| Finder | `Enter` | Open file/buffer/directory | `finder_files`, `finder_buffers`, `finder_recent`, `finder_directories` | PASS |
-| Finder | `Backspace`, `Ctrl-U`, `Esc`, `Ctrl-C` | Edit/clear/cancel; Drop cancels worker | `finder_tests` cancellation; manual | PASS |
-| Command | `:messages` / `:messages clear` | Show bounded history / clear to No messages | `messages_history_and_clear`; message history core tests | PASS |
-| Command | `:Keymaps` / `:whichkey` / `<Leader>?` | Show live mapping list with descriptions | `keymaps_overlay`, `keymaps_overlay` script | PASS |
-| Overlay | `j`/`k`, PgUp/PgDn, `g`/`G`, `q`/Esc/Enter | Scroll and close pager/help/messages | `messages_history_and_clear` (`G`, Esc), `keymaps_overlay`; `cmdline` overlay handling | PASS |
-| Command | `:FindFiles` `:FindBuffers` `:FindRecent` `:FindDirectories` | Open finder sources directly | Leader mappings expand to these Ex commands in `finder_*` checks | PASS |
-| Command | `:set`, `:set opt?`, `:set opt=value`, `:set noopt` | Query/change runtime options | `options_defaults`, `options_runtime_set`, `:set nosyntax` in syntax check | PASS |
-| Command | `:LugideConfigInit` | Create starter Rust config project + SDK isolated | `config_init_starter` | PASS |
-| Command | `:LugideRebuild` | Compile/apply Rust config transactionally, write snapshot | `config_rebuild`; custom statusline + nested `.rs` mapping verified | PASS |
-| Command | `:terminal [cmd]` / `:TerminalClose` | Open floating command terminal / close separately | `terminal_ex_command_floating`, `terminal_float_close_separate` | PASS |
+| Dir Normal | `j` / `k`, `h`, `l` / `Enter` | Navigate, parent, enter/open | `directory_navigation_l_h`, `directory_open_file_enter` | PASS |
+| Dir Normal | `a` + text + Esc + `:w` | Create file entry | `directory_create` | PASS |
+| Dir Normal | `a` + `name/` + Esc + `:w` | Create directory entry | `directory_create_dir` | PASS |
+| Dir Normal | edit line name/path + `:w` | Rename/move including cross-directory | `directory_rename`, `directory_move`, core extra test | PASS |
+| Dir Normal | `d` + `:w` + `n` / `y` | Stage delete; y/n confirmation popup | `directory_delete_confirm_n_y`; confirm dialog unit test | PASS |
+| Dir Normal | `C` + destination + Enter | Copy via `:DirectoryCopy` | `directory_copy` | PASS |
+| Dir Normal | `R`, `.`, `r`, `q`/`Esc` | Refresh, hidden toggle, rename insert, close | `directory_refresh`, `directory_hidden_toggle`, core rename, `directory_close_esc` | PASS |
+| Dir Normal | metadata columns / narrow fallback | Icon, name, size, permissions, mtime; read-only columns | `directory_columns`; TUI `directory_buffer_renders_metadata_columns_and_narrow_fallback` | PASS |
+| Dir Normal | unsaved guard + `:e!`, collisions/invalid/permission failures | E37 guard; discard; errors preserve pending edits | `directory_discard_and_guard`; FS tests; core extra test | PASS |
+
+## Native UI: finder, prompts, notifications, messages
+
+| Mode | Key sequence | Expected behavior | Observed / verification method | Result |
+|---|---|---|---|---|
+| Finder | Text, Up/Down/Tab/Ctrl-P/N, Enter, Esc | Live filter, selection, open, cancel | All `finder_*`; TUI finder popup test; shared popup chrome | PASS |
+| Command | `:` opens popup, type `mes`, `Tab`, `Esc` | Popup title/prefix/cursor, completion suggestions, Tab completion, horizontal scroll, resize reflow | `command_popup_completion_and_resize`; TUI `command_and_search_prompts_use_shared_popup_layer_with_completion_and_feedback` | PASS |
+| Command | `.rs` disabled cmdline/search popup | Falls back to classic bottom row | TUI disabled-popup assertions | PASS |
+| Search | `/` / `?`, typing, count, Enter, Esc | Popup with live query/count, incremental preview/highlights, Enter commits from origin, Esc restores prior cursor/pattern/suppression | `search_popup_feedback_cancel`, core `cmdline_completion_and_incremental_search_preview`, TUI prompt test | PASS |
+| Search | `config.ui().search().incremental(false)` | No cursor movement until Enter | Core incremental test | PASS |
+| Notifications | `:notacommand` | ERROR notification stacked visibly; Esc dismisses; full text remains in `:messages` | `notifications_error_dismiss_and_history`; TUI notifications level/stack test; core notification test | PASS |
+| Notifications | Narrow/resizing, config override | Clamped to width, stack fits area; position/width/border/background/color/max_visible/durations honored | TUI notifications test; `config_ui_customization` | PASS |
+| Messages | `:messages`, `j/k/PgUp/PgDn/g/G`, `q`/Esc; `:messages clear` | Wrapped scrollable history; long/multiline messages accessible; clear empties history/notifications/status | `messages_history_and_clear`; TUI overlay wrap test; core long-message test | PASS |
+| Confirm | `:w` on staged directory delete, `:s/.../c` | Shared centered confirm dialog; y/n/q keys work | `directory_delete_confirm_n_y`; TUI overlay/confirm shared-config test | PASS |
+| Command | `:Keymaps` / `:whichkey` | Shared popup list of active mappings; Esc closes | `keymaps_overlay`; TUI overlay test | PASS |
+| Config | `.rs` UI overrides after `:LugideRebuild` | Keyhint single border, centered double-border cmdline without completion, search without count, bottom-left notifications with 1.5s expiry, 50% double-border terminal | `config_ui_customization`, `config_terminal_geometry_override` | PASS |
 
 ## Windows, buffers, terminal
 
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
-| Normal | `<C-w>` then `w`/`p` | Next/previous window | Manual regression after splits | PASS |
-| Normal | `<C-w>` then `h` `j` `k` `l` | Directional focus | Manual regression | PASS |
-| Normal | `<C-w>` then `c`/`q` | Close window | Manual regression | PASS |
-| Normal | `<C-w>` then `s`/`v` | Split horizontal/vertical | Manual regression; `:sp`/`:vs` scripted | PASS |
-| Normal | `<C-w>` then `+ - > < =` | Resize / equalize | Manual regression | PASS |
-| Command | `:sp` / `:vs` / `:only` / `:close` / `<Leader>q` | Split/focus/only/close | `splits_and_leader_q`; 2/3 windows and reduction verified | PASS |
+| Normal | `<C-w>` then `w p h j k l c q o s v + - > < =` | Native window management | `keyhints_native_ctrl_w`, `splits_and_ctrl_w_close`; app active native entries | PASS |
+| Command | `:sp` / `:vs` / `:only` / `:close` | Split/focus/only/close | `splits_and_ctrl_w_close`; 2/3 windows verified | PASS |
 | Command | `:bnext` / `:bprevious` | Cycle buffers | `buffers_bnext_bprevious` | PASS |
-| Command | `:s/pattern/repl/`, `:set` etc. | Substitute + undo/redo regression | `substitute_undo_redo` | PASS |
-| Terminal | `<C-\>` | Hide floating panel while keeping shell process alive | `terminal_float_hide_from_terminal_mode`; output preserved on reopen | PASS |
-| Terminal | `<C-\>` repeated / after exit | Reopen same instance/process; restart predictably after exit | `terminal_float_same_process` (same shell pid, no duplicate children), `terminal_float_exit_restart` (new pid after exit+reopen) | PASS |
-| Terminal | Shell input/output/resize | Real PTY I/O; geometry recalculated on resize | `terminal_float_shell_io`; `terminal_float_resize_geometry` (stty 24x96 <-> 13x61); `terminal_float_open_normal` centered panel | PASS |
-| Terminal Normal | `:TerminalClose` | Close floating terminal and terminate process separately from hide | `terminal_float_close_separate`, `terminal_ex_command_floating` | PASS |
+| Normal/Insert/Visual/Operator/Cmdline | `Ctrl-\` | Open terminal in one toggle, hide back to Normal, no leftover modal state | `terminal_toggle_insert_mode`, `terminal_toggle_visual_mode`, `terminal_toggle_operator_pending_mode`, `terminal_toggle_cmdline_mode`; core mode test | PASS |
+| Terminal | `Ctrl-\` | Intercepted before PTY input; hides panel; process preserved; reopen same instance | `terminal_toggle_intercepts_shortcut` (no byte reached `cat`), `terminal_float_hide_from_terminal_mode`, `terminal_float_same_process` | PASS |
+| Terminal | Shell I/O and resize | Real PTY I/O; geometry follows resize 140x40 -> 90x25 -> 140x40 | `terminal_float_shell_io`, `terminal_float_resize_geometry` (`26 103` / `15 65` / `26 103`) | PASS |
+| Terminal | Default panel geometry | 75% width/height, centered, clamped on small terminals | `terminal_float_open_normal` (105x29 at x=17,y=5 on 140x40); TUI geometry test including 20x10 clamp and 8x4 floor | PASS |
+| Terminal | Process exit + reopen | Exited panel remains; hide/reopen restarts predictably | `terminal_float_exit_restart` | PASS |
+| Command | `:TerminalClose`, `:terminal [cmd]` | Close separate from hide; command terminal opens floating | `terminal_float_close_separate`, `terminal_ex_command_floating` | PASS |
+| Config | `config.ui().terminal()` override | Percent/dimensions/border applied; setup 50% gives 70x19 panel, 16x68 PTY | `config_terminal_geometry_override`; TUI config geometry test | PASS |
+| Config | `config.ui().keyhints().transparent(false).background(...)` | Explicit background/border overrides apply; default remains transparent | TUI keyhint config/transparency assertions; `config_ui_customization` border override | PASS |
 
-## Resize, files, startup and exit
+## Resize, startup, files, exit
 
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
 | Startup | — | Default UI/options without config; no config files created | `startup_defaults_no_config`, `options_defaults` | PASS |
-| Files | space/Unicode filenames | Open/display correctly | `unicode_and_space_filenames` | PASS |
-| Terminal UI | resize 140x40 -> 90x25 -> 140x40 | Redraw, keep editor alive/cursor visible | `wrapping_resize` | PASS |
+| Files | space/Unicode names | Open/display correctly | `unicode_and_space_filenames` | PASS |
+| Terminal UI | resize 140x40 -> 90x25/60x20 -> restore | Redraw, cursor visible, statusline/popups/keyhints adapt | `wrapping_resize`, `statusline_narrow_resize`, `keyhint_resize_layout`, `command_popup_completion_and_resize` | PASS |
 | Startup/exit | `:qa!` | Clean exit (status 0, pane closed) | `clean_exit_qa` | PASS |

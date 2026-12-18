@@ -53,6 +53,7 @@ impl Editor {
                 KeyCode::Esc => self.cancel_cmdline(),
                 _ => {}
             }
+            self.refresh_search_preview();
             return Vec::new();
         }
         if key.modifiers.alt {
@@ -99,7 +100,8 @@ impl Editor {
             KeyCode::End => self.cmdline_move_end(),
             KeyCode::Up => self.cmdline_history(-1),
             KeyCode::Down => self.cmdline_history(1),
-            KeyCode::Tab => {}
+            KeyCode::Tab => self.apply_cmdline_completion(true),
+            KeyCode::BackTab => self.apply_cmdline_completion(false),
             KeyCode::Char(c) => {
                 if let Some(cl) = &mut self.cmdline {
                     insert_text_at_cursor(cl, c.to_string());
@@ -108,7 +110,182 @@ impl Editor {
             }
             _ => {}
         }
+        self.refresh_search_preview();
         Vec::new()
+    }
+
+    /// Command-name completions for the current Ex command-line input.
+    pub fn cmdline_completions(&self) -> Vec<String> {
+        let Some(cl) = self.cmdline.as_ref() else {
+            return Vec::new();
+        };
+        if cl.kind != CmdlineKind::Ex {
+            return Vec::new();
+        }
+        let text = cl.text.trim();
+        if text.is_empty() || text.chars().any(char::is_whitespace) || text.starts_with('\'') {
+            return Vec::new();
+        }
+        lugide_ex::complete_command_names(text)
+    }
+
+    /// Cycle the current Ex token through matching completion suggestions.
+    pub fn apply_cmdline_completion(&mut self, forward: bool) {
+        let Some(cl) = self.cmdline.as_ref() else {
+            return;
+        };
+        if cl.kind != CmdlineKind::Ex || cl.text.chars().any(char::is_whitespace) {
+            return;
+        }
+        let current = cl.text.clone();
+        let suggestions = lugide_ex::complete_command_names(&current);
+        if suggestions.is_empty() {
+            return;
+        }
+        let existing = suggestions
+            .iter()
+            .position(|suggestion| suggestion.eq_ignore_ascii_case(&current));
+        let index = match (existing, forward) {
+            (Some(index), true) => (index + 1) % suggestions.len(),
+            (Some(index), false) => (index + suggestions.len() - 1) % suggestions.len(),
+            (None, true) => 0,
+            (None, false) => suggestions.len() - 1,
+        };
+        if let Some(cl) = &mut self.cmdline {
+            cl.text = suggestions[index].clone();
+            cl.cursor = cl.text.chars().count();
+        }
+        self.cmd_history_index = None;
+    }
+
+    /// Live search result summary for the search prompt.
+    pub fn cmdline_search_feedback(&self) -> Option<crate::SearchFeedback> {
+        let cl = self.cmdline.as_ref()?;
+        if !matches!(
+            cl.kind,
+            CmdlineKind::SearchForward | CmdlineKind::SearchBackward
+        ) {
+            return None;
+        }
+        let forward = matches!(cl.kind, CmdlineKind::SearchForward);
+        let query = cl.text.clone();
+        if query.is_empty() {
+            return Some(crate::SearchFeedback {
+                query,
+                forward,
+                matches: None,
+                error: None,
+            });
+        }
+        let opts = self.global_options.clone();
+        let search_opts = SearchOptions {
+            ignorecase: opts.ignorecase,
+            smartcase: opts.smartcase,
+            wrapscan: opts.wrapscan,
+        };
+        match SearchPattern::compile(&query, &search_opts) {
+            Ok(pattern) => {
+                let mut count = 0usize;
+                for line in 0..self.active_buffer().line_count() {
+                    if let Some(text) = self.active_buffer().line(line) {
+                        count = count.saturating_add(pattern.find_all_in_line(&text).len());
+                    }
+                }
+                Some(crate::SearchFeedback {
+                    query,
+                    forward,
+                    matches: Some(count),
+                    error: None,
+                })
+            }
+            Err(error) => Some(crate::SearchFeedback {
+                query,
+                forward,
+                matches: None,
+                error: Some(error.to_string()),
+            }),
+        }
+    }
+
+    fn refresh_search_preview(&mut self) {
+        let Some(cl) = self.cmdline.as_ref() else {
+            return;
+        };
+        if !matches!(
+            cl.kind,
+            CmdlineKind::SearchForward | CmdlineKind::SearchBackward
+        ) {
+            return;
+        }
+        let forward = matches!(cl.kind, CmdlineKind::SearchForward);
+        let raw = cl.text.clone();
+        let origin = self
+            .cmdline_search_origin
+            .unwrap_or_else(|| self.active_cursor());
+        if raw.is_empty() {
+            self.search.pattern = self.cmdline_search_original_pattern.clone();
+            self.search.suppressed = self.cmdline_search_original_suppressed;
+            self.search.invalidate_cache();
+            if let Some(w) = self.window_mut(self.active_window) {
+                w.cursor = origin;
+                w.desired_col = None;
+            }
+            self.ensure_cursor_visible(self.active_window);
+            return;
+        }
+        if !self.ui_config.search.incremental {
+            return;
+        }
+        let opts = self.global_options.clone();
+        let search_opts = SearchOptions {
+            ignorecase: opts.ignorecase,
+            smartcase: opts.smartcase,
+            wrapscan: opts.wrapscan,
+        };
+        let pattern = match SearchPattern::compile(&raw, &search_opts) {
+            Ok(pattern) => pattern,
+            Err(_) => {
+                if let Some(w) = self.window_mut(self.active_window) {
+                    w.cursor = origin;
+                    w.desired_col = None;
+                }
+                return;
+            }
+        };
+        self.search.pattern = Some(raw);
+        self.search.last_forward = forward;
+        self.search.suppressed = false;
+        self.search.invalidate_cache();
+        let found = {
+            let buf = self.active_buffer();
+            find_next_match(buf, &pattern, origin, forward, opts.wrapscan)
+        };
+        if let Some(cursor) = found {
+            if let Some(w) = self.window_mut(self.active_window) {
+                w.cursor = cursor;
+                w.desired_col = None;
+            }
+            self.ensure_cursor_visible(self.active_window);
+        } else if let Some(w) = self.window_mut(self.active_window) {
+            w.cursor = origin;
+            w.desired_col = None;
+        }
+    }
+
+    fn restore_search_preview(&mut self) {
+        self.search.pattern = self.cmdline_search_original_pattern.clone();
+        self.search.suppressed = self.cmdline_search_original_suppressed;
+        self.search.invalidate_cache();
+        if let Some(origin) = self.cmdline_search_origin {
+            if let Some(w) = self.window_mut(self.active_window) {
+                w.cursor = origin;
+                w.desired_col = None;
+            }
+            self.ensure_cursor_visible(self.active_window);
+        }
+        self.cmdline_search_origin = None;
+        self.cmdline_search_original_pattern = None;
+        self.cmdline_search_original_suppressed = false;
     }
 
     fn cmdline_move_left(&mut self) {
@@ -180,7 +357,16 @@ impl Editor {
         }
     }
 
-    fn cancel_cmdline(&mut self) {
+    pub(crate) fn cancel_cmdline(&mut self) {
+        let is_search = self.cmdline.as_ref().is_some_and(|cl| {
+            matches!(
+                cl.kind,
+                CmdlineKind::SearchForward | CmdlineKind::SearchBackward
+            )
+        });
+        if is_search {
+            self.restore_search_preview();
+        }
         self.cmdline = None;
         self.cmd_history_index = None;
         self.cmd_draft.clear();
@@ -218,11 +404,20 @@ impl Editor {
             }
             CmdlineKind::SearchForward | CmdlineKind::SearchBackward => {
                 let forward = matches!(kind, CmdlineKind::SearchForward);
+                let origin = self
+                    .cmdline_search_origin
+                    .take()
+                    .unwrap_or_else(|| self.active_cursor());
+                let previous_pattern = self.cmdline_search_original_pattern.take();
+                let previous_suppressed = self.cmdline_search_original_suppressed;
+                self.cmdline_search_original_suppressed = false;
                 let raw = if text.is_empty() {
-                    match self.search.pattern.clone() {
+                    match previous_pattern.or_else(|| self.search.pattern.clone()) {
                         Some(p) => p,
                         None => {
                             self.notify(MessageLevel::Error, "E35: No previous regular expression");
+                            self.search.suppressed = previous_suppressed;
+                            self.search.invalidate_cache();
                             return Vec::new();
                         }
                     }
@@ -234,7 +429,7 @@ impl Editor {
                 self.search.last_forward = forward;
                 self.search.suppressed = false;
                 self.search.invalidate_cache();
-                self.perform_search_once(forward, 1, false);
+                self.perform_search_from(origin, forward, 1, false);
                 Vec::new()
             }
         }
@@ -242,6 +437,17 @@ impl Editor {
 
     pub(crate) fn perform_search_once(
         &mut self,
+        forward: bool,
+        count: usize,
+        star: bool,
+    ) -> Option<Cursor> {
+        let start = self.active_cursor();
+        self.perform_search_from(start, forward, count, star)
+    }
+
+    pub(crate) fn perform_search_from(
+        &mut self,
+        start: Cursor,
         forward: bool,
         count: usize,
         star: bool,
@@ -263,7 +469,6 @@ impl Editor {
                 return None;
             }
         };
-        let start = self.active_cursor();
         let mut current = start;
         let count = count.max(1);
         for _ in 0..count {

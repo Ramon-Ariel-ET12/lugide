@@ -720,6 +720,7 @@ impl Editor {
     fn cmd_messages(&mut self, clear: bool) {
         if clear {
             self.message_history.clear();
+            self.notifications.clear();
             self.status = None;
             self.clear_status();
             return;

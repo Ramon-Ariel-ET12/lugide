@@ -1,8 +1,9 @@
+use crate::ui::{self, BorderKind, UiPalette, UiPosition};
 use crate::{FinderDisplay, Overlay, PlacementSpec};
-use lugide_config::Options;
+use lugide_config::{KeyHintsUiConfig, Options, UiConfig};
 use lugide_core::{
-    keyhints::KeyHintState, Buffer, BufferId, Cursor, Editor, MessageLevel, Mode, VisualKind,
-    VisualSelection, WindowRect,
+    keyhints::KeyHintState, Buffer, BufferId, CmdlineKind, Cursor, Editor, MessageLevel, Mode,
+    VisualKind, VisualSelection, WindowRect,
 };
 use lugide_syntax::HighlightGroup;
 use lugide_terminal::{TermCell, TermColor, TerminalManager, TerminalSnapshot};
@@ -45,10 +46,11 @@ pub(crate) fn render_frame(
             placements: Vec::new(),
         };
     }
+    let palette = UiPalette::from_ui(editor.ui_config());
     let (cursor, placements) = {
         let buf = frame.buffer_mut();
         if let Some(ov) = overlay {
-            render_overlay(buf, area, ov);
+            render_overlay(buf, area, ov, editor.ui_config(), &palette);
             (None, Vec::new())
         } else {
             let (mut cursor, mut placements) =
@@ -64,10 +66,22 @@ pub(crate) fn render_frame(
                 &mut placements,
             );
             if let Some(finder) = finder {
-                render_finder(buf, area, finder);
+                render_finder(buf, area, finder, editor.ui_config(), &palette);
                 cursor = None;
-            } else if let Some(hints) = keyhints {
-                render_key_hints(buf, area, hints);
+            } else {
+                if let Some(prompt_cursor) = render_prompt_popup(buf, area, editor, &palette) {
+                    cursor = Some(prompt_cursor);
+                }
+                if editor.confirm_prompt().is_some() && editor.mode() != Mode::CommandLine {
+                    render_confirm_popup(buf, area, editor, &palette);
+                    cursor = None;
+                }
+            }
+            render_notifications(buf, area, editor, &palette);
+            if finder.is_none() {
+                if let Some(hints) = keyhints {
+                    render_key_hints(buf, area, hints, &editor.ui_config().keyhints, &palette);
+                }
             }
             (cursor, placements)
         }
@@ -272,7 +286,10 @@ fn render_floating_terminal(
     if !view.visible {
         return;
     }
-    let Some((x, y, width, height)) = crate::floating_terminal_rect(area.width, area.height) else {
+    let terminal_ui = &editor.ui_config().terminal;
+    let Some((x, y, width, height)) =
+        crate::floating_terminal_rect_with(area.width, area.height, terminal_ui)
+    else {
         return;
     };
     if width < 4 || height < 4 {
@@ -284,57 +301,46 @@ fn render_floating_terminal(
         width,
         height,
     );
-    let bg = Style::default().fg(Color::White).bg(Color::Rgb(17, 19, 30));
-    let border = Style::default()
-        .fg(Color::Cyan)
-        .bg(Color::Rgb(17, 19, 30))
-        .add_modifier(Modifier::BOLD);
-    let title_style = Style::default()
-        .fg(Color::Yellow)
-        .bg(Color::Rgb(17, 19, 30))
-        .add_modifier(Modifier::BOLD);
-    let footer_style = Style::default().fg(Color::Gray).bg(Color::Rgb(17, 19, 30));
-    fill_rect(buf, area, panel, bg);
-
-    // Top border with title.
-    fill_row(buf, area, panel.y, panel.x, panel.width, border);
-    let inner_w = panel.width.saturating_sub(2) as usize;
     let title = if view.exited {
         format!(" Terminal {} · exited · Ctrl-\\ reopen ", view.instance)
     } else {
         format!(" Terminal {} · {} ", view.instance, view.name)
     };
-    let title = crate::statusline::truncate_to_width(&title, inner_w);
-    write_str(buf, panel.x, panel.y, 1, "╭", border);
-    write_str(buf, panel.x + 1, panel.y, inner_w, &title, title_style);
-    let title_w = UnicodeWidthStr::width(title.as_str()).min(inner_w);
-    let dash_start = panel.x + 1 + title_w as u16;
-    let right = panel.x + panel.width - 1;
-    for dx in dash_start..right {
-        write_str(buf, dx, panel.y, 1, "─", border);
-    }
-    write_str(buf, right, panel.y, 1, "╮", border);
-
-    // Vertical borders around content + status rows.
-    let content_y = panel.y + 1;
-    let status_y = panel.y + panel.height.saturating_sub(2);
-    for yy in content_y..=status_y {
-        write_str(buf, panel.x, yy, 1, "│", border);
-        write_str(buf, right, yy, 1, "│", border);
+    let footer = if view.exited {
+        " Ctrl-\\ hides · Ctrl-\\ again restarts · :TerminalClose closes "
+    } else {
+        " Ctrl-\\ hides (process stays alive) · :TerminalClose closes "
+    };
+    let terminal_bg = ui::option_color(&terminal_ui.background);
+    let chrome = ui::render_chrome(
+        buf,
+        area,
+        panel,
+        BorderKind::parse(&terminal_ui.border),
+        ui::color_from_spec(&terminal_ui.border_color),
+        &title,
+        ui::color_from_spec(&terminal_ui.title_color),
+        footer,
+        ui::color_from_spec("gray"),
+        terminal_bg,
+        Color::Reset,
+    );
+    if chrome.width == 0 || chrome.height == 0 {
+        return;
     }
     let content = Rect::new(
-        panel.x + 1,
-        content_y,
-        panel.width.saturating_sub(2),
-        panel.height.saturating_sub(3).max(1),
+        chrome.x,
+        chrome.y,
+        chrome.width,
+        chrome.height.saturating_sub(1).max(1),
     );
-    let status_rect = Rect::new(panel.x + 1, status_y, panel.width.saturating_sub(2), 1);
-    let inner_area = Rect::new(
-        panel.x + 1,
-        content_y,
-        panel.width.saturating_sub(2),
-        panel.height.saturating_sub(2),
+    let status_rect = Rect::new(
+        chrome.x,
+        chrome.y.saturating_add(chrome.height.saturating_sub(1)),
+        chrome.width,
+        1,
     );
+    let inner_area = chrome;
 
     let snap = terminals.snapshot(view.terminal_id);
     match &snap {
@@ -361,7 +367,7 @@ fn render_floating_terminal(
             };
             let style = Style::default()
                 .fg(Color::DarkGray)
-                .bg(Color::Rgb(17, 19, 30))
+                .bg(terminal_bg.unwrap_or(Color::Reset))
                 .add_modifier(Modifier::DIM);
             write_str(
                 buf,
@@ -393,24 +399,6 @@ fn render_floating_terminal(
             Some(context),
         );
     }
-
-    // Bottom border with help text.
-    let bottom_y = panel.y + panel.height - 1;
-    fill_row(buf, area, bottom_y, panel.x, panel.width, border);
-    let footer = if view.exited {
-        " Ctrl-\\ hides · Ctrl-\\ again restarts · :TerminalClose closes "
-    } else {
-        " Ctrl-\\ hides (process stays alive) · :TerminalClose closes "
-    };
-    let footer = crate::statusline::truncate_to_width(footer, inner_w);
-    write_str(buf, panel.x, bottom_y, 1, "╰", border);
-    write_str(buf, panel.x + 1, bottom_y, inner_w, &footer, footer_style);
-    let footer_w = UnicodeWidthStr::width(footer.as_str()).min(inner_w);
-    let dash_start = panel.x + 1 + footer_w as u16;
-    for dx in dash_start..right {
-        write_str(buf, dx, bottom_y, 1, "─", border);
-    }
-    write_str(buf, right, bottom_y, 1, "╯", border);
 }
 
 fn render_terminal_grid(buf: &mut RenderBuffer, content: Rect, snap: &TerminalSnapshot) {
@@ -1160,8 +1148,14 @@ fn draw_bottom(
     let x = area.left();
     let width = area.width as usize;
     let mode = editor.mode();
+    let popup_prompt_enabled = editor.cmdline().is_some_and(|cl| match cl.kind {
+        CmdlineKind::Ex => editor.ui_config().cmdline.enabled,
+        CmdlineKind::SearchForward | CmdlineKind::SearchBackward => {
+            editor.ui_config().search.enabled
+        }
+    });
 
-    if mode == Mode::CommandLine {
+    if mode == Mode::CommandLine && !popup_prompt_enabled {
         if let Some(cl) = editor.cmdline() {
             fill_row(buf, area, y, x, area.width, Style::default());
             let prefix = cl.prefix();
@@ -1212,15 +1206,8 @@ fn draw_bottom(
         }
     }
 
-    if let Some(prompt) = editor.confirm_prompt() {
-        let style = Style::default().fg(Color::Yellow);
-        fill_row(buf, area, y, x, area.width, style);
-        write_str(buf, x, y, width, &prompt, style);
-        if width > 0 {
-            let pw = UnicodeWidthStr::width(prompt.as_str());
-            let cx = x.saturating_add(pw.min(width - 1) as u16);
-            *cursor = Some((cx.min(area.right().saturating_sub(1)), y));
-        }
+    if editor.confirm_prompt().is_some() {
+        // Confirmation dialogs render through the shared popup layer above.
     } else if let Some(record) = editor.macro_recording() {
         let style = Style::default().fg(Color::Black).bg(Color::Red);
         fill_row(buf, area, y, x, area.width, style);
@@ -1229,10 +1216,12 @@ fn draw_bottom(
         let style = match msg.level {
             MessageLevel::Error => Style::default().fg(Color::Red),
             MessageLevel::Warning => Style::default().fg(Color::Yellow),
+            MessageLevel::Success => Style::default().fg(Color::Green),
             MessageLevel::Info => Style::default(),
         };
         fill_row(buf, area, y, x, area.width, style);
-        write_str(buf, x, y, width, &msg.text, style);
+        let first_line = msg.text.lines().next().unwrap_or("");
+        write_str(buf, x, y, width, first_line, style);
     } else {
         let active = editor.active_window_id();
         let opts = editor.effective_options(active);
@@ -1245,136 +1234,105 @@ fn draw_bottom(
     }
 }
 
-fn render_overlay(buf: &mut RenderBuffer, area: Rect, overlay: &Overlay) {
+fn render_overlay(
+    buf: &mut RenderBuffer,
+    area: Rect,
+    overlay: &Overlay,
+    ui_config: &UiConfig,
+    palette: &UiPalette,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let width = area.width as usize;
-    let height = area.height as usize;
-    let title_style = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-    let title_y = area.top();
-    fill_row(buf, area, title_y, area.x, area.width, title_style);
+    let height = area.height.saturating_sub(4).clamp(5, 36).min(area.height);
+    let popup = ui::popup_rect(area, UiPosition::Center, 88, 40, 160, height, 1);
     let title = format!(" {} ", overlay.title);
-    write_str(buf, area.x, title_y, width, &title, title_style);
-    if height >= 2 {
-        let footer_y = area.bottom().saturating_sub(1);
-        let footer_style = Style::default().fg(Color::DarkGray);
-        fill_row(buf, area, footer_y, area.x, area.width, footer_style);
-        write_str(
-            buf,
-            area.x,
-            footer_y,
-            width,
-            " j/k scroll · q/Esc close ",
-            footer_style,
-        );
-        if height >= 3 {
-            let lines = overlay.lines();
-            let content_rows = height - 2;
-            for i in 0..content_rows {
-                let line_idx = overlay.scroll.saturating_add(i);
-                if let Some(line) = lines.get(line_idx) {
-                    let y = area.top().saturating_add(1).saturating_add(i as u16);
-                    write_str(buf, area.x, y, width, line, Style::default());
-                }
-            }
-        }
-    }
-}
-
-fn fill_rect(buf: &mut RenderBuffer, area: Rect, rect: Rect, style: Style) {
-    let x0 = rect.x.max(area.x);
-    let y0 = rect.y.max(area.y);
-    let x1 = rect.x.saturating_add(rect.width).min(area.right());
-    let y1 = rect.y.saturating_add(rect.height).min(area.bottom());
-    for y in y0..y1 {
-        for x in x0..x1 {
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.reset();
-                cell.set_symbol(" ");
-                cell.set_style(style);
-            }
-        }
-    }
-}
-
-fn paint_border(buf: &mut RenderBuffer, area: Rect, rect: Rect, style: Style) {
-    if rect.width < 2 || rect.height < 2 {
-        return;
-    }
-    let left = rect.x;
-    let right = rect.x + rect.width - 1;
-    let top = rect.y;
-    let bottom = rect.y + rect.height - 1;
-    let put = |buf: &mut RenderBuffer, x: u16, y: u16, symbol: &str| {
-        if x >= area.left() && x < area.right() && y >= area.top() && y < area.bottom() {
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.reset();
-                cell.set_symbol(symbol);
-                cell.set_style(style);
-            }
-        }
-    };
-    put(buf, left, top, "┌");
-    put(buf, right, top, "┐");
-    put(buf, left, bottom, "└");
-    put(buf, right, bottom, "┘");
-    for x in (left + 1)..right {
-        put(buf, x, top, "─");
-        put(buf, x, bottom, "─");
-    }
-    for y in (top + 1)..bottom {
-        put(buf, left, y, "│");
-        put(buf, right, y, "│");
-    }
-}
-
-fn render_finder(buf: &mut RenderBuffer, area: Rect, finder: &FinderDisplay) {
-    if area.width < 8 || area.height < 5 {
-        return;
-    }
-    let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
-    let height = area.height.saturating_sub(4).clamp(6, 22).min(area.height);
-    let popup = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    );
-    let bg = Style::default().fg(Color::White).bg(Color::Rgb(24, 26, 38));
-    let accent = Style::default()
-        .fg(Color::Yellow)
-        .bg(Color::Rgb(24, 26, 38))
-        .add_modifier(Modifier::BOLD);
-    let dim = Style::default().fg(Color::Gray).bg(Color::Rgb(24, 26, 38));
-    fill_rect(buf, area, popup, bg);
-    paint_border(
+    let chrome = ui::render_chrome(
         buf,
         area,
         popup,
-        Style::default().fg(Color::Cyan).bg(Color::Rgb(24, 26, 38)),
+        BorderKind::parse(&ui_config.popup.border),
+        palette.border,
+        &title,
+        palette.title,
+        " j/k scroll · q/Esc close ",
+        palette.muted,
+        palette.popup_background,
+        Color::Reset,
     );
-    let inner_x = popup.x.saturating_add(2);
-    let inner_w = popup.width.saturating_sub(4) as usize;
+    let content = ui::inner_padded(chrome, 1, 0);
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let lines = overlay.wrapped_lines(content.width as usize);
+    for i in 0..content.height {
+        let line_idx = overlay.scroll.saturating_add(i as usize);
+        if let Some(line) = lines.get(line_idx) {
+            ui::put_text(
+                buf,
+                area,
+                content.x,
+                content.y.saturating_add(i),
+                content.width as usize,
+                line,
+                Style::default(),
+            );
+        }
+    }
+}
+
+fn render_finder(
+    buf: &mut RenderBuffer,
+    area: Rect,
+    finder: &FinderDisplay,
+    ui_config: &UiConfig,
+    palette: &UiPalette,
+) {
+    if area.width < 8 || area.height < 5 {
+        return;
+    }
+    let height = area.height.saturating_sub(4).clamp(6, 22).min(area.height);
+    let popup = ui::popup_rect(area, UiPosition::Center, 80, 24, 88, height, 1);
     let title = if finder.loading {
         format!(" Find {} (searching…) ", finder.kind_label)
     } else {
         format!(" Find {} ", finder.kind_label)
     };
-    write_str(buf, popup.x + 2, popup.y, inner_w, &title, accent);
-    let input_y = popup.y.saturating_add(1);
-    fill_row(
+    let chrome = ui::render_chrome(
         buf,
         area,
-        input_y,
-        popup.x + 1,
-        popup.width.saturating_sub(2),
-        bg,
+        popup,
+        BorderKind::parse(&ui_config.popup.border),
+        palette.border,
+        &title,
+        palette.title,
+        " Enter open · ↑/↓ select · Esc cancel ",
+        palette.muted,
+        palette.popup_background,
+        Color::Reset,
     );
+    let inner_x = chrome.x.saturating_add(1);
+    let inner_w = chrome.width.saturating_sub(2) as usize;
+    if inner_w == 0 || chrome.height < 2 {
+        return;
+    }
+    let bg = palette.popup_background.unwrap_or(Color::Reset);
+    let accent = Style::default()
+        .fg(palette.title)
+        .bg(bg)
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(palette.muted).bg(bg);
+    let input_y = chrome.y;
     write_str(buf, inner_x, input_y, inner_w, "> ", accent);
     if inner_w > 2 {
-        write_str(buf, inner_x + 2, input_y, inner_w - 2, &finder.query, bg);
-        // Reverse cursor cell.
+        write_str(
+            buf,
+            inner_x + 2,
+            input_y,
+            inner_w - 2,
+            &finder.query,
+            Style::default().bg(bg),
+        );
         let qwidth = UnicodeWidthStr::width(finder.query.as_str());
         let cx = inner_x
             .saturating_add(2)
@@ -1383,20 +1341,11 @@ fn render_finder(buf: &mut RenderBuffer, area: Rect, finder: &FinderDisplay) {
             cell.set_style(Style::default().fg(Color::Black).bg(Color::White));
         }
     }
-    let sep_y = popup.y.saturating_add(2);
-    fill_row(
-        buf,
-        area,
-        sep_y,
-        popup.x + 1,
-        popup.width.saturating_sub(2),
-        bg,
-    );
+    let sep_y = chrome.y.saturating_add(1);
     let sep: String = "─".repeat(inner_w);
     write_str(buf, inner_x, sep_y, inner_w, &sep, dim);
-
-    let list_top = popup.y.saturating_add(3);
-    let list_bottom = popup.y + popup.height.saturating_sub(2);
+    let list_top = chrome.y.saturating_add(2);
+    let list_bottom = chrome.y.saturating_add(chrome.height);
     let visible_rows = list_bottom.saturating_sub(list_top) as usize;
     if visible_rows == 0 {
         return;
@@ -1411,6 +1360,8 @@ fn render_finder(buf: &mut RenderBuffer, area: Rect, finder: &FinderDisplay) {
     } else {
         let selected = finder.selected.min(finder.rows.len().saturating_sub(1));
         let start = selected.saturating_sub(visible_rows.saturating_sub(1));
+        let sel_fg = palette.selection_fg;
+        let sel_bg = palette.selection_bg;
         for (offset, row) in finder
             .rows
             .iter()
@@ -1425,20 +1376,20 @@ fn render_finder(buf: &mut RenderBuffer, area: Rect, finder: &FinderDisplay) {
                     buf,
                     area,
                     y,
-                    popup.x + 1,
-                    popup.width.saturating_sub(2),
-                    Style::default().fg(Color::Black).bg(Color::Blue),
+                    chrome.x,
+                    chrome.width,
+                    Style::default().fg(sel_fg).bg(sel_bg),
                 );
             }
             let base = if is_selected {
-                Style::default().fg(Color::Black).bg(Color::Blue)
+                Style::default().fg(sel_fg).bg(sel_bg)
             } else {
-                bg
+                Style::default().fg(Color::Reset).bg(bg)
             };
             let matched = if is_selected {
                 Style::default()
-                    .fg(Color::Yellow)
-                    .bg(Color::Blue)
+                    .fg(palette.title)
+                    .bg(sel_bg)
                     .add_modifier(Modifier::BOLD)
             } else {
                 accent
@@ -1476,9 +1427,6 @@ fn render_finder(buf: &mut RenderBuffer, area: Rect, finder: &FinderDisplay) {
             }
         }
     }
-    let footer_y = popup.y + popup.height.saturating_sub(1);
-    let footer = " Enter open · ↑/↓ select · Esc cancel ";
-    write_str(buf, inner_x, footer_y, inner_w, footer, dim);
 }
 
 fn map_mode_label(mode: lugide_input::MapMode) -> &'static str {
@@ -1495,13 +1443,19 @@ fn map_mode_label(mode: lugide_input::MapMode) -> &'static str {
 /// Full-width bottom keymap guide derived from the live mapping registry.
 /// It stays visible until the mapping resolves, is cancelled with Esc, or the
 /// pending input context is abandoned (no inactivity timer).
-fn render_key_hints(buf: &mut RenderBuffer, area: Rect, hints: &KeyHintState) {
-    if area.width < 8 || area.height < 3 || hints.entries.is_empty() {
+fn render_key_hints(
+    buf: &mut RenderBuffer,
+    area: Rect,
+    hints: &KeyHintState,
+    config: &KeyHintsUiConfig,
+    palette: &UiPalette,
+) {
+    if !config.enabled || area.width < 8 || area.height < 3 || hints.entries.is_empty() {
         return;
     }
     let width = area.width as usize;
     let inner_w = width.saturating_sub(4).max(1);
-    let max_panel_h = (area.height as usize).min(16);
+    let max_panel_h = (area.height as usize).min(config.max_height).max(3);
     let max_rows = max_panel_h.saturating_sub(2).max(1);
     let count = hints.entries.len();
     let key_w = hints
@@ -1536,29 +1490,27 @@ fn render_key_hints(buf: &mut RenderBuffer, area: Rect, hints: &KeyHintState) {
         area.width,
         height as u16,
     );
-    let bg = Style::default().fg(Color::White).bg(Color::Rgb(28, 30, 46));
-    let border = Style::default()
-        .fg(Color::Cyan)
-        .bg(Color::Rgb(28, 30, 46))
-        .add_modifier(Modifier::BOLD);
+    let background = if config.transparent {
+        None
+    } else {
+        ui::option_color(&config.background).or(Some(Color::Rgb(28, 30, 46)))
+    };
+    let bg = background.unwrap_or(Color::Reset);
+    let border_color = ui::color_from_spec(&config.border_color);
+    let key_color = ui::color_from_spec(&config.key_color);
+    let group_color = ui::color_from_spec(&config.group_color);
+    let desc_color = ui::color_from_spec(&config.desc_color);
     let key_style = Style::default()
-        .fg(Color::Yellow)
-        .bg(Color::Rgb(28, 30, 46))
+        .fg(key_color)
+        .bg(bg)
         .add_modifier(Modifier::BOLD);
     let group_style = Style::default()
-        .fg(Color::Magenta)
-        .bg(Color::Rgb(28, 30, 46))
+        .fg(group_color)
+        .bg(bg)
         .add_modifier(Modifier::BOLD);
-    let desc_style = bg;
-    let footer_style = Style::default().fg(Color::Gray).bg(Color::Rgb(28, 30, 46));
-    fill_rect(buf, area, panel, bg);
+    let desc_style = Style::default().fg(desc_color).bg(bg);
+    let separator_style = Style::default().fg(palette.muted).bg(bg);
 
-    // Top border with mode + prefix + count.
-    let top_y = panel.y;
-    fill_row(buf, area, top_y, panel.x, panel.width, border);
-    let mut x = panel.x;
-    write_str(buf, x, top_y, 1, "╭", border);
-    x = x.saturating_add(1);
     let mode_label = map_mode_label(hints.mode);
     let title = if width >= 48 {
         format!(
@@ -1571,71 +1523,71 @@ fn render_key_hints(buf: &mut RenderBuffer, area: Rect, hints: &KeyHintState) {
     } else {
         format!(" {mode_label} {} ", hints.prefix)
     };
-    let title_limit = width.saturating_sub(3);
-    write_str(buf, x, top_y, title_limit, &title, key_style);
-    let title_w = UnicodeWidthStr::width(title.as_str()).min(title_limit);
-    let dash_start = x.saturating_add(title_w as u16);
-    let dash_end = panel.x.saturating_add(panel.width).saturating_sub(1);
-    for dx in dash_start..dash_end {
-        write_str(buf, dx, top_y, 1, "─", border);
+    let hidden = count.saturating_sub(visible_count);
+    let footer = if hidden > 0 {
+        format!(" Esc cancels · keep typing · +{hidden} more ")
+    } else {
+        " Esc cancels · keep typing a valid key · live mappings + native keys ".to_string()
+    };
+    let chrome = ui::render_chrome(
+        buf,
+        area,
+        panel,
+        BorderKind::parse(&config.border),
+        border_color,
+        &title,
+        key_color,
+        &footer,
+        palette.muted,
+        background,
+        Color::Reset,
+    );
+    let content = ui::inner_padded(chrome, 1, 0);
+    if content.width == 0 || content.height == 0 {
+        return;
     }
-    write_str(buf, dash_end, top_y, 1, "╮", border);
-
-    // Content grid: available next keys and descriptions.
-    let cell_w = (inner_w / cols.max(1)).max(1);
+    let cols = cols.min(content.width as usize).max(1);
+    let cell_w = (content.width as usize / cols).max(1);
     let desc_w = cell_w.saturating_sub(key_w + 3).max(1);
-    for row in 0..visible_rows {
-        let y = panel.y.saturating_add(1).saturating_add(row as u16);
-        fill_row(buf, area, y, panel.x, panel.width, bg);
-        write_str(buf, panel.x, y, 1, "│", border);
-        write_str(
-            buf,
-            panel.x.saturating_add(panel.width).saturating_sub(1),
-            y,
-            1,
-            "│",
-            border,
-        );
+    for row in 0..visible_rows.min(content.height as usize) {
+        let y = content.y.saturating_add(row as u16);
         for col in 0..cols {
             let idx = row * cols + col;
             if idx >= visible_count {
                 break;
             }
             let entry = &hints.entries[idx];
-            let cell_x = panel
-                .x
-                .saturating_add(2)
-                .saturating_add((col * cell_w) as u16);
+            let cell_x = content.x.saturating_add((col * cell_w) as u16);
             if col > 0 {
                 let sep_x = cell_x.saturating_sub(1);
-                if sep_x > panel.x && sep_x < panel.x + panel.width - 1 {
-                    write_str(
-                        buf,
-                        sep_x,
-                        y,
-                        1,
-                        "│",
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .bg(Color::Rgb(28, 30, 46)),
-                    );
+                if sep_x > content.x && sep_x < content.right() {
+                    ui::put_cell(buf, area, sep_x, y, '│', separator_style);
                 }
             }
-            write_str(buf, cell_x, y, key_w, &entry.next_key, key_style);
+            ui::put_text(buf, area, cell_x, y, key_w, &entry.next_key, key_style);
             let desc_x = cell_x.saturating_add(key_w as u16).saturating_add(2);
             let available_to_sep = if col + 1 < cols {
                 desc_w
             } else {
-                inner_w
+                (content.width as usize)
                     .saturating_sub(col * cell_w)
                     .saturating_sub(key_w + 2)
             };
             if entry.group {
                 let desc = format!("▸ {}", entry.description);
-                write_str(buf, desc_x, y, available_to_sep.max(1), &desc, group_style);
-            } else {
-                write_str(
+                ui::put_text(
                     buf,
+                    area,
+                    desc_x,
+                    y,
+                    available_to_sep.max(1),
+                    &desc,
+                    group_style,
+                );
+            } else {
+                ui::put_text(
+                    buf,
+                    area,
                     desc_x,
                     y,
                     available_to_sep.max(1),
@@ -1645,33 +1597,412 @@ fn render_key_hints(buf: &mut RenderBuffer, area: Rect, hints: &KeyHintState) {
             }
         }
     }
+}
 
-    // Bottom border with cancellation and persistence guidance.
-    let bottom_y = panel.y.saturating_add(height as u16).saturating_sub(1);
-    fill_row(buf, area, bottom_y, panel.x, panel.width, border);
-    write_str(buf, panel.x, bottom_y, 1, "╰", border);
-    let hidden = count.saturating_sub(visible_count);
-    let footer = if hidden > 0 {
-        format!(" Esc cancels · keep typing · +{hidden} more ")
-    } else {
-        " Esc cancels · keep typing a valid key · live mapping registry ".to_string()
-    };
-    let footer_limit = width.saturating_sub(3);
-    write_str(
-        buf,
-        panel.x.saturating_add(2),
-        bottom_y,
-        footer_limit,
-        &footer,
-        footer_style,
-    );
-    let footer_w = UnicodeWidthStr::width(footer.as_str()).min(footer_limit);
-    let dash_start = panel.x.saturating_add(2).saturating_add(footer_w as u16);
-    let dash_end = panel.x.saturating_add(panel.width).saturating_sub(1);
-    for dx in dash_start..dash_end {
-        write_str(buf, dx, bottom_y, 1, "─", border);
+fn render_prompt_popup(
+    buf: &mut RenderBuffer,
+    area: Rect,
+    editor: &Editor,
+    palette: &UiPalette,
+) -> Option<(u16, u16)> {
+    if editor.mode() != Mode::CommandLine {
+        return None;
     }
-    write_str(buf, dash_end, bottom_y, 1, "╯", border);
+    let cl = editor.cmdline()?;
+    let ui_config = editor.ui_config();
+    let (
+        position,
+        width_percent,
+        min_width,
+        max_width,
+        border,
+        border_color,
+        title_color,
+        background,
+    ) = match cl.kind {
+        CmdlineKind::Ex => {
+            let config = &ui_config.cmdline;
+            if !config.enabled {
+                return None;
+            }
+            (
+                UiPosition::parse(&config.position),
+                config.width_percent,
+                config.min_width,
+                config.max_width,
+                config.border.as_str(),
+                config.border_color.as_str(),
+                config.title_color.as_str(),
+                config.background.clone(),
+            )
+        }
+        CmdlineKind::SearchForward | CmdlineKind::SearchBackward => {
+            let config = &ui_config.search;
+            if !config.enabled {
+                return None;
+            }
+            (
+                UiPosition::parse(&config.position),
+                config.width_percent,
+                config.min_width,
+                config.max_width,
+                config.border.as_str(),
+                config.border_color.as_str(),
+                config.title_color.as_str(),
+                config.background.clone(),
+            )
+        }
+    };
+    let suggestions = if matches!(cl.kind, CmdlineKind::Ex) && ui_config.cmdline.show_completion {
+        editor.cmdline_completions()
+    } else {
+        Vec::new()
+    };
+    let suggestion_rows = suggestions
+        .len()
+        .min(ui_config.cmdline.completion_rows)
+        .min(area.height.saturating_sub(6) as usize);
+    let is_search = !matches!(cl.kind, CmdlineKind::Ex);
+    let show_feedback = is_search && ui_config.search.show_count;
+    let inner_height = 1 + usize::from(show_feedback) + suggestion_rows;
+    let outer_height = (inner_height + 2).min(area.height.max(3) as usize) as u16;
+    let popup = ui::popup_rect(
+        area,
+        position,
+        width_percent,
+        min_width,
+        max_width,
+        outer_height,
+        1,
+    );
+    let title = match cl.kind {
+        CmdlineKind::Ex => " Command ".to_string(),
+        CmdlineKind::SearchForward => " Search · / ".to_string(),
+        CmdlineKind::SearchBackward => " Search · ? ".to_string(),
+    };
+    let footer = if is_search {
+        " Enter search · Esc cancel "
+    } else {
+        " Tab complete · Enter run · Esc cancel "
+    };
+    let chrome = ui::render_chrome(
+        buf,
+        area,
+        popup,
+        BorderKind::parse(border),
+        ui::color_from_spec(border_color),
+        &title,
+        ui::color_from_spec(title_color),
+        footer,
+        palette.muted,
+        chrome_background(&background),
+        Color::Reset,
+    );
+    let content = ui::inner_padded(chrome, 1, 0);
+    if content.width == 0 || content.height == 0 {
+        return None;
+    }
+    let bg = chrome_background(&background).unwrap_or(Color::Reset);
+    let input_styles = ui::InputStyle {
+        prefix_style: Style::default()
+            .fg(ui::color_from_spec(title_color))
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+        text_style: Style::default().bg(bg),
+        cursor_style: Style::default().fg(Color::Black).bg(Color::White),
+    };
+    let cursor = ui::render_input_line(
+        buf,
+        area,
+        content.x,
+        content.y,
+        content.width as usize,
+        cl.prefix(),
+        &cl.text,
+        cl.cursor,
+        &input_styles,
+    );
+    if is_search {
+        if show_feedback {
+            let feedback_y = content.y.saturating_add(1);
+            if let Some(feedback) = editor.cmdline_search_feedback() {
+                let (text, color) = if let Some(error) = feedback.error {
+                    (format!("Invalid pattern: {error}"), palette.error)
+                } else if feedback.query.is_empty() {
+                    ("Incremental search ready".to_string(), palette.muted)
+                } else {
+                    match feedback.matches.unwrap_or(0) {
+                        0 => ("No matches".to_string(), palette.warning),
+                        count => (
+                            format!("{count} match{}", if count == 1 { "" } else { "es" }),
+                            palette.success,
+                        ),
+                    }
+                };
+                ui::put_text(
+                    buf,
+                    area,
+                    content.x,
+                    feedback_y,
+                    content.width as usize,
+                    &text,
+                    Style::default().fg(color).bg(bg),
+                );
+            }
+        }
+    } else if suggestion_rows > 0 {
+        let current = cl.text.trim();
+        let selected = suggestions
+            .iter()
+            .position(|suggestion| suggestion.eq_ignore_ascii_case(current));
+        let start = selected
+            .map(|index| index.saturating_sub(suggestion_rows.saturating_sub(1)))
+            .unwrap_or(0)
+            .min(suggestions.len().saturating_sub(suggestion_rows));
+        for (offset, suggestion) in suggestions
+            .iter()
+            .skip(start)
+            .take(suggestion_rows)
+            .enumerate()
+        {
+            let index = start + offset;
+            let y = content.y.saturating_add(1).saturating_add(offset as u16);
+            let row_rect = Rect::new(content.x, y, content.width, 1);
+            let is_selected = selected == Some(index);
+            let row_bg = if is_selected {
+                palette.selection_bg
+            } else {
+                bg
+            };
+            let row_fg = if is_selected {
+                palette.selection_fg
+            } else {
+                Color::Reset
+            };
+            ui::clear_rect(buf, area, row_rect, Some(row_bg), row_fg);
+            let style = Style::default()
+                .fg(row_fg)
+                .bg(row_bg)
+                .add_modifier(if is_selected {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                });
+            ui::put_text(
+                buf,
+                area,
+                content.x,
+                y,
+                content.width as usize,
+                &format!("  {suggestion}"),
+                style,
+            );
+        }
+    }
+    cursor
+}
+
+fn chrome_background(background: &Option<String>) -> Option<Color> {
+    background.as_deref().map(ui::color_from_spec)
+}
+
+fn render_confirm_popup(buf: &mut RenderBuffer, area: Rect, editor: &Editor, palette: &UiPalette) {
+    let Some(prompt) = editor.confirm_prompt() else {
+        return;
+    };
+    let ui_config = editor.ui_config();
+    let max_width = area.width.saturating_sub(4).clamp(24, 72).min(area.width);
+    let inner_w = max_width.saturating_sub(4).max(1) as usize;
+    let lines = ui::wrap_text(prompt.trim_end(), inner_w);
+    let desired_width = lines
+        .iter()
+        .map(|line| UnicodeWidthStr::width(line.as_str()))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(4)
+        .clamp(24, max_width as usize) as u16;
+    let height = (lines.len() + 2).min(area.height.max(3) as usize) as u16;
+    let popup = ui::popup_rect(
+        area,
+        UiPosition::Center,
+        100,
+        desired_width,
+        desired_width,
+        height,
+        1,
+    );
+    let chrome = ui::render_chrome(
+        buf,
+        area,
+        popup,
+        BorderKind::parse(&ui_config.popup.border),
+        palette.border,
+        " Confirm ",
+        palette.warning,
+        " y confirm · n cancel · Esc cancel ",
+        palette.muted,
+        palette.popup_background,
+        Color::Reset,
+    );
+    let content = ui::inner_padded(chrome, 1, 0);
+    let bg = palette.popup_background.unwrap_or(Color::Reset);
+    for (index, line) in lines.iter().enumerate() {
+        let y = content.y.saturating_add(index as u16);
+        if y >= content.bottom() {
+            break;
+        }
+        ui::put_text(
+            buf,
+            area,
+            content.x,
+            y,
+            content.width as usize,
+            line,
+            Style::default().fg(Color::Reset).bg(bg),
+        );
+    }
+}
+
+fn notification_color(level: MessageLevel, palette: &UiPalette) -> Color {
+    match level {
+        MessageLevel::Info => palette.info,
+        MessageLevel::Success => palette.success,
+        MessageLevel::Warning => palette.warning,
+        MessageLevel::Error => palette.error,
+    }
+}
+
+fn notification_label(level: MessageLevel) -> &'static str {
+    match level {
+        MessageLevel::Info => "INFO",
+        MessageLevel::Success => "SUCCESS",
+        MessageLevel::Warning => "WARN",
+        MessageLevel::Error => "ERROR",
+    }
+}
+
+fn render_notifications(buf: &mut RenderBuffer, area: Rect, editor: &Editor, palette: &UiPalette) {
+    let config = &editor.ui_config().notifications;
+    if !config.enabled || area.width < 12 || area.height < 4 {
+        return;
+    }
+    let entries: Vec<_> = editor.notifications().collect();
+    if entries.is_empty() {
+        return;
+    }
+    let usable = ui::popup_area(area);
+    let width = config
+        .width
+        .min(usable.width.saturating_sub(2))
+        .max(16)
+        .min(usable.width);
+    if width < 8 {
+        return;
+    }
+    let position = UiPosition::parse(&config.position);
+    let top_anchored = matches!(
+        position,
+        UiPosition::Top | UiPosition::TopLeft | UiPosition::TopRight
+    );
+    let margin = 1u16;
+    let border = BorderKind::parse(&config.border);
+    let border_pad = if matches!(border, BorderKind::None) {
+        2
+    } else {
+        4
+    };
+    let inner_w = width.saturating_sub(border_pad).max(1) as usize;
+    let border_color = ui::color_from_spec(&config.border_color);
+    let background = ui::option_color(&config.background);
+    let mut cursor_y = if top_anchored {
+        usable.y.saturating_add(margin)
+    } else {
+        usable.bottom().saturating_sub(margin)
+    };
+    for notification in entries.iter().rev().take(config.max_visible) {
+        let wrapped = ui::wrap_text(&notification.text, inner_w);
+        let mut display_lines: Vec<String> = wrapped.clone();
+        if display_lines.len() > 8 {
+            let hidden_lines = display_lines.len() - 7;
+            display_lines.truncate(7);
+            display_lines.push(format!(
+                "… +{hidden_lines} more line{} (see :messages)",
+                if hidden_lines == 1 { "" } else { "s" }
+            ));
+        }
+        let lines: Vec<&String> = display_lines.iter().collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let height = (lines.len() + 2) as u16;
+        let y = if top_anchored {
+            if cursor_y.saturating_add(height) > usable.bottom() {
+                break;
+            }
+            cursor_y
+        } else {
+            if cursor_y < height.saturating_add(usable.y) {
+                break;
+            }
+            cursor_y.saturating_sub(height)
+        };
+        let x = match position {
+            UiPosition::TopLeft | UiPosition::BottomLeft => usable.x.saturating_add(margin),
+            UiPosition::TopRight | UiPosition::BottomRight => usable
+                .x
+                .saturating_add(usable.width.saturating_sub(width).saturating_sub(margin)),
+            _ => usable
+                .x
+                .saturating_add(usable.width.saturating_sub(width) / 2),
+        };
+        let rect = Rect::new(x, y, width, height);
+        let level_color = notification_color(notification.level, palette);
+        let mut title = format!(" {} ", notification_label(notification.level));
+        if notification.repeat > 1 {
+            title = format!(
+                " {} x{} ",
+                notification_label(notification.level),
+                notification.repeat
+            );
+        }
+        let chrome = ui::render_chrome(
+            buf,
+            area,
+            rect,
+            border,
+            border_color,
+            &title,
+            level_color,
+            "",
+            palette.muted,
+            background,
+            Color::Reset,
+        );
+        let content = ui::inner_padded(chrome, 1, 0);
+        let bg = background.unwrap_or(Color::Reset);
+        for (index, line) in lines.iter().enumerate() {
+            let row_y = content.y.saturating_add(index as u16);
+            if row_y >= content.bottom() {
+                break;
+            }
+            ui::put_text(
+                buf,
+                area,
+                content.x,
+                row_y,
+                content.width as usize,
+                line,
+                Style::default().fg(Color::Reset).bg(bg),
+            );
+        }
+        if top_anchored {
+            cursor_y = y
+                .saturating_add(height)
+                .saturating_add(config.spacing as u16);
+        } else {
+            cursor_y = y.saturating_sub(config.spacing as u16);
+        }
+    }
 }
 
 fn matching_bracket_pair(buffer: &Buffer, cursor: Cursor) -> Option<(Cursor, Cursor)> {
@@ -1958,7 +2289,7 @@ mod tests {
     use super::*;
     use crate::FinderRow;
     use lugide_core::keyhints::KeyHintEntry;
-    use lugide_input::MapMode;
+    use lugide_input::{KeyCode, MapMode};
     use ratatui::buffer::Buffer as RenderBuffer;
 
     fn buffer_text(buffer: &RenderBuffer) -> String {
@@ -1995,10 +2326,12 @@ mod tests {
                 },
             ],
         };
+        let ui = UiConfig::default();
+        let palette = UiPalette::from_ui(&ui);
         for width in [120u16, 80, 40, 20] {
             let area = Rect::new(0, 0, width, 24);
             let mut buffer = RenderBuffer::empty(area);
-            render_key_hints(&mut buffer, area, &hints);
+            render_key_hints(&mut buffer, area, &hints, &ui.keyhints, &palette);
             let text = buffer_text(&buffer);
             assert!(text.contains("NORMAL"), "{width}: {text}");
             assert!(text.contains("<Space>"), "{width}: {text}");
@@ -2027,13 +2360,40 @@ mod tests {
             assert_eq!(buffer.cell((width - 1, top_y)).unwrap().symbol(), "╮");
             assert_eq!(buffer.cell((0, 23)).unwrap().symbol(), "╰");
             assert_eq!(buffer.cell((width - 1, 23)).unwrap().symbol(), "╯");
+            // Default key hints are transparent: no filled background color.
+            for y in 0..24 {
+                for x in [0, width / 2, width - 1] {
+                    let cell = buffer.cell((x, y)).unwrap();
+                    let in_panel = y >= top_y;
+                    if in_panel {
+                        assert_eq!(
+                            cell.bg,
+                            ratatui::style::Color::Reset,
+                            "keyhint panel must stay transparent at ({x},{y})"
+                        );
+                    }
+                }
+            }
         }
 
         let tiny = Rect::new(0, 0, 8, 3);
         let mut small = RenderBuffer::empty(tiny);
-        render_key_hints(&mut small, tiny, &hints);
+        render_key_hints(&mut small, tiny, &hints, &ui.keyhints, &palette);
         let text = buffer_text(&small);
         assert!(text.contains("NORMAL") || text.contains("NOR"));
+
+        let mut disabled = UiConfig::default();
+        disabled.keyhints.enabled = false;
+        let disabled_palette = UiPalette::from_ui(&disabled);
+        let mut hidden = RenderBuffer::empty(Rect::new(0, 0, 80, 24));
+        render_key_hints(
+            &mut hidden,
+            Rect::new(0, 0, 80, 24),
+            &hints,
+            &disabled.keyhints,
+            &disabled_palette,
+        );
+        assert!(!buffer_text(&hidden).contains("NORMAL"));
     }
 
     #[test]
@@ -2051,7 +2411,9 @@ mod tests {
         };
         let area = Rect::new(0, 0, 90, 26);
         let mut buffer = RenderBuffer::empty(area);
-        render_finder(&mut buffer, area, &display);
+        let ui = UiConfig::default();
+        let palette = UiPalette::from_ui(&ui);
+        render_finder(&mut buffer, area, &display, &ui, &palette);
         let text = buffer_text(&buffer);
         assert!(text.contains("Find files"));
         assert!(text.contains("> oth"));
@@ -2065,7 +2427,7 @@ mod tests {
             loading: false,
         };
         let mut small = RenderBuffer::empty(Rect::new(0, 0, 40, 10));
-        render_finder(&mut small, Rect::new(0, 0, 40, 10), &empty);
+        render_finder(&mut small, Rect::new(0, 0, 40, 10), &empty, &ui, &palette);
         assert!(buffer_text(&small).contains("No matches"));
     }
 
@@ -2131,6 +2493,262 @@ mod tests {
         assert!(narrow_text.contains("a.txt"), "{narrow_text}");
         assert!(!narrow_text.contains("20"), "{narrow_text}");
         assert!(small_cursor.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lugide-ui-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn press(editor: &mut Editor, key: lugide_input::KeyEvent) {
+        editor.handle_key(key);
+    }
+
+    fn press_text(editor: &mut Editor, text: &str) {
+        for ch in text.chars() {
+            editor.handle_key(lugide_input::KeyEvent::char(ch));
+        }
+    }
+
+    #[test]
+    fn command_and_search_prompts_use_shared_popup_layer_with_completion_and_feedback() {
+        let dir = temp_dir("prompts");
+        let file = dir.join("alpha.txt");
+        std::fs::write(&file, "alpha one\nbeta two\nbeta three\n").unwrap();
+        let mut editor = Editor::new(Options::default(), dir.clone());
+        editor.open_files(std::slice::from_ref(&file));
+        editor.set_view_sizes(&[(editor.active_window_id(), 80, 22)]);
+        let ui = UiConfig::default();
+        let palette = UiPalette::from_ui(&ui);
+
+        press(&mut editor, lugide_input::KeyEvent::char(':'));
+        press_text(&mut editor, "mes");
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buffer = RenderBuffer::empty(area);
+        let cursor = render_prompt_popup(&mut buffer, area, &editor, &palette);
+        let text = buffer_text(&buffer);
+        assert!(cursor.is_some());
+        assert!(text.contains("Command"), "{text}");
+        assert!(text.contains(":mes"), "{text}");
+        assert!(text.contains("messages"), "{text}");
+        assert!(text.contains("Tab complete"), "{text}");
+        // Default transparent popup has no filled background.
+        let popup_bg = buffer
+            .cell((20, 20))
+            .map(|cell| cell.bg)
+            .unwrap_or(Color::Reset);
+        assert_eq!(popup_bg, Color::Reset);
+
+        // Long command lines scroll horizontally instead of losing the cursor.
+        let mut long_editor = Editor::new(Options::default(), dir.clone());
+        long_editor.open_files(std::slice::from_ref(&file));
+        press(&mut long_editor, lugide_input::KeyEvent::char(':'));
+        press_text(&mut long_editor, &"command".repeat(30));
+        let mut narrow = RenderBuffer::empty(Rect::new(0, 0, 40, 16));
+        assert!(
+            render_prompt_popup(&mut narrow, Rect::new(0, 0, 40, 16), &long_editor, &palette)
+                .is_some()
+        );
+        let narrow_text = buffer_text(&narrow);
+        assert!(narrow_text.contains("Command"));
+
+        // Search popup shows query, count feedback, and incremental highlights.
+        press(&mut editor, lugide_input::KeyEvent::plain(KeyCode::Esc));
+        press(&mut editor, lugide_input::KeyEvent::char('/'));
+        press_text(&mut editor, "beta");
+        let mut search = RenderBuffer::empty(area);
+        assert!(render_prompt_popup(&mut search, area, &editor, &palette).is_some());
+        let search_text = buffer_text(&search);
+        assert!(search_text.contains("Search · /"), "{search_text}");
+        assert!(search_text.contains("/beta"), "{search_text}");
+        assert!(search_text.contains("2 matches"), "{search_text}");
+        assert_eq!(editor.current_window().cursor().line, 1);
+        press(&mut editor, lugide_input::KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(editor.current_window().cursor().line, 0);
+        assert!(editor.search_pattern().is_none());
+
+        // .rs overrides change border, position, background and show_count.
+        // Disabled command/search popups fall back to the classic bottom row.
+        let mut disabled_ui = UiConfig::default();
+        disabled_ui.cmdline.enabled = false;
+        disabled_ui.search.enabled = false;
+        editor.set_ui_config(disabled_ui.clone());
+        let disabled_palette = UiPalette::from_ui(&disabled_ui);
+        press(&mut editor, lugide_input::KeyEvent::char(':'));
+        let mut disabled_buffer = RenderBuffer::empty(area);
+        assert!(
+            render_prompt_popup(&mut disabled_buffer, area, &editor, &disabled_palette).is_none()
+        );
+        press(&mut editor, lugide_input::KeyEvent::plain(KeyCode::Esc));
+        press(&mut editor, lugide_input::KeyEvent::char('/'));
+        let mut disabled_search = RenderBuffer::empty(area);
+        assert!(
+            render_prompt_popup(&mut disabled_search, area, &editor, &disabled_palette).is_none()
+        );
+        press(&mut editor, lugide_input::KeyEvent::plain(KeyCode::Esc));
+        editor.set_ui_config(UiConfig::default());
+
+        // Search backward uses the same prompt with its own title.
+        press(&mut editor, lugide_input::KeyEvent::char('?'));
+        press_text(&mut editor, "beta");
+        let mut backward = RenderBuffer::empty(area);
+        assert!(render_prompt_popup(&mut backward, area, &editor, &palette).is_some());
+        let backward_text = buffer_text(&backward);
+        assert!(backward_text.contains("Search · ?"), "{backward_text}");
+        assert!(backward_text.contains("?beta"), "{backward_text}");
+        press(&mut editor, lugide_input::KeyEvent::plain(KeyCode::Esc));
+
+        let mut custom = UiConfig::default();
+        custom.search.position = "top".to_string();
+        custom.search.border = "single".to_string();
+        custom.search.show_count = false;
+        custom.search.background = Some("#202030".to_string());
+        custom.search.border_color = "magenta".to_string();
+        editor.set_ui_config(custom.clone());
+        press(&mut editor, lugide_input::KeyEvent::char('/'));
+        press_text(&mut editor, "beta");
+        let custom_palette = UiPalette::from_ui(&custom);
+        let mut custom_buffer = RenderBuffer::empty(area);
+        render_prompt_popup(&mut custom_buffer, area, &editor, &custom_palette);
+        let custom_text = buffer_text(&custom_buffer);
+        assert!(custom_text.contains("┌"), "{custom_text}");
+        assert!(custom_text.contains("Search · /"), "{custom_text}");
+        assert!(!custom_text.contains("2 matches"), "{custom_text}");
+        assert!(
+            custom_text.lines().take(2).any(|line| line.contains('┌')),
+            "top-positioned popup should start near the top: {custom_text}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn notifications_stack_by_level_render_full_text_and_respect_config() {
+        let dir = temp_dir("notify");
+        let mut editor = Editor::new(Options::default(), dir.clone());
+        let ui = UiConfig::default();
+        let palette = UiPalette::from_ui(&ui);
+        press(&mut editor, lugide_input::KeyEvent::char('X')); // no-op, just keep normal
+        editor.notify(MessageLevel::Info, "info message");
+        editor.notify(MessageLevel::Success, "saved successfully");
+        editor.notify(MessageLevel::Warning, "be careful");
+        editor.notify(
+            MessageLevel::Error,
+            "E999: error with a long message that wraps across lines for readability",
+        );
+        let area = Rect::new(0, 0, 120, 30);
+        let mut buffer = RenderBuffer::empty(area);
+        render_notifications(&mut buffer, area, &editor, &palette);
+        let text = buffer_text(&buffer);
+        for expected in [
+            "INFO",
+            "SUCCESS",
+            "WARN",
+            "ERROR",
+            "info message",
+            "saved successfully",
+            "be careful",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(text.contains("E999: error"), "{text}");
+        // Top-right default places notifications in the right half of the screen.
+        let info_x = text
+            .lines()
+            .find(|line| line.contains("info message"))
+            .and_then(|line| line.find("info message"))
+            .unwrap_or(0);
+        assert!(info_x > 60, "notifications should be on the right: {text}");
+
+        // Narrow screens stack safely and keep the newest visible.
+        let narrow = Rect::new(0, 0, 40, 12);
+        let mut small = RenderBuffer::empty(narrow);
+        render_notifications(&mut small, narrow, &editor, &palette);
+        let small_text = buffer_text(&small);
+        assert!(small_text.contains("ERROR") || small_text.contains("WARN"));
+
+        // Config: max_visible, bottom-left positioning, border and disabled.
+        let mut custom = UiConfig::default();
+        custom.notifications.position = "bottom_left".to_string();
+        custom.notifications.max_visible = 1;
+        custom.notifications.border = "double".to_string();
+        custom.notifications.background = Some("#181820".to_string());
+        editor.set_ui_config(custom.clone());
+        let custom_palette = UiPalette::from_ui(&custom);
+        let mut custom_buffer = RenderBuffer::empty(area);
+        render_notifications(&mut custom_buffer, area, &editor, &custom_palette);
+        let custom_text = buffer_text(&custom_buffer);
+        assert!(custom_text.contains("ERROR"));
+        assert!(
+            !custom_text.contains("INFO"),
+            "max_visible=1 shows newest only"
+        );
+        assert!(custom_text.contains('╔'));
+        let error_x = custom_text
+            .lines()
+            .find(|line| line.contains("ERROR"))
+            .and_then(|line| line.find("ERROR"))
+            .unwrap_or(99);
+        assert!(
+            error_x < 20,
+            "bottom-left should be near left edge: {custom_text}"
+        );
+
+        let mut disabled = UiConfig::default();
+        disabled.notifications.enabled = false;
+        editor.set_ui_config(disabled);
+        let mut disabled_buffer = RenderBuffer::empty(area);
+        render_notifications(&mut disabled_buffer, area, &editor, &palette);
+        assert!(!buffer_text(&disabled_buffer).contains("ERROR"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overlay_and_confirm_use_shared_panel_config_and_wrap_long_messages() {
+        let dir = temp_dir("overlay");
+        let file = dir.join("alpha.txt");
+        std::fs::write(&file, "alpha beta\n").unwrap();
+        let mut editor = Editor::new(Options::default(), dir.clone());
+        editor.open_files(std::slice::from_ref(&file));
+        editor.set_view_sizes(&[(editor.active_window_id(), 80, 22)]);
+        let mut ui = UiConfig::default();
+        ui.popup.border = "double".to_string();
+        editor.set_ui_config(ui.clone());
+        let palette = UiPalette::from_ui(&ui);
+
+        let long =
+            "LONG_MESSAGE_PREFIX ".to_string() + &"detail ".repeat(35) + "LONG_MESSAGE_SUFFIX";
+        let overlay = Overlay::new("Messages", long.clone());
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buffer = RenderBuffer::empty(area);
+        render_overlay(&mut buffer, area, &overlay, &ui, &palette);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("Messages"));
+        assert!(text.contains('╔'));
+        assert!(text.contains("LONG_MESSAGE_PREFIX"));
+        let wrapped = overlay.wrapped_lines(80);
+        assert!(wrapped.len() > 1);
+        assert!(wrapped.join("").contains("LONG_MESSAGE_SUFFIX"));
+
+        // Trigger a confirmation dialog via substitute confirm and verify shared chrome.
+        press_text(&mut editor, ":s/alpha/omega/c");
+        press(&mut editor, lugide_input::KeyEvent::plain(KeyCode::Enter));
+        assert!(editor.confirm_prompt().is_some());
+        let mut confirm = RenderBuffer::empty(area);
+        render_confirm_popup(&mut confirm, area, &editor, &palette);
+        let confirm_text = buffer_text(&confirm);
+        assert!(confirm_text.contains("Confirm"), "{confirm_text}");
+        assert!(confirm_text.contains('╔'), "{confirm_text}");
+        assert!(confirm_text.contains("replace with"), "{confirm_text}");
+        press(&mut editor, lugide_input::KeyEvent::char('q'));
         let _ = std::fs::remove_dir_all(dir);
     }
 

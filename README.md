@@ -3,9 +3,10 @@
 Lugide is a Rust-native modal text editor that is productive immediately after
 installation. It combines familiar Vim/Neovim editing with a complete built-in
 experience: syntax highlighting and folding, editable directory buffers, a
-native fuzzy finder, macros, system clipboard integration, which-key hints,
-message history, wrapping-aware navigation, and multicursor editing. No
-configuration file or extension is required.
+native fuzzy finder, macros, system clipboard integration, a unified native UI
+(popup command-line/search, stacked notifications, message history, key hints,
+dialogs, and lists), a floating terminal, wrapping-aware navigation, and
+multicursor editing. No configuration file or extension is required.
 
 Lugide is a text editor first. Development features belong in optional Rust
 extensions. Configuration and extensions are written in Rust; no Lua,
@@ -35,11 +36,18 @@ to a verified host terminal.
 - **Clipboard**: `"+`/`"*` registers use native clipboard APIs when available
   and OSC 52 copy fallback for SSH/remote terminals, with explicit errors when
   paste is unavailable.
-- **Discoverability**: Space is the default leader. Press it to open a
-  persistent, full-width which-key keymap panel generated from the real mapping
-  registry; `<Leader>?` lists all maps.
-- **Notifications**: bounded in-memory history with coalesced duplicates and
-  protected errors, viewable and clearable with `:messages`.
+- **Discoverability**: native prefixes (`Ctrl-W`, `g`, `z`, operator-pending,
+  Visual, Insert `Ctrl-R`) and registered prefixes (including Space leader,
+  runtime, `.rs`, and extension mappings) open a persistent, full-width,
+  transparent-background keymap panel at the bottom. `<Leader>?` lists all
+  mappings. Redundant leader shortcuts were removed; native `Ctrl-W` remains
+  the primary window-management interface and `:FindFiles`/`<Leader>ff` is the
+  single file fuzzy finder.
+- **Native UI**: shared component/layout layer for popup command-line input with
+  completion, incremental search prompt with live match count, stacked
+  info/success/warning/error notifications, `:messages` history with wrapping,
+  confirmation dialogs, popup lists, and the fuzzy finder. All defaults work
+  without configuration and can be tuned through `.rs` builders.
 - **Wrapping-aware navigation**: Unicode- and tab-aware visual-line movement
   for `j`/`k`/`gj`/`gk`, half-page and page scrolling, insert-mode arrows, and
   terminal resize handling.
@@ -51,9 +59,11 @@ to a verified host terminal.
   search/selection counts, encoding/line ending, and directory/terminal context;
   customizable through Rust configuration.
 - **Buffers/windows/terminal**: splits, buffer management, atomic file saving,
-  centered floating PTY terminal toggled by `Ctrl-\` in Normal and Terminal
-  mode (same process reopens; hide is separate from close), scrollback, bounded
-  queues, pixel geometry, and host-terminal graphics forwarding.
+  centered floating PTY terminal (75% width/height by default) toggled globally
+  by `Ctrl-\` from Normal, Insert, Visual, operator-pending, Command-line, and
+  Terminal modes (Terminal intercepts before forwarding; same process reopens;
+  hide is separate from close), scrollback, bounded queues, pixel geometry, and
+  host-terminal graphics forwarding.
 - **Rust configuration and extensions**: native Cargo configuration project,
   transactional `:LugideRebuild`, and supervised extension worker processes.
 
@@ -89,11 +99,14 @@ No setup is required. Lugide starts with:
 - a lualine-style segmented statusline with mode, filename/path, filetype,
   cursor position, progress, modified/read-only state, search count, encoding
   and line ending,
-- Space leader mappings for files, buffers, recent files, directories,
-  directory buffers, keymaps, saving, quitting, and messages,
-- `Ctrl-\` toggling a centered floating terminal that preserves its shell
-  process when hidden,
-- a persistent full-width which-key panel after pressing a mapping prefix.
+- Space leader mappings for the fuzzy finder, directory buffers, keymaps,
+  saving, and messages,
+- `Ctrl-\` toggling a centered 75% floating terminal from every editor mode
+  while preserving its shell process when hidden,
+- a persistent, transparent full-width which-key panel for native and mapping
+  prefixes,
+- popup command-line/search prompts, stacked notifications, and shared popup
+  components.
 
 To customize, create a minimal Rust configuration project from inside Lugide:
 
@@ -110,6 +123,7 @@ built into the application. See [Configuration](docs/CONFIGURATION.md).
 - [Keybindings](docs/KEYBINDINGS.md)
 - [Commands](docs/COMMANDS.md)
 - [Configuration](docs/CONFIGURATION.md)
+- [Native UI system](docs/UI.md)
 - [Tree-sitter languages and folding](docs/LANGUAGES.md)
 - [Directory buffers](docs/DIRECTORY.md)
 - [Fuzzy finder](docs/FINDER.md)

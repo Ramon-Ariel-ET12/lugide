@@ -131,14 +131,28 @@ impl Editor {
         true
     }
 
+    /// True when native modal input is waiting for a continuation key.
+    pub fn has_native_prefix(&self) -> bool {
+        self.input.pending != Pending::None
+            || self.input.operator.is_some()
+            || self.input.count.is_some()
+            || self.input.register.is_some()
+    }
+
+    /// Abandon a native modal prefix when a configured mapping takes over.
+    pub fn clear_native_prefix(&mut self) {
+        self.input.pending = Pending::None;
+        self.input.operator = None;
+        self.input.count = None;
+        self.input.register = None;
+    }
+
     pub fn notify(&mut self, level: MessageLevel, text: impl Into<String>) {
         let text = text.into();
-        let text = if text.contains('\n') {
-            text.lines().next().unwrap_or("").to_string()
-        } else {
-            text
-        };
         self.message_history.push(level, text.clone());
+        let config = self.ui_config.notifications.clone();
+        self.notifications
+            .push(level, text.clone(), &config, std::time::Instant::now());
         self.status = Some(Message { level, text });
     }
 

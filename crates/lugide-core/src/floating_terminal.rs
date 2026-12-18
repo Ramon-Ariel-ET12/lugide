@@ -101,6 +101,39 @@ impl FloatingTerminalInstance {
 }
 
 impl Editor {
+    /// Clean up transient modal state so the global terminal shortcut works
+    /// identically from every editor mode (including insert, visual,
+    /// operator-pending, and command-line mode).
+    fn prepare_for_floating_terminal(&mut self) {
+        match self.mode {
+            Mode::Insert | Mode::Replace => {
+                self.finish_insert();
+            }
+            Mode::CommandLine => {
+                self.cancel_cmdline();
+            }
+            Mode::Visual(_) => {
+                self.input.visual_anchor = None;
+            }
+            Mode::Normal | Mode::Terminal => {}
+        }
+        self.input.pending = Pending::None;
+        self.input.count = None;
+        self.input.register = None;
+        self.input.operator = None;
+        self.input.insert = None;
+    }
+
+    /// Global terminal toggle entry point. The default `Ctrl-\\` binding is
+    /// intercepted by the host before mode dispatch and terminal forwarding.
+    pub fn global_terminal_toggle(&mut self) -> Vec<EditorAction> {
+        let visible = self.floating_terminals.visible().is_some();
+        if !visible {
+            self.prepare_for_floating_terminal();
+        }
+        self.toggle_floating_terminal()
+    }
+
     /// View of the visible floating terminal, if any (for rendering/status).
     pub fn floating_terminal(&self) -> Option<FloatingTerminalView> {
         self.floating_terminals.visible().map(|inst| inst.view())
@@ -130,13 +163,8 @@ impl Editor {
                     inst.visible = false;
                 }
                 self.floating_terminals.active = None;
-                if self.mode == Mode::Terminal {
-                    self.set_mode(Mode::Normal);
-                }
-                self.input.pending = Pending::None;
-                self.input.count = None;
-                self.input.register = None;
-                self.input.operator = None;
+                self.prepare_for_floating_terminal();
+                self.set_mode(Mode::Normal);
                 self.notify(
                     MessageLevel::Info,
                     "Floating terminal hidden (process preserved; Ctrl-\\ toggles)".to_string(),
@@ -167,11 +195,8 @@ impl Editor {
                 );
             }
             self.floating_terminals.active = Some(instance);
+            self.prepare_for_floating_terminal();
             self.set_mode(Mode::Terminal);
-            self.input.pending = Pending::None;
-            self.input.count = None;
-            self.input.register = None;
-            self.input.operator = None;
             let _ = buffer_id;
             return vec![
                 EditorAction::OpenFloatingTerminal {
@@ -211,11 +236,8 @@ impl Editor {
         };
         self.floating_terminals.instances.insert(instance, inst);
         self.floating_terminals.active = Some(instance);
+        self.prepare_for_floating_terminal();
         self.set_mode(Mode::Terminal);
-        self.input.pending = Pending::None;
-        self.input.count = None;
-        self.input.register = None;
-        self.input.operator = None;
         vec![
             EditorAction::OpenFloatingTerminal {
                 id: terminal_id,
@@ -246,6 +268,7 @@ impl Editor {
                     );
                 }
                 if self.mode != Mode::Terminal {
+                    self.prepare_for_floating_terminal();
                     self.set_mode(Mode::Terminal);
                     return vec![EditorAction::TerminalScroll {
                         id,

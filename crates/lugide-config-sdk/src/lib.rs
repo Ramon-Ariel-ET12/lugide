@@ -29,7 +29,6 @@
 //!         .shiftwidth(4)
 //!         .expandtab(true);
 //!     config.map(Mode::Normal, "<Leader>w", Action::Write);
-//!     config.noremap(Mode::Normal, "<Leader>q", Action::Quit);
 //!     config.map(Mode::Insert, "jk", Action::keys("<Esc>"));
 //!     Ok(())
 //! }
@@ -400,6 +399,8 @@ pub enum ConfigError {
     },
     /// Invalid statusline configuration.
     InvalidStatusline(String),
+    /// Invalid native UI configuration.
+    InvalidUi(String),
     /// Failed to write the snapshot to stdout.
     Output(String),
     /// Multiple configuration errors collected together.
@@ -443,6 +444,9 @@ impl fmt::Display for ConfigError {
             }
             ConfigError::InvalidStatusline(reason) => {
                 write!(formatter, "invalid statusline configuration: {reason}")
+            }
+            ConfigError::InvalidUi(reason) => {
+                write!(formatter, "invalid native UI configuration: {reason}")
             }
             ConfigError::Output(message) => {
                 write!(
@@ -1482,6 +1486,860 @@ fn valid_statusline_color(value: &str) -> bool {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyHintsUiBuilder {
+    enabled: bool,
+    transparent: bool,
+    border: String,
+    border_color: String,
+    key_color: String,
+    desc_color: String,
+    group_color: String,
+    background: Option<String>,
+    max_height: usize,
+}
+
+impl Default for KeyHintsUiBuilder {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            transparent: true,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            key_color: "yellow".to_string(),
+            desc_color: "reset".to_string(),
+            group_color: "magenta".to_string(),
+            background: None,
+            max_height: 16,
+        }
+    }
+}
+
+impl KeyHintsUiBuilder {
+    pub fn enabled(&mut self, value: bool) -> &mut Self {
+        self.enabled = value;
+        self
+    }
+
+    pub fn transparent(&mut self, value: bool) -> &mut Self {
+        self.transparent = value;
+        self
+    }
+
+    pub fn border(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border = value.into();
+        self
+    }
+
+    pub fn border_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border_color = value.into();
+        self
+    }
+
+    pub fn key_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.key_color = value.into();
+        self
+    }
+
+    pub fn desc_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.desc_color = value.into();
+        self
+    }
+
+    pub fn group_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.group_color = value.into();
+        self
+    }
+
+    pub fn background(&mut self, value: impl Into<String>) -> &mut Self {
+        self.background = Some(value.into());
+        self
+    }
+
+    pub fn max_height(&mut self, value: usize) -> &mut Self {
+        self.max_height = value;
+        self
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_border("key hints", &self.border)?;
+        validate_ui_color("key hints border_color", &self.border_color)?;
+        validate_ui_color("key hints key_color", &self.key_color)?;
+        validate_ui_color("key hints desc_color", &self.desc_color)?;
+        validate_ui_color("key hints group_color", &self.group_color)?;
+        validate_ui_color_opt("key hints background", &self.background)?;
+        if !(3..=40).contains(&self.max_height) {
+            return Err("key hints max_height must be between 3 and 40".into());
+        }
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"enabled\":");
+        output.push_str(bool_text(self.enabled));
+        output.push_str(",\"transparent\":");
+        output.push_str(bool_text(self.transparent));
+        output.push_str(",\"border\":");
+        push_json_string(output, &self.border);
+        output.push_str(",\"border_color\":");
+        push_json_string(output, &self.border_color);
+        output.push_str(",\"key_color\":");
+        push_json_string(output, &self.key_color);
+        output.push_str(",\"desc_color\":");
+        push_json_string(output, &self.desc_color);
+        output.push_str(",\"group_color\":");
+        push_json_string(output, &self.group_color);
+        output.push_str(",\"background\":");
+        push_json_option(output, &self.background);
+        output.push_str(",\"max_height\":");
+        output.push_str(&self.max_height.to_string());
+        output.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmdlineUiBuilder {
+    enabled: bool,
+    position: String,
+    width_percent: u8,
+    min_width: u16,
+    max_width: u16,
+    border: String,
+    border_color: String,
+    title_color: String,
+    background: Option<String>,
+    show_completion: bool,
+    completion_rows: usize,
+}
+
+impl Default for CmdlineUiBuilder {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: "bottom".to_string(),
+            width_percent: 80,
+            min_width: 24,
+            max_width: 120,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            background: None,
+            show_completion: true,
+            completion_rows: 6,
+        }
+    }
+}
+
+impl CmdlineUiBuilder {
+    pub fn enabled(&mut self, value: bool) -> &mut Self {
+        self.enabled = value;
+        self
+    }
+
+    pub fn position(&mut self, value: impl Into<String>) -> &mut Self {
+        self.position = value.into();
+        self
+    }
+
+    pub fn width_percent(&mut self, value: u8) -> &mut Self {
+        self.width_percent = value;
+        self
+    }
+
+    pub fn min_width(&mut self, value: u16) -> &mut Self {
+        self.min_width = value;
+        self
+    }
+
+    pub fn max_width(&mut self, value: u16) -> &mut Self {
+        self.max_width = value;
+        self
+    }
+
+    pub fn border(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border = value.into();
+        self
+    }
+
+    pub fn border_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border_color = value.into();
+        self
+    }
+
+    pub fn title_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.title_color = value.into();
+        self
+    }
+
+    pub fn background(&mut self, value: impl Into<String>) -> &mut Self {
+        self.background = Some(value.into());
+        self
+    }
+
+    pub fn show_completion(&mut self, value: bool) -> &mut Self {
+        self.show_completion = value;
+        self
+    }
+
+    pub fn completion_rows(&mut self, value: usize) -> &mut Self {
+        self.completion_rows = value;
+        self
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_position("command-line", &self.position)?;
+        validate_ui_percent("command-line width_percent", self.width_percent)?;
+        validate_ui_border("command-line", &self.border)?;
+        validate_ui_color("command-line border_color", &self.border_color)?;
+        validate_ui_color("command-line title_color", &self.title_color)?;
+        validate_ui_color_opt("command-line background", &self.background)?;
+        if self.min_width < 8 || self.max_width < self.min_width {
+            return Err("command-line min_width/max_width are invalid".into());
+        }
+        if !(1..=20).contains(&self.completion_rows) {
+            return Err("command-line completion_rows must be between 1 and 20".into());
+        }
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"enabled\":");
+        output.push_str(bool_text(self.enabled));
+        output.push_str(",\"position\":");
+        push_json_string(output, &self.position);
+        output.push_str(",\"width_percent\":");
+        output.push_str(&self.width_percent.to_string());
+        output.push_str(",\"min_width\":");
+        output.push_str(&self.min_width.to_string());
+        output.push_str(",\"max_width\":");
+        output.push_str(&self.max_width.to_string());
+        output.push_str(",\"border\":");
+        push_json_string(output, &self.border);
+        output.push_str(",\"border_color\":");
+        push_json_string(output, &self.border_color);
+        output.push_str(",\"title_color\":");
+        push_json_string(output, &self.title_color);
+        output.push_str(",\"background\":");
+        push_json_option(output, &self.background);
+        output.push_str(",\"show_completion\":");
+        output.push_str(bool_text(self.show_completion));
+        output.push_str(",\"completion_rows\":");
+        output.push_str(&self.completion_rows.to_string());
+        output.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchUiBuilder {
+    enabled: bool,
+    position: String,
+    width_percent: u8,
+    min_width: u16,
+    max_width: u16,
+    border: String,
+    border_color: String,
+    title_color: String,
+    background: Option<String>,
+    show_count: bool,
+    incremental: bool,
+}
+
+impl Default for SearchUiBuilder {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: "bottom".to_string(),
+            width_percent: 80,
+            min_width: 24,
+            max_width: 120,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            background: None,
+            show_count: true,
+            incremental: true,
+        }
+    }
+}
+
+impl SearchUiBuilder {
+    pub fn enabled(&mut self, value: bool) -> &mut Self {
+        self.enabled = value;
+        self
+    }
+
+    pub fn position(&mut self, value: impl Into<String>) -> &mut Self {
+        self.position = value.into();
+        self
+    }
+
+    pub fn width_percent(&mut self, value: u8) -> &mut Self {
+        self.width_percent = value;
+        self
+    }
+
+    pub fn min_width(&mut self, value: u16) -> &mut Self {
+        self.min_width = value;
+        self
+    }
+
+    pub fn max_width(&mut self, value: u16) -> &mut Self {
+        self.max_width = value;
+        self
+    }
+
+    pub fn border(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border = value.into();
+        self
+    }
+
+    pub fn border_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border_color = value.into();
+        self
+    }
+
+    pub fn title_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.title_color = value.into();
+        self
+    }
+
+    pub fn background(&mut self, value: impl Into<String>) -> &mut Self {
+        self.background = Some(value.into());
+        self
+    }
+
+    pub fn show_count(&mut self, value: bool) -> &mut Self {
+        self.show_count = value;
+        self
+    }
+
+    pub fn incremental(&mut self, value: bool) -> &mut Self {
+        self.incremental = value;
+        self
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_position("search", &self.position)?;
+        validate_ui_percent("search width_percent", self.width_percent)?;
+        validate_ui_border("search", &self.border)?;
+        validate_ui_color("search border_color", &self.border_color)?;
+        validate_ui_color("search title_color", &self.title_color)?;
+        validate_ui_color_opt("search background", &self.background)?;
+        if self.min_width < 8 || self.max_width < self.min_width {
+            return Err("search min_width/max_width are invalid".into());
+        }
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"enabled\":");
+        output.push_str(bool_text(self.enabled));
+        output.push_str(",\"position\":");
+        push_json_string(output, &self.position);
+        output.push_str(",\"width_percent\":");
+        output.push_str(&self.width_percent.to_string());
+        output.push_str(",\"min_width\":");
+        output.push_str(&self.min_width.to_string());
+        output.push_str(",\"max_width\":");
+        output.push_str(&self.max_width.to_string());
+        output.push_str(",\"border\":");
+        push_json_string(output, &self.border);
+        output.push_str(",\"border_color\":");
+        push_json_string(output, &self.border_color);
+        output.push_str(",\"title_color\":");
+        push_json_string(output, &self.title_color);
+        output.push_str(",\"background\":");
+        push_json_option(output, &self.background);
+        output.push_str(",\"show_count\":");
+        output.push_str(bool_text(self.show_count));
+        output.push_str(",\"incremental\":");
+        output.push_str(bool_text(self.incremental));
+        output.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationsUiBuilder {
+    enabled: bool,
+    position: String,
+    max_visible: usize,
+    duration_ms: u64,
+    error_duration_ms: u64,
+    persist_errors: bool,
+    dismiss_on_escape: bool,
+    spacing: usize,
+    width: u16,
+    border: String,
+    border_color: String,
+    info_color: String,
+    success_color: String,
+    warning_color: String,
+    error_color: String,
+    background: Option<String>,
+}
+
+impl Default for NotificationsUiBuilder {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: "top_right".to_string(),
+            max_visible: 5,
+            duration_ms: 4000,
+            error_duration_ms: 8000,
+            persist_errors: true,
+            dismiss_on_escape: true,
+            spacing: 1,
+            width: 44,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            info_color: "cyan".to_string(),
+            success_color: "green".to_string(),
+            warning_color: "yellow".to_string(),
+            error_color: "red".to_string(),
+            background: None,
+        }
+    }
+}
+
+impl NotificationsUiBuilder {
+    pub fn enabled(&mut self, value: bool) -> &mut Self {
+        self.enabled = value;
+        self
+    }
+
+    pub fn position(&mut self, value: impl Into<String>) -> &mut Self {
+        self.position = value.into();
+        self
+    }
+
+    pub fn max_visible(&mut self, value: usize) -> &mut Self {
+        self.max_visible = value;
+        self
+    }
+
+    pub fn duration_ms(&mut self, value: u64) -> &mut Self {
+        self.duration_ms = value;
+        self
+    }
+
+    pub fn error_duration_ms(&mut self, value: u64) -> &mut Self {
+        self.error_duration_ms = value;
+        self
+    }
+
+    pub fn persist_errors(&mut self, value: bool) -> &mut Self {
+        self.persist_errors = value;
+        self
+    }
+
+    pub fn dismiss_on_escape(&mut self, value: bool) -> &mut Self {
+        self.dismiss_on_escape = value;
+        self
+    }
+
+    pub fn spacing(&mut self, value: usize) -> &mut Self {
+        self.spacing = value;
+        self
+    }
+
+    pub fn width(&mut self, value: u16) -> &mut Self {
+        self.width = value;
+        self
+    }
+
+    pub fn border(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border = value.into();
+        self
+    }
+
+    pub fn border_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border_color = value.into();
+        self
+    }
+
+    pub fn level_colors(
+        &mut self,
+        info: impl Into<String>,
+        success: impl Into<String>,
+        warning: impl Into<String>,
+        error: impl Into<String>,
+    ) -> &mut Self {
+        self.info_color = info.into();
+        self.success_color = success.into();
+        self.warning_color = warning.into();
+        self.error_color = error.into();
+        self
+    }
+
+    pub fn background(&mut self, value: impl Into<String>) -> &mut Self {
+        self.background = Some(value.into());
+        self
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_position("notifications", &self.position)?;
+        validate_ui_border("notifications", &self.border)?;
+        validate_ui_color("notifications border_color", &self.border_color)?;
+        validate_ui_color("notifications info_color", &self.info_color)?;
+        validate_ui_color("notifications success_color", &self.success_color)?;
+        validate_ui_color("notifications warning_color", &self.warning_color)?;
+        validate_ui_color("notifications error_color", &self.error_color)?;
+        validate_ui_color_opt("notifications background", &self.background)?;
+        if !(1..=10).contains(&self.max_visible) {
+            return Err("notifications max_visible must be between 1 and 10".into());
+        }
+        if self.duration_ms > 60_000 || self.error_duration_ms > 60_000 {
+            return Err("notifications durations must not exceed 60000 ms".into());
+        }
+        if self.spacing > 4 {
+            return Err("notifications spacing must be between 0 and 4".into());
+        }
+        if !(16..=120).contains(&self.width) {
+            return Err("notifications width must be between 16 and 120".into());
+        }
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"enabled\":");
+        output.push_str(bool_text(self.enabled));
+        output.push_str(",\"position\":");
+        push_json_string(output, &self.position);
+        output.push_str(",\"max_visible\":");
+        output.push_str(&self.max_visible.to_string());
+        output.push_str(",\"duration_ms\":");
+        output.push_str(&self.duration_ms.to_string());
+        output.push_str(",\"error_duration_ms\":");
+        output.push_str(&self.error_duration_ms.to_string());
+        output.push_str(",\"persist_errors\":");
+        output.push_str(bool_text(self.persist_errors));
+        output.push_str(",\"dismiss_on_escape\":");
+        output.push_str(bool_text(self.dismiss_on_escape));
+        output.push_str(",\"spacing\":");
+        output.push_str(&self.spacing.to_string());
+        output.push_str(",\"width\":");
+        output.push_str(&self.width.to_string());
+        output.push_str(",\"border\":");
+        push_json_string(output, &self.border);
+        output.push_str(",\"border_color\":");
+        push_json_string(output, &self.border_color);
+        output.push_str(",\"info_color\":");
+        push_json_string(output, &self.info_color);
+        output.push_str(",\"success_color\":");
+        push_json_string(output, &self.success_color);
+        output.push_str(",\"warning_color\":");
+        push_json_string(output, &self.warning_color);
+        output.push_str(",\"error_color\":");
+        push_json_string(output, &self.error_color);
+        output.push_str(",\"background\":");
+        push_json_option(output, &self.background);
+        output.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PopupUiBuilder {
+    border: String,
+    border_color: String,
+    title_color: String,
+    selection_background: String,
+    selection_foreground: String,
+    background: Option<String>,
+}
+
+impl Default for PopupUiBuilder {
+    fn default() -> Self {
+        Self {
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            selection_background: "blue".to_string(),
+            selection_foreground: "black".to_string(),
+            background: None,
+        }
+    }
+}
+
+impl PopupUiBuilder {
+    pub fn border(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border = value.into();
+        self
+    }
+
+    pub fn border_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border_color = value.into();
+        self
+    }
+
+    pub fn title_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.title_color = value.into();
+        self
+    }
+
+    pub fn selection_colors(
+        &mut self,
+        foreground: impl Into<String>,
+        background: impl Into<String>,
+    ) -> &mut Self {
+        self.selection_foreground = foreground.into();
+        self.selection_background = background.into();
+        self
+    }
+
+    pub fn background(&mut self, value: impl Into<String>) -> &mut Self {
+        self.background = Some(value.into());
+        self
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_border("popup", &self.border)?;
+        validate_ui_color("popup border_color", &self.border_color)?;
+        validate_ui_color("popup title_color", &self.title_color)?;
+        validate_ui_color("popup selection_background", &self.selection_background)?;
+        validate_ui_color("popup selection_foreground", &self.selection_foreground)?;
+        validate_ui_color_opt("popup background", &self.background)?;
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"border\":");
+        push_json_string(output, &self.border);
+        output.push_str(",\"border_color\":");
+        push_json_string(output, &self.border_color);
+        output.push_str(",\"title_color\":");
+        push_json_string(output, &self.title_color);
+        output.push_str(",\"selection_background\":");
+        push_json_string(output, &self.selection_background);
+        output.push_str(",\"selection_foreground\":");
+        push_json_string(output, &self.selection_foreground);
+        output.push_str(",\"background\":");
+        push_json_option(output, &self.background);
+        output.push('}');
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalUiBuilder {
+    width_percent: u8,
+    height_percent: u8,
+    min_width: u16,
+    min_height: u16,
+    border: String,
+    border_color: String,
+    title_color: String,
+    background: Option<String>,
+}
+
+impl Default for TerminalUiBuilder {
+    fn default() -> Self {
+        Self {
+            width_percent: 75,
+            height_percent: 75,
+            min_width: 32,
+            min_height: 8,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            background: Some("#11131e".to_string()),
+        }
+    }
+}
+
+impl TerminalUiBuilder {
+    pub fn width_percent(&mut self, value: u8) -> &mut Self {
+        self.width_percent = value;
+        self
+    }
+
+    pub fn height_percent(&mut self, value: u8) -> &mut Self {
+        self.height_percent = value;
+        self
+    }
+
+    pub fn min_width(&mut self, value: u16) -> &mut Self {
+        self.min_width = value;
+        self
+    }
+
+    pub fn min_height(&mut self, value: u16) -> &mut Self {
+        self.min_height = value;
+        self
+    }
+
+    pub fn border(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border = value.into();
+        self
+    }
+
+    pub fn border_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border_color = value.into();
+        self
+    }
+
+    pub fn title_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.title_color = value.into();
+        self
+    }
+
+    pub fn background(&mut self, value: impl Into<String>) -> &mut Self {
+        self.background = Some(value.into());
+        self
+    }
+
+    pub fn transparent(&mut self) -> &mut Self {
+        self.background = None;
+        self
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_percent("terminal width_percent", self.width_percent)?;
+        validate_ui_percent("terminal height_percent", self.height_percent)?;
+        if self.min_width < 8 || self.min_height < 4 {
+            return Err("terminal min_width/min_height are too small (min 8x4)".into());
+        }
+        validate_ui_border("terminal", &self.border)?;
+        validate_ui_color("terminal border_color", &self.border_color)?;
+        validate_ui_color("terminal title_color", &self.title_color)?;
+        validate_ui_color_opt("terminal background", &self.background)?;
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"width_percent\":");
+        output.push_str(&self.width_percent.to_string());
+        output.push_str(",\"height_percent\":");
+        output.push_str(&self.height_percent.to_string());
+        output.push_str(",\"min_width\":");
+        output.push_str(&self.min_width.to_string());
+        output.push_str(",\"min_height\":");
+        output.push_str(&self.min_height.to_string());
+        output.push_str(",\"border\":");
+        push_json_string(output, &self.border);
+        output.push_str(",\"border_color\":");
+        push_json_string(output, &self.border_color);
+        output.push_str(",\"title_color\":");
+        push_json_string(output, &self.title_color);
+        output.push_str(",\"background\":");
+        push_json_option(output, &self.background);
+        output.push('}');
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiBuilder {
+    keyhints: KeyHintsUiBuilder,
+    cmdline: CmdlineUiBuilder,
+    search: SearchUiBuilder,
+    notifications: NotificationsUiBuilder,
+    popup: PopupUiBuilder,
+    terminal: TerminalUiBuilder,
+}
+
+impl UiBuilder {
+    pub fn keyhints(&mut self) -> &mut KeyHintsUiBuilder {
+        &mut self.keyhints
+    }
+
+    pub fn cmdline(&mut self) -> &mut CmdlineUiBuilder {
+        &mut self.cmdline
+    }
+
+    pub fn search(&mut self) -> &mut SearchUiBuilder {
+        &mut self.search
+    }
+
+    pub fn notifications(&mut self) -> &mut NotificationsUiBuilder {
+        &mut self.notifications
+    }
+
+    pub fn popup(&mut self) -> &mut PopupUiBuilder {
+        &mut self.popup
+    }
+
+    pub fn terminal(&mut self) -> &mut TerminalUiBuilder {
+        &mut self.terminal
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.keyhints.validate()?;
+        self.cmdline.validate()?;
+        self.search.validate()?;
+        self.notifications.validate()?;
+        self.popup.validate()?;
+        self.terminal.validate()?;
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"keyhints\":");
+        self.keyhints.write_json(output);
+        output.push_str(",\"cmdline\":");
+        self.cmdline.write_json(output);
+        output.push_str(",\"search\":");
+        self.search.write_json(output);
+        output.push_str(",\"notifications\":");
+        self.notifications.write_json(output);
+        output.push_str(",\"popup\":");
+        self.popup.write_json(output);
+        output.push_str(",\"terminal\":");
+        self.terminal.write_json(output);
+        output.push('}');
+    }
+}
+
+fn valid_ui_color(value: &str) -> bool {
+    valid_statusline_color(value)
+}
+
+fn validate_ui_border(context: &str, value: &str) -> Result<(), String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "rounded" | "single" | "double" | "none" => Ok(()),
+        _ => Err(format!("{context}: invalid border style '{value}'")),
+    }
+}
+
+fn validate_ui_position(context: &str, value: &str) -> Result<(), String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "center" | "top" | "bottom" | "top_left" | "top_right" | "bottom_left" | "bottom_right" => {
+            Ok(())
+        }
+        _ => Err(format!("{context}: invalid position '{value}'")),
+    }
+}
+
+fn validate_ui_color(context: &str, value: &str) -> Result<(), String> {
+    if valid_ui_color(value) {
+        Ok(())
+    } else {
+        Err(format!("{context}: invalid color '{value}'"))
+    }
+}
+
+fn validate_ui_color_opt(context: &str, value: &Option<String>) -> Result<(), String> {
+    if let Some(value) = value {
+        validate_ui_color(context, value)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_ui_percent(context: &str, value: u8) -> Result<(), String> {
+    if (10..=100).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{context}: percentage must be between 10 and 100 (got {value})"
+        ))
+    }
+}
+
+fn push_json_option(output: &mut String, value: &Option<String>) {
+    match value {
+        Some(value) => push_json_string(output, value),
+        None => output.push_str("null"),
+    }
+}
+
 /// Builder for a Lugide configuration snapshot.
 #[derive(Clone, Debug)]
 pub struct ConfigBuilder {
@@ -1493,6 +2351,7 @@ pub struct ConfigBuilder {
     window_options: LocalOptionsBuilder,
     mappings: Vec<MappingEntry>,
     statusline: StatuslineBuilder,
+    ui: UiBuilder,
     errors: Vec<ConfigError>,
 }
 
@@ -1514,6 +2373,7 @@ impl ConfigBuilder {
             window_options: LocalOptionsBuilder::default(),
             mappings: Vec::new(),
             statusline: StatuslineBuilder::default(),
+            ui: UiBuilder::default(),
             errors: Vec::new(),
         }
     }
@@ -1564,6 +2424,12 @@ impl ConfigBuilder {
     /// Access the built-in statusline customization builder.
     pub fn statusline(&mut self) -> &mut StatuslineBuilder {
         &mut self.statusline
+    }
+
+    /// Access the native UI component builders (key hints, cmdline, search,
+    /// notifications, popups, floating terminal).
+    pub fn ui(&mut self) -> &mut UiBuilder {
+        &mut self.ui
     }
 
     /// Add a recursive mapping for `mode`.
@@ -1667,6 +2533,9 @@ impl ConfigBuilder {
         if let Err(reason) = self.statusline.validate() {
             errors.push(ConfigError::InvalidStatusline(reason));
         }
+        if let Err(reason) = self.ui.validate() {
+            errors.push(ConfigError::InvalidUi(reason));
+        }
         errors
     }
 
@@ -1706,6 +2575,8 @@ impl ConfigBuilder {
         }
         output.push_str("],\"statusline\":");
         self.statusline.write_json(&mut output);
+        output.push_str(",\"ui\":");
+        self.ui.write_json(&mut output);
         output.push('}');
         output
     }
@@ -1817,9 +2688,11 @@ pub fn run(
 /// Common imports for configuration projects.
 pub mod prelude {
     pub use crate::{
-        api_version, run, Action, ConfigBuilder, ConfigError, Key, KeySequence,
-        LocalOptionsBuilder, Mode, OptionsBuilder, StatuslineBuilder, StatuslineComponent,
-        StatuslineCondition, StatuslineSection, CONFIG_API_VERSION, SUPPORTED_API_VERSION,
+        api_version, run, Action, CmdlineUiBuilder, ConfigBuilder, ConfigError, Key,
+        KeyHintsUiBuilder, KeySequence, LocalOptionsBuilder, Mode, NotificationsUiBuilder,
+        OptionsBuilder, PopupUiBuilder, SearchUiBuilder, StatuslineBuilder, StatuslineComponent,
+        StatuslineCondition, StatuslineSection, TerminalUiBuilder, UiBuilder, CONFIG_API_VERSION,
+        SUPPORTED_API_VERSION,
     };
 }
 
@@ -1842,6 +2715,9 @@ mod tests {
         assert!(snapshot.contains("\"showmatch\":true"));
         assert!(snapshot.contains("\"keyhint\":true"));
         assert!(snapshot.contains("\"statusline\":{\"enabled\":true"));
+        assert!(snapshot.contains("\"ui\":{\"keyhints\":{\"enabled\":true,\"transparent\":true"));
+        assert!(snapshot.contains("\"terminal\":{\"width_percent\":75,\"height_percent\":75"));
+        assert!(snapshot.contains("\"notifications\":{\"enabled\":true,\"position\":\"top_right\""));
         for id in ["mode", "filename", "filetype", "position", "progress"] {
             assert!(snapshot.contains(&format!("\"id\":\"{id}\"")));
         }
@@ -1886,6 +2762,82 @@ mod tests {
         let mut bad = ConfigBuilder::new();
         bad.statusline()
             .component(StatuslineComponent::new("missing"));
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn ui_builder_customizes_components_positions_styles_and_notifications() {
+        let mut builder = ConfigBuilder::new();
+        builder
+            .ui()
+            .keyhints()
+            .transparent(false)
+            .border("double")
+            .key_color("magenta")
+            .background("#202030")
+            .max_height(10);
+        builder
+            .ui()
+            .cmdline()
+            .position("center")
+            .width_percent(70)
+            .show_completion(false)
+            .completion_rows(4);
+        builder
+            .ui()
+            .search()
+            .position("top")
+            .show_count(false)
+            .incremental(false);
+        builder
+            .ui()
+            .notifications()
+            .position("bottom_left")
+            .max_visible(2)
+            .duration_ms(1200)
+            .error_duration_ms(0)
+            .persist_errors(false)
+            .dismiss_on_escape(false)
+            .spacing(0)
+            .width(36)
+            .level_colors("cyan", "green", "yellow", "red");
+        builder
+            .ui()
+            .popup()
+            .border("single")
+            .selection_colors("white", "magenta");
+        builder
+            .ui()
+            .terminal()
+            .width_percent(60)
+            .height_percent(65)
+            .min_width(40)
+            .min_height(10)
+            .border("double")
+            .transparent();
+        assert!(builder.validate().is_ok());
+        let snapshot = builder.snapshot_json();
+        assert!(snapshot.contains("\"transparent\":false"));
+        assert!(snapshot.contains("\"border\":\"double\""));
+        assert!(snapshot.contains("\"max_height\":10"));
+        assert!(snapshot.contains("\"position\":\"center\""));
+        assert!(snapshot.contains("\"show_completion\":false"));
+        assert!(snapshot.contains("\"incremental\":false"));
+        assert!(snapshot.contains("\"position\":\"bottom_left\""));
+        assert!(snapshot.contains("\"duration_ms\":1200"));
+        assert!(snapshot.contains("\"persist_errors\":false"));
+        assert!(snapshot.contains("\"selection_background\":\"magenta\""));
+        assert!(snapshot.contains("\"width_percent\":60"));
+        assert!(snapshot.contains("\"background\":null"));
+
+        let mut bad = ConfigBuilder::new();
+        bad.ui().keyhints().border("fancy");
+        assert!(bad.validate().is_err());
+        let mut bad = ConfigBuilder::new();
+        bad.ui().notifications().position("bad");
+        assert!(bad.validate().is_err());
+        let mut bad = ConfigBuilder::new();
+        bad.ui().cmdline().min_width(20).max_width(10);
         assert!(bad.validate().is_err());
     }
 

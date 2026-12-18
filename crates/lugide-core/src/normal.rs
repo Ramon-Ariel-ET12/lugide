@@ -1225,6 +1225,18 @@ impl Editor {
         self.cmdline = Some(CommandLine { kind, text, cursor });
         self.cmd_history_index = None;
         self.cmd_draft = String::new();
+        if matches!(
+            kind,
+            CmdlineKind::SearchForward | CmdlineKind::SearchBackward
+        ) {
+            self.cmdline_search_origin = Some(self.active_cursor());
+            self.cmdline_search_original_pattern = self.search.pattern.clone();
+            self.cmdline_search_original_suppressed = self.search.suppressed;
+        } else {
+            self.cmdline_search_origin = None;
+            self.cmdline_search_original_pattern = None;
+            self.cmdline_search_original_suppressed = false;
+        }
         self.set_mode(Mode::CommandLine);
     }
 

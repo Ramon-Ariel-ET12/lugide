@@ -43,7 +43,7 @@ unsaved changes; use `:q!` or save them first.
 |---|---|
 | `:Directory [path]` / `:Oil [path]` / `:dir` | Open or refresh an editable Oil-style directory buffer. Without a path, opens the current file's directory, current directory buffer, or cwd. `:Directory!` refreshes even with unsaved edits. |
 | `:DirectoryCopy <destination>` | Copy the entry under the cursor in a directory buffer to a destination relative to the directory (or absolute). Never overwrites; rejects unsafe symlink traversal. |
-| `:FindFiles` | Open native file fuzzy finder for the current working directory. |
+| `:FindFiles` | Open the native file fuzzy finder for the current working directory (also `<Leader>ff`; there is no separate `Find File` alias). |
 | `:FindBuffers` | Open finder for loaded non-terminal buffers. |
 | `:FindRecent` | Open finder for recent files. |
 | `:FindDirectories` | Open finder for directories under the current working directory. |
@@ -97,11 +97,13 @@ Macros use Normal `q{reg}`, `q`, `@{reg}`, `N@{reg}`, `@@`; see
 
 | Command | Description |
 |---|---|
-| `:messages` | Open bounded in-memory notification/message history with timestamps/severity. |
-| `:messages clear` | Clear message history and status row. |
+| `:messages` | Open bounded in-memory notification/message history in a centered scrollable panel with timestamps/severity; long lines wrap. |
+| `:messages clear` | Clear message history, visible notifications, and status row. |
 | `:Keymaps` / `:whichkey` / `:WhichKey` | Open a list of all active mappings with descriptions/RHS. |
 
-See [Keymap hints and messages](KEYMAP_HINTS.md).
+Notifications also appear as stacked native popups (info/success/warning/error)
+with configurable durations and dismissal; full text remains in history. See
+[Keymap hints and messages](KEYMAP_HINTS.md) and [Native UI](UI.md).
 
 ## Options
 
@@ -156,8 +158,8 @@ and scopes.
 
 | Command | Description |
 |---|---|
-| `:terminal [command]` | Open the centered floating PTY terminal (default instance). Default runs `$SHELL`; a command string is run with `$SHELL -c`. |
-| `:TerminalToggle` | Toggle the floating terminal panel (also bound to `Ctrl-\` in Normal and Terminal mode). Hiding preserves the running process. |
+| `:terminal [command]` | Open the centered 75% floating PTY terminal (default instance). Default runs `$SHELL`; a command string is run with `$SHELL -c`. |
+| `:TerminalToggle` | Toggle the floating terminal panel (also bound globally to `Ctrl-\` from Normal, Insert, Visual, operator-pending, Command-line, and Terminal modes). Hiding preserves the running process. |
 | `:TerminalClose` | Close the floating terminal panel and terminate its process separately from hiding. |
 | `:!command` | Run a shell command asynchronously. When finished, output, stderr, and exit status appear in a dismissible scrollable overlay. |
 | `:sh` | Suspend the editor UI, start an interactive `$SHELL`, and return when it exits. |
@@ -181,8 +183,9 @@ example `:LugideExampleWordCount`). Unknown names produce
 
 ## Status and error messages
 
-Errors and notifications appear in the bottom message row and are stored in
-`:messages` history, prefixed with Vim-style error codes where applicable
-(`E37`, `E354`, `E444`, `E486`, `E492`, `E518`, `E223`, ...). Press `Esc` to
-cancel an incomplete Normal-mode sequence; an invalid prefix does not leave the
-editor stuck.
+Errors and notifications appear as stacked native notifications (default
+top-right, errors persist until `Esc` dismisses them) and as a bottom-row
+summary, and are stored in `:messages` history with full multiline text and
+Vim-style error codes where applicable (`E37`, `E354`, `E444`, `E486`, `E492`,
+`E518`, `E223`, ...). Press `Esc` to cancel an incomplete sequence or dismiss
+visible notifications; an invalid prefix does not leave the editor stuck.

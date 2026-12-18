@@ -5,9 +5,9 @@ Lugide Help
 Lugide is a Rust-native modal text editor inspired by Neovim's documented behavior.
 A fresh installation is already configured: syntax highlighting, Tree-sitter
 folding, a lualine-style segmented statusline, a native fuzzy finder, editable
-directory buffers, macros, clipboard registers, notifications, a floating
-terminal, wrapping-aware movement, and a persistent full-width keymap guide
-work without any user configuration file.
+directory buffers, macros, clipboard registers, native UI popups/notifications,
+a floating terminal, wrapping-aware movement, and a persistent transparent
+full-width keymap guide work without any user configuration file.
 
 Modes
 -----
@@ -15,21 +15,25 @@ Modes
   Insert      i I a A o O, s S, c<motion>, R (Replace)
   Visual      v (char), V (line), Ctrl-V (block)
   Command     :  (Ex commands), / ? (search), or :!cmd (shell command)
-  Terminal    Ctrl-\\ or :terminal opens the floating terminal; Ctrl-\\ hides/reopens it
+  Terminal    Ctrl-\\ or :terminal opens the floating terminal; Ctrl-\\ toggles it globally
 
 Default leader and mappings (leader = Space; override in Rust config)
 --------------------------------------------------------------------
-  <Leader>ff  Find files           <Leader>fb  Find open buffers
-  <Leader>fr  Find recent files    <Leader>fd  Find directories
+  <Leader>ff  File fuzzy finder    <Leader>fb  Buffer fuzzy finder
+  <Leader>fr  Recent fuzzy finder  <Leader>fd  Directory fuzzy finder
   <Leader>e   Open directory buffer (current file's directory or cwd)
   <Leader>?   Show available keymaps
-  <Leader>w   Save file            <Leader>q   Quit window
+  <Leader>w   Save file
   <Leader>m   Message history
-  Ctrl-\\      Toggle floating terminal (works in Normal and Terminal mode)
-  Key hints: pressing a mapping prefix opens a full-width bottom panel from the
-  live registry. It stays visible until the mapping resolves, Esc cancels, or the
-  prefix is abandoned; there is no inactivity timeout. Exact mappings dispatch
-  immediately and take precedence over longer prefixes.
+  Ctrl-\\      Toggle floating terminal globally (Normal, Insert, Visual,
+              operator-pending, Command-line and Terminal modes)
+  No standalone Find File alias or redundant <Leader>q window mapping exists.
+  Key hints: any valid incomplete prefix opens a transparent full-width bottom
+  panel: mapping registry entries plus native Ctrl-W, g, z, operator-pending
+  text objects, Visual g, and Insert Ctrl-R. It stays visible until the mapping
+  resolves, Esc cancels, or the prefix is abandoned; there is no inactivity
+  timeout. Ordinary standalone keys with no continuation show no panel. Exact
+  mappings dispatch immediately and take precedence over longer prefixes.
 
 Normal-mode motions
 -------------------
@@ -109,12 +113,19 @@ Editable directory buffers (Oil-style)
   :DirectoryCopy <dest> copies the selected entry without overwriting. Paths
   cannot escape the directory or traverse unsafe symlinks.
 
-Messages and notifications
---------------------------
-  :messages        open in-memory message history (errors, warnings, info)
-  :messages clear  clear history
-  History is bounded (500 entries), coalesces repeated identical messages and
-  evicts older non-error entries before errors.
+Native UI, messages and notifications
+-------------------------------------
+  :  command popup with suggestions (Tab/Shift-Tab completion, long input scrolls)
+  / ?  search popup with live count; incremental preview; Esc restores prior state
+  Notifications stack by level (info/success/warn/error), expire after a
+  configurable duration; errors persist until Esc dismisses them or history is
+  cleared. Full text is retained even if a notification is visually truncated.
+  :messages        open full wrapped history in a scrollable centered panel
+  :messages clear  clear history, visible notifications and status row
+  History is bounded (500 entries), preserves multiline text, coalesces repeated
+  identical messages and evicts older non-error entries before errors.
+  Customize with config.ui() (keyhints, cmdline, search, notifications, popup,
+  terminal). See docs/UI.md.
 
 Statusline
 ----------
@@ -127,7 +138,9 @@ Statusline
 
 Terminal and shell
 ------------------
-  Ctrl-\\ / :terminal [command]  toggle/open centered floating terminal panel
+  Ctrl-\\ / :terminal [command]  toggle/open centered 75% floating terminal panel
+  Ctrl-\\ globally               works from every editor mode; intercepted in
+                                 Terminal mode before forwarding to the shell
   Ctrl-\\ in panel               hide panel (process stays alive)
   Ctrl-\\ again                   reopen same instance/process; restarts if exited
   :TerminalClose                  close floating terminal and terminate process

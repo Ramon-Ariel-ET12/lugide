@@ -413,6 +413,394 @@ impl StatuslineConfig {
     }
 }
 
+/// Border styles accepted by native UI components.
+pub const UI_BORDER_STYLES: &[&str] = &["rounded", "single", "double", "none"];
+
+/// Anchor positions accepted by popups and notifications.
+pub const UI_POSITIONS: &[&str] = &[
+    "center",
+    "top",
+    "bottom",
+    "top_left",
+    "top_right",
+    "bottom_left",
+    "bottom_right",
+];
+
+fn validate_ui_border(context: &str, value: &str) -> Result<(), String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if UI_BORDER_STYLES.contains(&normalized.as_str()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{context}: invalid border style '{value}' (expected rounded, single, double, or none)"
+        ))
+    }
+}
+
+fn validate_ui_position(context: &str, value: &str) -> Result<(), String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if UI_POSITIONS.contains(&normalized.as_str()) {
+        Ok(())
+    } else {
+        Err(format!("{context}: invalid position '{value}'"))
+    }
+}
+
+fn validate_ui_color(context: &str, value: &str) -> Result<(), String> {
+    if StatuslineColor::parse(value).is_some() {
+        Ok(())
+    } else {
+        Err(format!("{context}: invalid color '{value}'"))
+    }
+}
+
+fn validate_ui_background(context: &str, value: &Option<String>) -> Result<(), String> {
+    if let Some(value) = value {
+        validate_ui_color(context, value)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_ui_percent(context: &str, value: u8, min: u8) -> Result<(), String> {
+    if (min..=100).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{context}: percentage must be between {min} and 100 (got {value})"
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeyHintsUiConfig {
+    pub enabled: bool,
+    /// Keep the hint panel transparent over the terminal background.
+    pub transparent: bool,
+    pub border: String,
+    pub border_color: String,
+    pub key_color: String,
+    pub desc_color: String,
+    pub group_color: String,
+    pub background: Option<String>,
+    pub max_height: usize,
+}
+
+impl Default for KeyHintsUiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            transparent: true,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            key_color: "yellow".to_string(),
+            desc_color: "reset".to_string(),
+            group_color: "magenta".to_string(),
+            background: None,
+            max_height: 16,
+        }
+    }
+}
+
+impl KeyHintsUiConfig {
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_border("key hints", &self.border)?;
+        validate_ui_color("key hints border_color", &self.border_color)?;
+        validate_ui_color("key hints key_color", &self.key_color)?;
+        validate_ui_color("key hints desc_color", &self.desc_color)?;
+        validate_ui_color("key hints group_color", &self.group_color)?;
+        validate_ui_background("key hints background", &self.background)?;
+        if !(3..=40).contains(&self.max_height) {
+            return Err(format!(
+                "key hints max_height must be between 3 and 40 (got {})",
+                self.max_height
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CmdlineUiConfig {
+    pub enabled: bool,
+    pub position: String,
+    pub width_percent: u8,
+    pub min_width: u16,
+    pub max_width: u16,
+    pub border: String,
+    pub border_color: String,
+    pub title_color: String,
+    pub background: Option<String>,
+    pub show_completion: bool,
+    pub completion_rows: usize,
+}
+
+impl Default for CmdlineUiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: "bottom".to_string(),
+            width_percent: 80,
+            min_width: 24,
+            max_width: 120,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            background: None,
+            show_completion: true,
+            completion_rows: 6,
+        }
+    }
+}
+
+impl CmdlineUiConfig {
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_position("command-line", &self.position)?;
+        validate_ui_percent("command-line width_percent", self.width_percent, 10)?;
+        validate_ui_border("command-line", &self.border)?;
+        validate_ui_color("command-line border_color", &self.border_color)?;
+        validate_ui_color("command-line title_color", &self.title_color)?;
+        validate_ui_background("command-line background", &self.background)?;
+        if self.min_width < 8 || self.max_width < self.min_width {
+            return Err(
+                "command-line min_width/max_width are invalid (expected 8 <= min_width <= max_width)"
+                    .into(),
+            );
+        }
+        if !(1..=20).contains(&self.completion_rows) {
+            return Err("command-line completion_rows must be between 1 and 20".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchUiConfig {
+    pub enabled: bool,
+    pub position: String,
+    pub width_percent: u8,
+    pub min_width: u16,
+    pub max_width: u16,
+    pub border: String,
+    pub border_color: String,
+    pub title_color: String,
+    pub background: Option<String>,
+    pub show_count: bool,
+    pub incremental: bool,
+}
+
+impl Default for SearchUiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: "bottom".to_string(),
+            width_percent: 80,
+            min_width: 24,
+            max_width: 120,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            background: None,
+            show_count: true,
+            incremental: true,
+        }
+    }
+}
+
+impl SearchUiConfig {
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_position("search", &self.position)?;
+        validate_ui_percent("search width_percent", self.width_percent, 10)?;
+        validate_ui_border("search", &self.border)?;
+        validate_ui_color("search border_color", &self.border_color)?;
+        validate_ui_color("search title_color", &self.title_color)?;
+        validate_ui_background("search background", &self.background)?;
+        if self.min_width < 8 || self.max_width < self.min_width {
+            return Err(
+                "search min_width/max_width are invalid (expected 8 <= min_width <= max_width)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsUiConfig {
+    pub enabled: bool,
+    pub position: String,
+    pub max_visible: usize,
+    pub duration_ms: u64,
+    pub error_duration_ms: u64,
+    pub persist_errors: bool,
+    pub dismiss_on_escape: bool,
+    pub spacing: usize,
+    pub width: u16,
+    pub border: String,
+    pub border_color: String,
+    pub info_color: String,
+    pub success_color: String,
+    pub warning_color: String,
+    pub error_color: String,
+    pub background: Option<String>,
+}
+
+impl Default for NotificationsUiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: "top_right".to_string(),
+            max_visible: 5,
+            duration_ms: 4000,
+            error_duration_ms: 8000,
+            persist_errors: true,
+            dismiss_on_escape: true,
+            spacing: 1,
+            width: 44,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            info_color: "cyan".to_string(),
+            success_color: "green".to_string(),
+            warning_color: "yellow".to_string(),
+            error_color: "red".to_string(),
+            background: None,
+        }
+    }
+}
+
+impl NotificationsUiConfig {
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_position("notifications", &self.position)?;
+        validate_ui_border("notifications", &self.border)?;
+        validate_ui_color("notifications border_color", &self.border_color)?;
+        validate_ui_color("notifications info_color", &self.info_color)?;
+        validate_ui_color("notifications success_color", &self.success_color)?;
+        validate_ui_color("notifications warning_color", &self.warning_color)?;
+        validate_ui_color("notifications error_color", &self.error_color)?;
+        validate_ui_background("notifications background", &self.background)?;
+        if !(1..=10).contains(&self.max_visible) {
+            return Err("notifications max_visible must be between 1 and 10".into());
+        }
+        if self.duration_ms > 60_000 || self.error_duration_ms > 60_000 {
+            return Err("notifications durations must not exceed 60000 ms".into());
+        }
+        if self.spacing > 4 {
+            return Err("notifications spacing must be between 0 and 4".into());
+        }
+        if !(16..=120).contains(&self.width) {
+            return Err("notifications width must be between 16 and 120".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PopupUiConfig {
+    pub border: String,
+    pub border_color: String,
+    pub title_color: String,
+    pub selection_background: String,
+    pub selection_foreground: String,
+    pub background: Option<String>,
+}
+
+impl Default for PopupUiConfig {
+    fn default() -> Self {
+        Self {
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            selection_background: "blue".to_string(),
+            selection_foreground: "black".to_string(),
+            background: None,
+        }
+    }
+}
+
+impl PopupUiConfig {
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_border("popup", &self.border)?;
+        validate_ui_color("popup border_color", &self.border_color)?;
+        validate_ui_color("popup title_color", &self.title_color)?;
+        validate_ui_color("popup selection_background", &self.selection_background)?;
+        validate_ui_color("popup selection_foreground", &self.selection_foreground)?;
+        validate_ui_background("popup background", &self.background)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalUiConfig {
+    pub width_percent: u8,
+    pub height_percent: u8,
+    pub min_width: u16,
+    pub min_height: u16,
+    pub border: String,
+    pub border_color: String,
+    pub title_color: String,
+    pub background: Option<String>,
+}
+
+impl Default for TerminalUiConfig {
+    fn default() -> Self {
+        Self {
+            width_percent: 75,
+            height_percent: 75,
+            min_width: 32,
+            min_height: 8,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            background: Some("#11131e".to_string()),
+        }
+    }
+}
+
+impl TerminalUiConfig {
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_percent("terminal width_percent", self.width_percent, 10)?;
+        validate_ui_percent("terminal height_percent", self.height_percent, 10)?;
+        if self.min_width < 8 || self.min_height < 4 {
+            return Err("terminal min_width/min_height are too small (min 8x4)".into());
+        }
+        validate_ui_border("terminal", &self.border)?;
+        validate_ui_color("terminal border_color", &self.border_color)?;
+        validate_ui_color("terminal title_color", &self.title_color)?;
+        validate_ui_background("terminal background", &self.background)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    pub keyhints: KeyHintsUiConfig,
+    pub cmdline: CmdlineUiConfig,
+    pub search: SearchUiConfig,
+    pub notifications: NotificationsUiConfig,
+    pub popup: PopupUiConfig,
+    pub terminal: TerminalUiConfig,
+}
+
+impl UiConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        self.keyhints.validate()?;
+        self.cmdline.validate()?;
+        self.search.validate()?;
+        self.notifications.validate()?;
+        self.popup.validate()?;
+        self.terminal.validate()?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
@@ -831,6 +1219,7 @@ pub struct Config {
     pub buffer_options: OptionsOverrides,
     pub window_options: OptionsOverrides,
     pub statusline: StatuslineConfig,
+    pub ui: UiConfig,
 }
 
 impl Default for Config {
@@ -844,6 +1233,7 @@ impl Default for Config {
             buffer_options: OptionsOverrides::default(),
             window_options: OptionsOverrides::default(),
             statusline: StatuslineConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -1053,6 +1443,8 @@ struct ConfigSnapshot {
     mappings: Vec<SnapshotMapping>,
     #[serde(default)]
     statusline: StatuslineConfig,
+    #[serde(default)]
+    ui: UiConfig,
 }
 
 fn snapshot_into_config(snapshot: ConfigSnapshot) -> Result<Config, String> {
@@ -1070,6 +1462,10 @@ fn snapshot_into_config(snapshot: ConfigSnapshot) -> Result<Config, String> {
         .statusline
         .validate()
         .map_err(|reason| format!("statusline: {reason}"))?;
+    snapshot
+        .ui
+        .validate()
+        .map_err(|reason| format!("ui: {reason}"))?;
 
     let leader = snapshot.leader;
     if leader.is_empty() {
@@ -1117,6 +1513,7 @@ fn snapshot_into_config(snapshot: ConfigSnapshot) -> Result<Config, String> {
         buffer_options: snapshot.buffer_options,
         window_options: snapshot.window_options,
         statusline: snapshot.statusline,
+        ui: snapshot.ui,
     })
 }
 
@@ -1281,6 +1678,95 @@ mod tests {
             .components
             .iter()
             .any(|component| component.id == "mode"));
+        assert!(config.ui.keyhints.transparent);
+        assert_eq!(config.ui.terminal.width_percent, 75);
+        assert_eq!(config.ui.terminal.height_percent, 75);
+    }
+
+    #[test]
+    fn default_ui_config_is_complete_and_validates_overrides() {
+        let ui = UiConfig::default();
+        assert!(ui.validate().is_ok());
+        assert!(ui.keyhints.enabled && ui.keyhints.transparent);
+        assert_eq!(ui.keyhints.border, "rounded");
+        assert!(ui.cmdline.enabled && ui.cmdline.show_completion);
+        assert_eq!(ui.cmdline.position, "bottom");
+        assert!(ui.search.enabled && ui.search.show_count && ui.search.incremental);
+        assert!(ui.notifications.enabled);
+        assert_eq!(ui.notifications.position, "top_right");
+        assert!(ui.notifications.persist_errors && ui.notifications.dismiss_on_escape);
+        assert_eq!(ui.terminal.width_percent, 75);
+        assert_eq!(ui.terminal.height_percent, 75);
+
+        let mut custom = ui.clone();
+        custom.keyhints.transparent = false;
+        custom.keyhints.background = Some("#202030".to_string());
+        custom.cmdline.position = "center".to_string();
+        custom.search.position = "top".to_string();
+        custom.notifications.position = "bottom_left".to_string();
+        custom.notifications.duration_ms = 0;
+        custom.terminal.width_percent = 60;
+        assert!(custom.validate().is_ok());
+
+        let mut bad = ui.clone();
+        bad.keyhints.border = "fancy".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = ui.clone();
+        bad.cmdline.position = "nowhere".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = ui.clone();
+        bad.notifications.error_color = "not-a-color".to_string();
+        assert!(bad.validate().is_err());
+        let mut bad = ui.clone();
+        bad.terminal.width_percent = 5;
+        assert!(bad.validate().is_err());
+        let mut bad = ui.clone();
+        bad.cmdline.min_width = 10;
+        bad.cmdline.max_width = 8;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn snapshot_parses_ui_overrides_and_legacy_defaults() {
+        let json = r##"{
+            "api_version":1,
+            "leader":"<Space>",
+            "timeoutlen":1000,
+            "extensions_dir":null,
+            "options":{
+                "number":true,"relativenumber":true,"ignorecase":true,"smartcase":true,
+                "hlsearch":true,"wrapscan":true,"wrap":true,"tabstop":4,"shiftwidth":4,
+                "expandtab":true,"autoindent":true,"scrolloff":3,"showmode":true,"ruler":true,
+                "syntax":true,"foldenable":true,"showmatch":true,"keyhint":true
+            },
+            "buffer_options":{},
+            "window_options":{},
+            "mappings":[],
+            "ui":{
+                "keyhints":{"enabled":true,"transparent":true,"border":"double","border_color":"magenta","key_color":"yellow","desc_color":"white","group_color":"cyan","background":null,"max_height":12},
+                "cmdline":{"enabled":true,"position":"center","width_percent":70,"min_width":20,"max_width":90,"border":"single","border_color":"cyan","title_color":"yellow","background":null,"show_completion":false,"completion_rows":4},
+                "search":{"enabled":true,"position":"top","width_percent":60,"min_width":20,"max_width":90,"border":"rounded","border_color":"cyan","title_color":"yellow","background":null,"show_count":true,"incremental":false},
+                "notifications":{"enabled":true,"position":"bottom_right","max_visible":3,"duration_ms":1500,"error_duration_ms":3000,"persist_errors":false,"dismiss_on_escape":false,"spacing":0,"width":40,"border":"rounded","border_color":"cyan","info_color":"cyan","success_color":"green","warning_color":"yellow","error_color":"red","background":null},
+                "popup":{"border":"single","border_color":"cyan","title_color":"yellow","selection_background":"blue","selection_foreground":"black","background":null},
+                "terminal":{"width_percent":75,"height_percent":75,"min_width":32,"min_height":8,"border":"rounded","border_color":"cyan","title_color":"yellow","background":"#11131e"}
+            }
+        }"##;
+        let config = parse_snapshot_bytes(json.as_bytes()).expect("ui snapshot");
+        assert_eq!(config.ui.keyhints.border, "double");
+        assert_eq!(config.ui.keyhints.max_height, 12);
+        assert_eq!(config.ui.cmdline.position, "center");
+        assert!(!config.ui.cmdline.show_completion);
+        assert_eq!(config.ui.search.position, "top");
+        assert!(!config.ui.search.incremental);
+        assert!(!config.ui.notifications.persist_errors);
+        assert_eq!(config.ui.notifications.duration_ms, 1500);
+        assert_eq!(config.ui.notifications.position, "bottom_right");
+        assert_eq!(config.ui.popup.border, "single");
+        assert_eq!(config.ui.terminal.width_percent, 75);
+
+        // Invalid UI fields were already covered above; snapshots reject them too.
+        let bad = json.replace("\"position\":\"center\"", "\"position\":\"bad\"");
+        assert!(parse_snapshot_bytes(bad.as_bytes()).is_err());
     }
 
     #[test]

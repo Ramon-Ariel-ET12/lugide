@@ -18,6 +18,7 @@ mod messages;
 mod motions;
 mod multicursor;
 mod normal;
+mod notifications;
 mod registers;
 mod search_state;
 mod statusline;
@@ -32,6 +33,7 @@ pub use floating_terminal::{
     DEFAULT_FLOATING_TERMINAL_INSTANCE,
 };
 pub use messages::{MessageEntry, MessageHistory};
+pub use notifications::{Notification, NotificationCenter};
 pub use statusline::{StatuslineBufferKind, StatuslineModel};
 pub use window::Window;
 
@@ -139,9 +141,18 @@ impl CommandLine {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchFeedback {
+    pub query: String,
+    pub forward: bool,
+    pub matches: Option<usize>,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageLevel {
     Info,
+    Success,
     Warning,
     Error,
 }

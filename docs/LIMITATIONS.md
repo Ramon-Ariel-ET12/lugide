@@ -114,30 +114,52 @@ limitations of the current milestone.
 
 ## UI, notifications, wrapping
 
-- UI is terminal-only: default lualine-style segmented statusline, line-number
-  gutter, command/message row, search/visual/syntax/bracket/match highlights,
-  full-width bottom keymap panel, floating terminal, and popup overlays for
-  finder/help/messages/shell/build output. Statusline components can be
-  customized in Rust configuration (order/sections/colors/separators/conditions
-  /custom literal components), but there are no `statusline` expressions or
-  arbitrary custom Lua/Vimscript components, and no Git/LSP/diagnostic data or
-  full theme system beyond ANSI/config colors.
+- UI is terminal-only and uses a shared native component/layout layer for
+  command/search popups, completion suggestions, stacked notifications,
+  messages/history, confirmation dialogs, picker lists, key hints, and the
+  floating terminal (see [Native UI](UI.md)). Defaults are complete without
+  configuration and can be customized through `config.ui()`.
+- The UI style is not a full Noice/Nui clone: there are no Lua/Vimscript
+  expressions or arbitrary filter/route/component trees, no animation
+  framework, no mouse dismissal for notifications/popups, and no external
+  statusline/LSP/Git providers. Notification stacks show at most 8 wrapped lines
+  per entry with a `+N more lines (see :messages)` indicator; full text is always
+  retained in history. Transparent components rely on the host terminal
+  background; `#rrggbb` colors require true-color host support.
 - Wrapping-aware movement covers Normal/Visual `j`/`k`/arrows, `gj`/`gk`,
   `Ctrl-D`/`Ctrl-U`, PageUp/PageDown, and Insert arrow keys. `H`/`M`/`L` and
   half-page scrolling still use logical lines for viewport positioning where
   wrapped folds are collapsed. Smooth scrolling animations are not implemented.
-- Which-key hints are a full-width bottom panel showing next-key groups and
-  descriptions from the real registry. They never hide on an inactivity timer;
-  exact mappings dispatch immediately (deterministic over longer prefixes),
-  non-exact prefixes wait indefinitely until completion or `Esc`. Custom
-  arbitrary grouping trees and `<expr>` conditions are not supported. The legacy
+- Which-key hints are a transparent full-width bottom panel showing next-key
+  groups and descriptions from the real registry plus curated native prefixes
+  (`Ctrl-W`, `g`, `z`, operator-pending/text objects, Visual `g`, Insert
+  `Ctrl-R`). They never hide on an inactivity timer; exact mappings dispatch
+  immediately (deterministic over longer prefixes), non-exact prefixes wait
+  indefinitely until completion or `Esc`. Custom arbitrary grouping trees and
+  `<expr>` conditions are not supported; parameter-taking prompts (`f`, `r`,
+  registers, macros) show a compact `<char>`/register-group hint rather than
+  every possible character. The legacy
   `timeoutlen` field is accepted for snapshot compatibility but does not flush
   pending prefixes.
 - Message history is in-memory (500 entries), coalesces consecutive identical
-  messages, and is not persisted. The status row shows the latest message;
-  history preserves earlier errors.
+  messages, preserves multiline text, and is not persisted. Stacked
+  notifications default to 4 s for non-errors; errors persist until dismissed
+  with `Esc` or history is cleared. The status row shows the latest summary;
+  full and older messages remain accessible via notifications and `:messages`.
+- Search preview while typing is incremental by default; disabling
+  `config.ui().search().incremental(false)` waits until `Enter`. Command
+  completion covers the first command token, not path/argument completion.
 - Word wrapping uses grapheme/Unicode width; combining-mark cursor placement is
   approximate because the buffer model indexes Unicode scalar values.
+
+## Mapping design
+
+- The standalone `Find File` command/mapping is not present; the requested
+  native file fuzzy finder is `:FindFiles` / `<Leader>ff` only. Leader `<Leader>q`
+  was removed because native `Ctrl-W c`/`q` already manage windows; no leader
+  mappings duplicate native window commands.
+- Native mappings remain primary; leader mappings only cover useful workflows
+  (fuzzy finders, directory buffer, keymaps, save, messages).
 
 ## Configuration
 
@@ -151,21 +173,23 @@ limitations of the current milestone.
   thread itself cannot be cancelled mid-compile on quit and may outlive exit
   until timeout.
 - Options are limited to the 18 documented options plus leader, timeout,
-  extensions_dir, mappings, statusline customization, and buffer/window local
-  defaults. Runtime `:setlocal` overrides clear when a new configuration is
-  applied. Rebuilding replaces runtime `:map` customizations with project
-  mapping plus active extension registrations.
+  extensions_dir, mappings, statusline customization, UI/notification/popup/
+  terminal configuration via `config.ui()`, and buffer/window local defaults.
+  Runtime `:setlocal` overrides clear when a new configuration is applied.
+  Rebuilding replaces runtime `:map` customizations with project mapping plus
+  active extension registrations.
 - Configuration errors are reported in the message row and build overlay with
   the previous config preserved.
 
 ## Terminal and graphics
 
-- The built-in terminal layout is a centered floating panel toggled by
-  `Ctrl-\`; horizontal/vertical terminal splits and numbered terminal mappings
-  are not built in (the instance manager is designed for future Rust config).
-  Only one default instance is created by default; multiple sessions up to 16
-  remain supported by the lower-level terminal manager. Floating panel geometry
-  degrades safely on very small terminals (no panel below 12x5 usable area).
+- The built-in terminal layout is a centered floating panel toggled globally
+  by `Ctrl-\`; horizontal/vertical terminal splits and numbered terminal
+  mappings are not built in (the instance manager is designed for future Rust
+  config). Only one default instance is created by default; multiple sessions
+  up to 16 remain supported by the lower-level terminal manager. The panel
+  defaults to 75% width/height with configurable percentages/minimums and
+  degrades safely on very small terminals (no panel below 8x4 available).
 - Terminal emulation uses `vt100` (VT/xterm core, scrollback, alternate screen,
   colors, cursor state), not a full libghostty frontend. Advanced sequences,
   mouse reporting, and OSC requests beyond title/graphics/query responses are

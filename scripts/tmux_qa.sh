@@ -570,7 +570,7 @@ fi
 # ---------------------------------------------------------------------------
 send_lit " "
 if wait_screen_all 800 "NORMAL · prefix <Space>" "next keys" "+find" "Open directory buffer" \
-    "Message history" "Quit window" "Save file" "Show available keymaps"; then
+    "Message history" "Save file" "Show available keymaps"; then
     top_line="$(screen | grep -m1 '^╭' || true)"
     width_ok=0
     if [ -n "$top_line" ] && [ "${#top_line}" -eq 140 ] && [ "${top_line: -1}" = "╮" ]; then
@@ -580,9 +580,9 @@ if wait_screen_all 800 "NORMAL · prefix <Space>" "next keys" "+find" "Open dire
     sleep 1.4
     if [ "$width_ok" = "1" ] && wait_screen_all 500 "NORMAL · prefix <Space>" "+find" "Esc cancels"; then
         send_lit "f"
-        if wait_screen_all 500 "NORMAL · prefix <Space>f" "Find files" "Find open buffers" "Find recent files" "Find directories"; then
+        if wait_screen_all 500 "NORMAL · prefix <Space>f" "Find files with fuzzy finder" "Find buffers with fuzzy finder" "Find recent files with fuzzy finder" "Find directories with fuzzy finder"; then
             sleep 1.4
-            if wait_screen_all 500 "NORMAL · prefix <Space>f" "Find files"; then
+            if wait_screen_all 500 "NORMAL · prefix <Space>f" "Find files with fuzzy finder"; then
                 # Continue the mapping after the pause: executes the real action.
                 send_lit "f"
                 if wait_screen_all 2500 "Find files" "> "; then
@@ -643,9 +643,121 @@ else
     fail "keyhint_resize_layout" "panel did not open for resize test"
 fi
 
+# Native prefixes (not custom mappings) must trigger the same registry-driven
+# bottom panel: Ctrl-w, g, z; standalone keys show nothing.
+send_key C-w
+if wait_screen_all 1000 "NORMAL · prefix <C-w>" "Next window" "Previous window" "Split vertically" "Close window"; then
+    sleep 1.2
+    if wait_screen_all 500 "NORMAL · prefix <C-w>" "Next window"; then
+        send_lit "s"
+        if wait_count_ge "main.rs" 2 2500; then
+            ex_cmd "only"
+            wait_count_ge "main.rs" 1 2500 || true
+            pass "keyhints_native_ctrl_w" "Ctrl-w displayed native window continuations through >1s idle and continued into a real split"
+        else
+            fail "keyhints_native_ctrl_w" "continuing Ctrl-w s did not split a window"
+        fi
+    else
+        fail "keyhints_native_ctrl_w" "Ctrl-w hints disappeared after idle"
+    fi
+else
+    fail "keyhints_native_ctrl_w" "Ctrl-w did not show native window-management hints"
+    send_key Escape
+fi
+
+send_lit "g"
+if wait_screen_all 1000 "NORMAL · prefix g" "Go to first line" "Join lines" "Move down visual row"; then
+    sleep 1.2
+    if wait_screen_all 500 "NORMAL · prefix g" "Go to first line"; then
+        send_key Escape
+        if wait_screen_absent "prefix g" 1500; then
+            pass "keyhints_native_g" "g displayed native continuations, persisted through idle, and cancelled with Esc"
+        else
+            fail "keyhints_native_g" "g hints did not disappear after Esc"
+        fi
+    else
+        fail "keyhints_native_g" "g hints disappeared after idle"
+        send_key Escape
+    fi
+else
+    fail "keyhints_native_g" "g did not show native continuations"
+    send_key Escape
+fi
+
+send_lit "z"
+if wait_screen_all 1000 "NORMAL · prefix z" "Center cursor" "Toggle fold" "Open all folds"; then
+    send_key Escape
+    if wait_screen_absent "prefix z" 1500; then
+        pass "keyhints_native_z" "z displayed fold/viewport continuations and cancelled with Esc"
+    else
+        fail "keyhints_native_z" "z hints did not disappear after Esc"
+    fi
+else
+    fail "keyhints_native_z" "z did not show native continuations"
+    send_key Escape
+fi
+
+send_lit "h"
+sleep 0.2
+if screen | grep -q "prefix "; then
+    fail "keyhints_standalone_hidden" "an ordinary standalone key showed the hint panel"
+else
+    pass "keyhints_standalone_hidden" "ordinary standalone key with no continuation showed no hint panel"
+fi
+
+# Native operator-pending and visual prefixes also discover continuations.
+send_lit "d"
+if wait_screen_all 1000 "NORMAL · prefix d" "Delete line" "Inside text object" "Around text object"; then
+    send_key Escape
+    if wait_screen_absent "prefix d" 1500; then
+        pass "keyhints_native_operator_pending" "operator-pending d displayed motion/text-object continuations and cancelled with Esc"
+    else
+        fail "keyhints_native_operator_pending" "operator-pending hints did not cancel"
+    fi
+else
+    fail "keyhints_native_operator_pending" "operator-pending d did not show native continuation hints"
+    send_key Escape
+fi
+send_lit "v"
+send_lit "g"
+if wait_screen_all 1000 "VISUAL · prefix g" "Go to first line"; then
+    send_key Escape
+    if wait_screen_absent "prefix g" 1500; then
+        send_key Escape
+        if wait_screen_all 1500 "NORMAL"; then
+            pass "keyhints_native_visual_prefix" "Visual-mode g displayed its continuation and cleared cleanly with Esc"
+        else
+            fail "keyhints_native_visual_prefix" "visual mode did not exit cleanly"
+        fi
+    else
+        fail "keyhints_native_visual_prefix" "visual g hints did not disappear"
+        send_key Escape
+    fi
+else
+    fail "keyhints_native_visual_prefix" "visual-mode g did not show hints"
+    send_key Escape
+    send_key Escape
+fi
+
+# Default keyhints must not paint an opaque background (foreground only).
+send_lit " "
+if wait_screen_all 800 "NORMAL · prefix <Space>" "Save file"; then
+    colored_panel="$(colored_screen | tail -n 4)"
+    if printf '%s' "$colored_panel" | grep -q $'\x1b\\[48' || printf '%s' "$colored_panel" | grep -q $'\x1b\\[4[0-7]'; then
+        fail "keyhints_transparent_background" "keyhint panel used an explicit background color"
+    else
+        pass "keyhints_transparent_background" "keyhint panel rendered foreground-only over the editor background (no background SGR)"
+    fi
+    send_key Escape
+    wait_screen_absent "prefix " 1500 || true
+else
+    fail "keyhints_transparent_background" "could not open keyhint panel for transparency check"
+    send_key Escape
+fi
+
 leader "?"
-if wait_screen_all 2500 "Keymaps" "Mode" "<Space>ff" "Find files" "<Space>fb" \
-    "Find open buffers" "<Space>e" "Open directory buffer"; then
+if wait_screen_all 2500 "Keymaps" "Mode" "<Space>ff" "Find files with fuzzy finder" "<Space>fb" \
+    "Find buffers with fuzzy finder" "<Space>e" "Open directory buffer"; then
     send_key Escape
     if wait_screen_absent "Find open buffers" 1500; then
         pass "keymaps_overlay" "<Leader>? shows registry mappings; Esc closes"
@@ -1338,32 +1450,108 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Splits, leader q close window; buffers bnext/bprevious
+# Native UI: command/search popups, completion, notifications, prompts
+# ---------------------------------------------------------------------------
+send_lit ":mes"
+if wait_screen_all 2000 "Command" ":mes" "messages" "Tab complete"; then
+    send_key Tab
+    if wait_screen_all 1500 "Command" "messages"; then
+        # Resize while the popup is chain-open: it must reflow inside 70x20.
+        tmux -L "$SOCKET" resize-window -t "$SESSION" -x 70 -y 20 >/dev/null 2>&1 || true
+        narrow_prompt_ok=0
+        for _ in $(seq 1 60); do
+            narrow_prompt_size="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+            [ "$narrow_prompt_size" = "70x20" ] && break
+            sleep "$POLL_SLEEP"
+        done
+        if [ "$narrow_prompt_size" = "70x20" ] && wait_screen_all 2000 "Command" "Tab complete"; then
+            max_line_width="$(screen | awk '{ if (length($0) > m) m = length($0) } END { print m+0 }')"
+            [ "$max_line_width" -le 70 ] && narrow_prompt_ok=1
+        fi
+        tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+        sleep 0.3
+        send_key Escape
+        wait_screen_absent "Tab complete" 1500 || true
+        if [ "$narrow_prompt_ok" = "1" ] && wait_screen_all 2000 "NORMAL" "scratch.txt"; then
+            pass "command_popup_completion_and_resize" "command line popup showed completion/messages, Tab completed, and reflowed cleanly at 70x20"
+        else
+            fail "command_popup_completion_and_resize" "command popup did not resize/restore cleanly"
+        fi
+    else
+        fail "command_popup_completion_and_resize" "Tab did not apply command completion"
+        send_key Escape
+    fi
+else
+    fail "command_popup_completion_and_resize" "command popup with completion suggestions did not appear"
+    send_key Escape
+fi
+
+send_lit "/beta"
+send_key Enter
+wait_screen_all 1500 "/beta [2]" || true
+send_lit "/zzz"
+if wait_screen_all 2000 "Search · /" "/zzz" "No matches" "Enter search"; then
+    send_key Escape
+    if wait_screen_absent "Search · /" 1500 && wait_screen_all 1500 "NORMAL" "/beta [2]"; then
+        pass "search_popup_feedback_cancel" "search popup displayed query/count incrementally and Esc restored the prior search state"
+    else
+        fail "search_popup_feedback_cancel" "search popup did not cancel cleanly"
+    fi
+else
+    fail "search_popup_feedback_cancel" "search popup did not show live count feedback"
+    send_key Escape
+fi
+
+# Notifications: error level persists visually, Esc dismisses it, history keeps it.
+ex_cmd "messages clear"
+ex_cmd "notacommand"
+if wait_screen_all 2500 "ERROR" "E492: Not an editor command: notacommand"; then
+    send_key Escape
+    if wait_screen_absent "E492: Not an editor command: notacommand" 1500; then
+        ex_cmd "messages"
+        if wait_screen_all 2500 "Messages" "E492: Not an editor command: notacommand"; then
+            send_key Escape
+            wait_screen_absent "Messages" 1500 || true
+            pass "notifications_error_dismiss_and_history" "error notification stacked visibly; Esc dismissed it; :messages retained full error history"
+        else
+            fail "notifications_error_dismiss_and_history" "dismissed error was lost from message history"
+            send_key Escape
+        fi
+    else
+        fail "notifications_error_dismiss_and_history" "Esc did not dismiss visible notification/status"
+    fi
+else
+    fail "notifications_error_dismiss_and_history" "error notification was not displayed"
+fi
+
+# ---------------------------------------------------------------------------
+# Splits, native Ctrl-w close window; buffers bnext/bprevious
 # ---------------------------------------------------------------------------
 if wait_screen_all 2000 "alpha one"; then
     ex_cmd "vs"
     if wait_count_ge "scratch.txt" 2 2500; then
         ex_cmd "sp"
         if wait_count_ge "scratch.txt" 3 2500; then
-            leader "q"
+            send_key C-w
+            send_key q
             if wait_count_ge "scratch.txt" 2 2500; then
                 ex_cmd "only"
                 if wait_count_ge "scratch.txt" 1 2500; then
-                    pass "splits_and_leader_q" ":vs then :sp produced 2/3 windows; <Leader>q closed one; :only restored"
+                    pass "splits_and_ctrl_w_close" ":vs then :sp produced 2/3 windows; native Ctrl-w q closed one; :only restored"
                 else
-                    fail "splits_and_leader_q" ":only did not restore single window"
+                    fail "splits_and_ctrl_w_close" ":only did not restore single window"
                 fi
             else
-                fail "splits_and_leader_q" "<Leader>q did not close one split window"
+                fail "splits_and_ctrl_w_close" "Ctrl-w q did not close one split window"
             fi
         else
-            fail "splits_and_leader_q" ":sp did not create third window"
+            fail "splits_and_ctrl_w_close" ":sp did not create third window"
         fi
     else
-        fail "splits_and_leader_q" ":vs did not create second window"
+        fail "splits_and_ctrl_w_close" ":vs did not create second window"
     fi
 else
-    fail "splits_and_leader_q" "scratch not active before split test"
+    fail "splits_and_ctrl_w_close" "scratch not active before split test"
 fi
 
 ex_cmd "bnext"
@@ -1386,7 +1574,21 @@ toggle_float_term() { send_lit "$(printf '\034')"; sleep 0.35; }
 if wait_screen_all 2000 "alpha one"; then
     toggle_float_term
     if wait_screen_all 4000 "Terminal 1" "TERMINAL" "process stays alive"; then
-        pass "terminal_float_open_normal" "Ctrl-\\ in Normal mode opened centered floating terminal panel"
+        panel_line="$(screen | grep -m1 'Terminal 1' || true)"
+        panel_info="$(printf '%s\n' "$panel_line" | awk '{p=index($0,"╭"); print p-1, length($0)-(p-1)}')"
+        panel_x="${panel_info%% *}"
+        panel_w="${panel_info#* }"
+        panel_top="$(screen | grep -n 'Terminal 1' | head -n1 | cut -d: -f1)"
+        panel_bottom="$(screen | grep -n 'process stays alive' | head -n1 | cut -d: -f1)"
+        panel_h=0
+        if [ -n "$panel_top" ] && [ -n "$panel_bottom" ]; then
+            panel_h=$((panel_bottom - panel_top + 1))
+        fi
+        if [ "$panel_x" = "17" ] && [ "$panel_w" = "105" ] && [ "$panel_top" = "6" ] && [ "$panel_h" = "29" ]; then
+            pass "terminal_float_open_normal" "Ctrl-\\ opened the 75% centered floating panel (105x29 at x=17,y=5 on 140x40)"
+        else
+            fail "terminal_float_open_normal" "panel is not 75%/centered (x=$panel_x w=$panel_w top=$panel_top h=$panel_h)"
+        fi
         send_lit "export LU_FLOAT_MARK=alive; echo \$\$ > $QA_TMP/float_pid1"
         send_key Enter
         wait_file_exists "$QA_TMP/float_pid1" 3000 || true
@@ -1463,10 +1665,10 @@ if wait_screen_all 2000 "alpha one"; then
                 send_key Enter
                 wait_file_exists "$QA_TMP/float_size3" 3000 || true
                 size3="$(cat "$QA_TMP/float_size3" 2>/dev/null || true)"
-                if [ "$size1" = "24 96" ] && [ "$size2" = "13 61" ] && [ "$size3" = "24 96" ]; then
-                    pass "terminal_float_resize_geometry" "floating PTY geometry followed resize 140x40 -> 90x25 -> 140x40 ($size1 / $size2 / $size3)"
+                if [ "$size1" = "26 103" ] && [ "$size2" = "15 65" ] && [ "$size3" = "26 103" ]; then
+                    pass "terminal_float_resize_geometry" "75% floating PTY geometry followed resize 140x40 -> 90x25 -> 140x40 ($size1 / $size2 / $size3)"
                 else
-                    fail "terminal_float_resize_geometry" "unexpected stty sizes: '$size1' '$size2' '$size3' (expected 24 96 / 13 61 / 24 96)"
+                    fail "terminal_float_resize_geometry" "unexpected stty sizes: '$size1' '$size2' '$size3' (expected 26 103 / 15 65 / 26 103)"
                 fi
                 # Process exit is distinct from hiding: exited panel remains,
                 # Ctrl-\ hides, reopening restarts with a new pid.
@@ -1550,6 +1752,78 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Global terminal toggle from every editor mode + Terminal-mode interception
+# ---------------------------------------------------------------------------
+check_terminal_toggle_from_mode() {
+    local name="$1" mode_label="$2" enter_keys="$3" expect_screen="$4"
+    if ! wait_screen_all 2000 "alpha one"; then
+        fail "$name" "scratch buffer not active before mode toggle"
+        return
+    fi
+    send_lit "$enter_keys"
+    sleep 0.15
+    if [ -n "$expect_screen" ] && ! wait_screen_all 1500 "$expect_screen"; then
+        fail "$name" "mode precondition '$expect_screen' not reached"
+        send_key Escape
+        return
+    fi
+    toggle_float_term
+    if wait_screen_all 2500 "Terminal 1" "process stays alive"; then
+        toggle_float_term
+        if wait_screen_absent "process stays alive" 2000 && wait_screen_all 2000 "NORMAL"; then
+            pass "$name" "Ctrl-\\ toggled the floating terminal from $mode_label mode and returned to Normal"
+        else
+            fail "$name" "Ctrl-\\ did not hide panel / return Normal cleanly"
+        fi
+    else
+        fail "$name" "Ctrl-\\ did not open the floating terminal from mode"
+        send_key Escape
+    fi
+}
+
+check_terminal_toggle_from_mode terminal_toggle_insert_mode Insert "i" "INSERT"
+check_terminal_toggle_from_mode terminal_toggle_visual_mode Visual "v" "VISUAL"
+check_terminal_toggle_from_mode terminal_toggle_operator_pending_mode Operator-pending "d" ""
+check_terminal_toggle_from_mode terminal_toggle_cmdline_mode Command-line ":" "Command"
+
+ex_cmd "messages clear"
+if wait_screen_all 2000 "alpha one" "NORMAL"; then
+    toggle_float_term
+    if wait_screen_all 3000 "Terminal 1" "process stays alive"; then
+        sleep 0.3
+        send_lit "cat > $QA_TMP/term_capture"
+        send_key Enter
+        sleep 0.25
+        # Ctrl-\\ must hide the panel without forwarding 0x1c to the shell/cat.
+        toggle_float_term
+        if wait_screen_absent "process stays alive" 2500 && wait_screen_all 2000 "NORMAL"; then
+            toggle_float_term
+            if wait_screen_all 2500 "Terminal 1" "process stays alive"; then
+                send_key C-c
+                sleep 0.25
+                toggle_float_term
+                wait_screen_absent "process stays alive" 2000 || true
+                ex_cmd "TerminalClose"
+                wait_screen_all 2500 "NORMAL" "alpha one" || true
+                if [ ! -s "$QA_TMP/term_capture" ]; then
+                    pass "terminal_toggle_intercepts_shortcut" "Ctrl-\\ was intercepted in Terminal mode (no byte reached cat) and reopened the same instance"
+                else
+                    fail "terminal_toggle_intercepts_shortcut" "Ctrl-\\ was forwarded to the shell (capture bytes: $(od -An -tx1 "$QA_TMP/term_capture" 2>/dev/null | tr -d '\n'))"
+                fi
+            else
+                fail "terminal_toggle_intercepts_shortcut" "reopened terminal not visible"
+            fi
+        else
+            fail "terminal_toggle_intercepts_shortcut" "Ctrl-\\ did not hide terminal from Terminal mode"
+        fi
+    else
+        fail "terminal_toggle_intercepts_shortcut" "floating terminal did not open for interception test"
+    fi
+else
+    fail "terminal_toggle_intercepts_shortcut" "scratch not active before interception test"
+fi
+
+# ---------------------------------------------------------------------------
 # Rust configuration init and rebuild (isolated XDG)
 # ---------------------------------------------------------------------------
 ex_cmd "LugideConfigInit"
@@ -1570,11 +1844,19 @@ if [ "${QA_SKIP_CONFIG_REBUILD:-0}" = "1" ]; then
     skip "config_rebuild" "QA_SKIP_CONFIG_REBUILD=1"
     skip "config_statusline_customization" "QA_SKIP_CONFIG_REBUILD=1"
     skip "config_mapping_hint_dispatch" "QA_SKIP_CONFIG_REBUILD=1"
+    skip "config_ui_customization" "QA_SKIP_CONFIG_REBUILD=1"
+    skip "config_terminal_geometry_override" "QA_SKIP_CONFIG_REBUILD=1"
+    skip "config_insert_mapping_hint_dispatch" "QA_SKIP_CONFIG_REBUILD=1"
 else
     # Customize the isolated Rust configuration project to verify overrides
-    # for statusline and a nested config mapping.
+    # for statusline, UI components, terminal geometry and mappings.
     sed -i '/Ok(())/i\    config.noremap(Mode::Normal, "<Leader>z", Action::Messages);' "$QA_CONFIG/lugide/config/src/main.rs"
     sed -i '/Ok(())/i\    config.statusline().separator(" | ").accent("magenta").disable("path").disable("encoding").add_custom("custom", "WORK", StatuslineSection::Right);' "$QA_CONFIG/lugide/config/src/main.rs"
+    sed -i '/Ok(())/i\    config.ui().keyhints().border("single").key_color("magenta");' "$QA_CONFIG/lugide/config/src/main.rs"
+    sed -i '/Ok(())/i\    config.ui().cmdline().position("center").border("double").show_completion(false);' "$QA_CONFIG/lugide/config/src/main.rs"
+    sed -i '/Ok(())/i\    config.ui().search().border("single").show_count(false);' "$QA_CONFIG/lugide/config/src/main.rs"
+    sed -i '/Ok(())/i\    config.ui().notifications().position("bottom_left").duration_ms(1500).error_duration_ms(1500).persist_errors(false);' "$QA_CONFIG/lugide/config/src/main.rs"
+    sed -i '/Ok(())/i\    config.ui().terminal().width_percent(50).height_percent(50).border("double");' "$QA_CONFIG/lugide/config/src/main.rs"
     ex_cmd "LugideRebuild"
     if wait_screen_all 90000 "configuration applied" \
         && [ -f "$QA_CACHE/lugide/config-build/config-snapshot.json" ]; then
@@ -1597,10 +1879,118 @@ else
         else
             fail "config_mapping_hint_dispatch" ".rs mapping did not appear in dynamic keyhint panel"
         fi
+
+        # UI overrides: single-border keyhints, double-border centered cmdline
+        # without completion, search popup without count, bottom-left fading
+        # notifications, and 50% double-border terminal.
+        ui_ok=1
+        ui_detail=""
+        send_lit " "
+        if ! wait_screen_all 1500 "┌─ NORMAL · prefix <Space>" "Save file"; then
+            ui_ok=0; ui_detail="keyhint border override missing"
+        fi
+        send_key Escape
+        wait_screen_absent "prefix " 1500 || true
+        send_lit ":mes"
+        if ! wait_screen_all 2000 "╔═ Command" "Command"; then
+            ui_ok=0; ui_detail="centered double-border cmdline popup missing"
+        elif screen | grep -q "messages"; then
+            ui_ok=0; ui_detail="completion suggestions were still shown despite show_completion(false)"
+        fi
+        cmd_row="$(screen | grep -n '╔═ Command' | head -n1 | cut -d: -f1)"
+        if [ -z "$cmd_row" ] || [ "$cmd_row" -lt 10 ] || [ "$cmd_row" -gt 24 ]; then
+            ui_ok=0; ui_detail="cmdline popup was not centered vertically (row=$cmd_row)"
+        fi
+        send_key Escape
+        wait_screen_absent "╔═ Command" 1500 || true
+        send_lit "/beta"
+        if ! wait_screen_all 2000 "┌─ Search · /" "/beta"; then
+            ui_ok=0; ui_detail="single-border search popup missing"
+        elif screen | grep -q "2 matches"; then
+            ui_ok=0; ui_detail="search count still shown despite show_count(false)"
+        fi
+        send_key Escape
+        wait_screen_absent "Search · /" 1500 || true
+        ex_cmd "messages clear"
+        ex_cmd "notacommand"
+        if wait_screen_all 2500 "ERROR" "E492: Not an editor command: notacommand"; then
+            err_row="$(screen | grep -n 'E492: Not an editor command' | head -n1 | cut -d: -f1)"
+            err_line="$(screen | grep -m1 'E492: Not an editor command' || true)"
+            err_col="$(printf '%s\n' "$err_line" | awk '{print index($0,"E492")}')"
+            if [ -z "$err_row" ] || [ "$err_row" -lt 25 ] || [ "${err_col:-99}" -gt 20 ]; then
+                ui_ok=0; ui_detail="notification was not positioned bottom-left (row=$err_row col=$err_col)"
+            fi
+            if wait_screen_absent "ERROR" 3000; then
+                :
+            else
+                ui_ok=0; ui_detail="notification did not expire using configured duration"
+            fi
+        else
+            ui_ok=0; ui_detail="error notification missing after config override"
+        fi
+        ex_cmd "messages"
+        if wait_screen_all 2500 "Messages" "E492: Not an editor command: notacommand"; then
+            send_key Escape
+            wait_screen_absent "Messages" 1500 || true
+        else
+            ui_ok=0; ui_detail="expired notification was lost from history"
+            send_key Escape
+        fi
+        ex_cmd "messages clear"
+        if [ "$ui_ok" = "1" ]; then
+            pass "config_ui_customization" ".rs overrides changed keyhint/cmdline/search/notification borders, position, completion/count, and duration"
+        else
+            fail "config_ui_customization" "$ui_detail"
+        fi
+
+        toggle_float_term
+        if wait_screen_all 3000 "╔═ Terminal 1" "process stays alive"; then
+            line1="$(screen | grep -m1 'Terminal 1' || true)"
+            tinfo="$(printf '%s\n' "$line1" | awk '{p=index($0,"╔"); print p-1, length($0)-(p-1)}')"
+            tx="${tinfo%% *}"; tw="${tinfo#* }"
+            send_lit "stty size > $QA_TMP/float_override_size"
+            send_key Enter
+            wait_file_exists "$QA_TMP/float_override_size" 3000 || true
+            osize="$(cat "$QA_TMP/float_override_size" 2>/dev/null || true)"
+            if [ "$tx" = "35" ] && [ "$tw" = "70" ] && [ "$osize" = "16 68" ]; then
+                pass "config_terminal_geometry_override" ".rs terminal override produced 50% 70x19 double-border panel and 16x68 PTY"
+            else
+                fail "config_terminal_geometry_override" "unexpected configured terminal geometry (x=$tx w=$tw stty='$osize')"
+            fi
+            toggle_float_term
+            wait_screen_absent "process stays alive" 2000 || true
+            ex_cmd "TerminalClose"
+            wait_screen_all 2000 "NORMAL" || true
+        else
+            fail "config_terminal_geometry_override" "configured floating terminal did not open"
+            send_key Escape
+        fi
+
+        # Insert-mode custom mapping prefix jk (starter config) shows live hints.
+        if wait_screen_all 2000 "alpha one" "NORMAL"; then
+            send_lit "i"
+            send_lit "j"
+            if wait_screen_all 1000 "INSERT" "INSERT · prefix j"; then
+                send_lit "k"
+                if wait_screen_all 2000 "NORMAL" && wait_screen_absent "prefix j" 1500; then
+                    pass "config_insert_mapping_hint_dispatch" "Insert-mode jk mapping displayed its prefix hint and completed to Esc/Normal"
+                else
+                    fail "config_insert_mapping_hint_dispatch" "jk mapping did not complete back to Normal"
+                fi
+            else
+                fail "config_insert_mapping_hint_dispatch" "Insert mode mapping prefix j did not show hints"
+                send_key Escape
+            fi
+        else
+            fail "config_insert_mapping_hint_dispatch" "scratch not active before insert mapping test"
+        fi
     else
         fail "config_rebuild" "configuration rebuild did not report success (set QA_SKIP_CONFIG_REBUILD=1 to skip)"
         fail "config_statusline_customization" "skipped: config rebuild failed"
         fail "config_mapping_hint_dispatch" "skipped: config rebuild failed"
+        fail "config_ui_customization" "skipped: config rebuild failed"
+        fail "config_terminal_geometry_override" "skipped: config rebuild failed"
+        fail "config_insert_mapping_hint_dispatch" "skipped: config rebuild failed"
         send_key Escape
     fi
 fi

@@ -4,6 +4,7 @@
 mod caps;
 mod render;
 mod statusline;
+pub mod ui;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -18,6 +19,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use lugide_config::TerminalUiConfig;
 use lugide_core::{Editor, WindowId, WindowRect};
 use lugide_input::{KeyCode, KeyEvent, Modifiers};
 use lugide_terminal::{GraphicsCapabilities, GraphicsImage, TerminalManager};
@@ -94,57 +96,94 @@ impl Overlay {
     pub fn lines(&self) -> Vec<&str> {
         self.content.lines().collect()
     }
+
+    /// Wrap overlay content to a display width, preserving explicit newlines
+    /// so long messages remain fully accessible in the pager.
+    pub fn wrapped_lines(&self, width: usize) -> Vec<String> {
+        ui::wrap_text(&self.content, width.max(1))
+    }
 }
 
 /// Geometry of the centered floating terminal panel: (x, y, width, height).
-/// The panel stays inside the editor area (excluding the bottom command/status
-/// row), scales proportionally with the terminal, and respects min/max bounds.
+/// Defaults to 75% of the editor width and available height, centered with
+/// sensible minimum dimensions clamped to small terminals.
 pub fn floating_terminal_rect(screen_w: u16, screen_h: u16) -> Option<(u16, u16, u16, u16)> {
+    floating_terminal_rect_with(screen_w, screen_h, &TerminalUiConfig::default())
+}
+
+/// Geometry with explicit configured percentages and minimum dimensions.
+/// The available editor height excludes the bottom command/message row.
+pub fn floating_terminal_rect_with(
+    screen_w: u16,
+    screen_h: u16,
+    config: &TerminalUiConfig,
+) -> Option<(u16, u16, u16, u16)> {
     let area_h = screen_h.saturating_sub(1).max(1);
-    if screen_w < 12 || area_h < 5 {
+    if screen_w < 8 || area_h < 4 {
         return None;
     }
-    let max_w = screen_w.saturating_sub(4).clamp(8, 120);
-    let min_w = 40.min(max_w);
-    let proportional_w = ((u32::from(screen_w) * 70) / 100) as u16;
-    let width = proportional_w.clamp(min_w, max_w).min(screen_w);
-    let max_h = area_h.saturating_sub(2).clamp(5, 32);
-    let min_h = 10.min(max_h);
-    let proportional_h = ((u32::from(area_h) * 70) / 100) as u16;
-    let height = proportional_h.clamp(min_h, max_h).min(area_h);
+    let proportional_w = ((u32::from(screen_w) * u32::from(config.width_percent)) / 100) as u16;
+    let proportional_h = ((u32::from(area_h) * u32::from(config.height_percent)) / 100) as u16;
+    let width = proportional_w.max(config.min_width).min(screen_w).max(1);
+    let height = proportional_h.max(config.min_height).min(area_h).max(1);
     let x = screen_w.saturating_sub(width) / 2;
     let y = area_h.saturating_sub(height) / 2;
     Some((x, y, width, height))
 }
 
+/// Geometry for overlay/message pagers using the shared popup layout layer.
+pub fn overlay_rect(screen_w: u16, screen_h: u16) -> Rect {
+    ui::popup_rect(
+        Rect::new(0, 0, screen_w, screen_h),
+        ui::UiPosition::Center,
+        88,
+        40,
+        160,
+        screen_h.saturating_sub(4).max(5),
+        1,
+    )
+}
+
 #[cfg(test)]
 mod floating_tests {
-    use super::floating_terminal_rect;
+    use super::{floating_terminal_rect, floating_terminal_rect_with};
+    use lugide_config::TerminalUiConfig;
 
     #[test]
-    fn floating_terminal_geometry_scales_centers_and_respects_bounds() {
+    fn floating_terminal_geometry_is_75_percent_centered_and_clamped() {
         let (x, y, w, h) = floating_terminal_rect(140, 40).expect("140x40");
-        assert_eq!(w, 98); // 70% of 140
-        assert_eq!(h, 27); // 70% of usable 39
+        assert_eq!(w, 105); // 75% of 140
+        assert_eq!(h, 29); // 75% of usable 39
         assert_eq!((x, y), ((140 - w) / 2, (39 - h) / 2));
         assert!(x > 0 && y > 0);
 
         // Resizing recalculates geometry and keeps the panel centered.
         let (x2, y2, w2, h2) = floating_terminal_rect(90, 25).expect("90x25");
-        assert_eq!(w2, 63);
-        assert_eq!(h2, 16);
+        assert_eq!(w2, 67);
+        assert_eq!(h2, 18);
         assert_eq!((x2, y2), ((90 - w2) / 2, (24 - h2) / 2));
 
-        // Minimum/maximum bounds.
-        let (_, _, w_small, h_small) = floating_terminal_rect(50, 14).expect("small");
-        assert!((35..=50).contains(&w_small));
-        assert!((5..=13).contains(&h_small));
+        // Minimum dimensions clamp to the available area on small terminals.
+        let (_, _, w_small, h_small) = floating_terminal_rect(20, 10).expect("small");
+        assert_eq!(w_small, 20);
+        assert_eq!(h_small, 8);
         let (_, _, w_large, h_large) = floating_terminal_rect(300, 120).expect("large");
-        assert_eq!(w_large, 120);
-        assert_eq!(h_large, 32);
+        assert_eq!(w_large, 225);
+        assert_eq!(h_large, 89);
+
+        // Configurable dimensions are honored.
+        let config = TerminalUiConfig {
+            width_percent: 50,
+            height_percent: 50,
+            ..TerminalUiConfig::default()
+        };
+        let (_, _, configured_w, configured_h) =
+            floating_terminal_rect_with(120, 30, &config).expect("configured");
+        assert_eq!(configured_w, 60);
+        assert_eq!(configured_h, 14);
 
         // Too-small terminals degrade safely instead of panicking.
-        assert!(floating_terminal_rect(10, 10).is_none());
+        assert!(floating_terminal_rect(7, 10).is_none());
         assert!(floating_terminal_rect(80, 4).is_none());
         assert!(floating_terminal_rect(0, 0).is_none());
     }
