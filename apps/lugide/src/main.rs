@@ -8,13 +8,15 @@ use lugide_extension_host::{ExtensionHost, ExtensionRegistration, HostEvent, Hos
 use lugide_extension_sdk::{BufferInfo, EditorActionRequest, EditorState, Event, LogLevel};
 use lugide_finder::{
     DirectoryProvider, FileProvider, FinderItem, FinderKind as FinderKindLib, FinderSession,
+    GitFilesProvider, GrepProvider, PreviewDocument, PreviewRequest, PreviewSession, PreviewStatus,
     SearchProvider, StaticProvider,
 };
 use lugide_input::{format_keys, KeyCode, KeyEvent, MapMode, MappingEngine, Resolution};
 use lugide_terminal::{TerminalGeometry, TerminalManager, TerminalSpawnOptions};
 use lugide_tui::{
-    floating_terminal_rect_with, overlay_rect, FinderDisplay, FinderRow, GraphicsSupport, Overlay,
-    RenderState, Renderer, TuiError, TuiEvent,
+    floating_terminal_layout, overlay_content_size, FinderDisplay, FinderPreview,
+    FinderPreviewHighlight, FinderPreviewLine, FinderRow, GraphicsSupport, Overlay, RenderState,
+    Renderer, TuiError, TuiEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
@@ -46,10 +48,63 @@ struct ShellJob {
 }
 
 struct FinderUi {
+    kind: FinderKind,
     kind_label: &'static str,
     session: FinderSession,
     query: String,
+    cursor: usize,
     selected: usize,
+    preview_session: PreviewSession,
+    preview: Option<FinderPreview>,
+    preview_key: Option<String>,
+    preview_loading: bool,
+    preview_enabled: bool,
+    preview_scroll: usize,
+}
+
+fn convert_preview(document: &PreviewDocument, scroll: usize) -> FinderPreview {
+    let message = match &document.status {
+        PreviewStatus::Ready => None,
+        PreviewStatus::Empty => Some("Empty file".to_string()),
+        PreviewStatus::Missing => Some("File not found".to_string()),
+        PreviewStatus::Binary => Some("Binary file (preview unavailable)".to_string()),
+        PreviewStatus::Unreadable(reason) => Some(format!("Preview unavailable: {reason}")),
+    };
+    let lines = document
+        .lines
+        .iter()
+        .map(|line| FinderPreviewLine {
+            number: line.number,
+            text: line.text.clone(),
+            syntax: line
+                .syntax
+                .iter()
+                .map(|span| FinderPreviewHighlight {
+                    start: span.start,
+                    end: span.end,
+                    group: span.group,
+                })
+                .collect(),
+            matches: line.matches.clone(),
+            is_focus: line.is_focus,
+        })
+        .collect();
+    FinderPreview {
+        title: document
+            .path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        lines,
+        first_line: document.first_line,
+        total_lines: document.total_lines,
+        focused_line: document.focused_line,
+        selected_match: document.selected_match,
+        truncated: document.truncated,
+        loading: false,
+        message,
+        scroll,
+    }
 }
 
 impl FinderUi {
@@ -75,18 +130,28 @@ impl FinderUi {
                 ),
             ),
             FinderKind::Buffers => {
+                let active_id = editor.current_window().buffer_id();
+                let active_cursor = editor.current_window().cursor();
                 let items: Vec<FinderItem> = editor
                     .buffers()
                     .iter()
                     .filter(|buffer| buffer.terminal_id().is_none())
                     .map(|buffer| {
-                        FinderItem::new(
+                        let item = FinderItem::new(
                             format!("buffer:{}", buffer.id()),
                             buffer.display_name(),
                             format!("buffer {}", buffer.id()),
                             buffer.path().map(|path| path.to_path_buf()),
                             FinderKindLib::Buffers,
-                        )
+                        );
+                        if buffer.id() == active_id {
+                            item.with_location(lugide_finder::FinderLocation::new(
+                                active_cursor.line,
+                                active_cursor.col,
+                            ))
+                        } else {
+                            item
+                        }
                     })
                     .collect();
                 (
@@ -113,33 +178,103 @@ impl FinderUi {
                     Box::new(StaticProvider::for_kind(FinderKindLib::Recent, items)),
                 )
             }
+            FinderKind::Grep => (
+                "grep",
+                Box::new(
+                    GrepProvider::new(cwd)
+                        .hidden(false)
+                        .respect_gitignore(true)
+                        .max_files(20_000)
+                        .max_matches(500),
+                ),
+            ),
+            FinderKind::GitFiles => (
+                "git files",
+                Box::new(GitFilesProvider::new(cwd).max_items(50_000)),
+            ),
+            FinderKind::Commands => {
+                let items: Vec<FinderItem> = lugide_ex::command_names()
+                    .into_iter()
+                    .map(|name| {
+                        FinderItem::new(
+                            format!("command:{name}"),
+                            name,
+                            "Ex command".to_string(),
+                            None,
+                            FinderKindLib::Commands,
+                        )
+                    })
+                    .collect();
+                (
+                    "commands",
+                    Box::new(StaticProvider::for_kind(FinderKindLib::Commands, items)),
+                )
+            }
         };
         Self {
+            kind,
             kind_label: label,
             session: FinderSession::new(provider),
             query: String::new(),
+            cursor: 0,
             selected: 0,
+            preview_session: PreviewSession::new(),
+            preview: None,
+            preview_key: None,
+            preview_loading: false,
+            preview_enabled: !matches!(kind, FinderKind::Commands),
+            preview_scroll: 0,
         }
     }
 
-    fn poll(&mut self) -> bool {
-        let changed = self.session.poll();
-        let len = self.session.results().len();
-        if len == 0 {
-            if self.selected != 0 {
+    fn is_loading(&self) -> bool {
+        self.session.is_loading() || self.preview_loading || self.preview_session.is_loading()
+    }
+
+    fn poll(&mut self, editor: &Editor) -> bool {
+        let mut changed = false;
+        let previous_id = self.selected_item().map(|item| item.id);
+        if self.session.poll() {
+            changed = true;
+            let len = self.session.results().len();
+            if len == 0 {
                 self.selected = 0;
-                return true;
+            } else if let Some(id) = previous_id {
+                self.selected = self
+                    .session
+                    .results()
+                    .iter()
+                    .position(|found| found.item.id == id)
+                    .unwrap_or(self.selected.min(len - 1));
+            } else {
+                self.selected = self.selected.min(len - 1);
             }
-        } else if self.selected >= len {
-            self.selected = len - 1;
-            return true;
+            self.preview_key = None;
+        }
+        if self.preview_session.poll() {
+            self.preview = self
+                .preview_session
+                .latest()
+                .map(|document| convert_preview(document, self.preview_scroll));
+            changed = true;
+        }
+        let loading = self.preview_session.is_loading();
+        if loading != self.preview_loading {
+            self.preview_loading = loading;
+            changed = true;
+        }
+        if self.ensure_preview(editor) {
+            changed = true;
         }
         changed
     }
 
-    fn set_query(&mut self, query: String) {
+    fn set_query(&mut self, query: String, cursor: usize) {
         self.query = query;
+        self.cursor = cursor.min(self.query.chars().count());
         self.selected = 0;
+        self.preview_key = None;
+        self.preview_scroll = 0;
         self.session.set_query(&self.query);
     }
 
@@ -150,8 +285,9 @@ impl FinderUi {
             return;
         }
         let current = self.selected.min(len - 1) as isize;
-        let next = (current + delta).rem_euclid(len as isize) as usize;
-        self.selected = next;
+        self.selected = (current + delta).rem_euclid(len as isize) as usize;
+        self.preview_key = None;
+        self.preview_scroll = 0;
     }
 
     fn selected_item(&self) -> Option<FinderItem> {
@@ -159,6 +295,96 @@ impl FinderUi {
             .results()
             .get(self.selected)
             .map(|found| found.item.clone())
+    }
+
+    fn preview_request_for(&self, item: &FinderItem, editor: &Editor) -> PreviewRequest {
+        let path = item.path.clone();
+        let open_buffer = item
+            .kind
+            .eq(&FinderKindLib::Buffers)
+            .then(|| {
+                item.id
+                    .strip_prefix("buffer:")
+                    .and_then(|raw| raw.parse::<usize>().ok())
+                    .and_then(|id| editor.buffer(id))
+                    .map(|buffer| buffer.text())
+            })
+            .flatten()
+            .or_else(|| {
+                path.as_ref().and_then(|path| {
+                    editor
+                        .buffers()
+                        .iter()
+                        .find(|buffer| {
+                            buffer.terminal_id().is_none()
+                                && buffer.path().is_some_and(|candidate| candidate == path)
+                        })
+                        .map(|buffer| buffer.text())
+                })
+            });
+        let mut request = match (open_buffer, path) {
+            (Some(text), path) => PreviewRequest::buffer(text, path),
+            (None, Some(path)) => PreviewRequest::file(path),
+            (None, None) => PreviewRequest::buffer(item.title.clone(), None),
+        };
+        if let Some(location) = item.location {
+            request = request.with_location(location);
+        }
+        if !self.query.is_empty() {
+            request = request.with_query(self.query.clone(), matches!(self.kind, FinderKind::Grep));
+        }
+        request
+    }
+
+    fn ensure_preview(&mut self, editor: &Editor) -> bool {
+        if !self.preview_enabled {
+            if self.preview.is_some() || self.preview_loading {
+                self.preview = None;
+                self.preview_loading = false;
+                self.preview_session.clear();
+                return true;
+            }
+            return false;
+        }
+        let selected = self.selected_item();
+        let key = selected.as_ref().map(|item| {
+            format!(
+                "{}|{}|{}|{:?}|{:?}",
+                self.kind_label, item.id, self.query, item.location, item.kind
+            )
+        });
+        if key == self.preview_key {
+            return false;
+        }
+        self.preview_key = key;
+        self.preview_scroll = 0;
+        self.preview = None;
+        match selected {
+            Some(item) => {
+                let request = self.preview_request_for(&item, editor);
+                self.preview_session.request(request);
+                self.preview_loading = true;
+            }
+            None => {
+                self.preview_session.clear();
+                self.preview_loading = false;
+            }
+        }
+        true
+    }
+
+    fn preview_scroll_by(&mut self, delta: isize) -> bool {
+        let Some(preview) = self.preview.as_ref() else {
+            return false;
+        };
+        let max_scroll = preview.lines.len().saturating_sub(1);
+        let current = self.preview_scroll.min(max_scroll) as isize;
+        let next = (current + delta).clamp(0, max_scroll as isize) as usize;
+        if next == self.preview_scroll {
+            return false;
+        }
+        self.preview_scroll = next;
+        true
     }
 
     fn display(&self) -> FinderDisplay {
@@ -181,16 +407,61 @@ impl FinderUi {
                     title: found.item.title.clone(),
                     subtitle,
                     indices: found.indices.clone(),
+                    subtitle_indices: found.subtitle_indices.clone(),
                 }
             })
             .collect::<Vec<_>>();
         let selected = self.selected.min(rows.len().saturating_sub(1));
+        let loading = self.session.is_loading();
+        let empty_text = if rows.is_empty() && !loading {
+            if matches!(self.kind, FinderKind::Grep) && self.query.trim().is_empty() {
+                Some("Type a regex to search file contents…".to_string())
+            } else if matches!(self.kind, FinderKind::GitFiles)
+                && self.session.results().is_empty()
+                && self.query.is_empty()
+            {
+                Some("Not inside a git repository / no matching files".to_string())
+            } else {
+                Some("No matches".to_string())
+            }
+        } else if rows.is_empty() && loading {
+            Some("Searching…".to_string())
+        } else {
+            None
+        };
+        let preview = if self.preview_enabled {
+            if let Some(preview) = &self.preview {
+                let mut preview = preview.clone();
+                preview.scroll = self.preview_scroll;
+                Some(preview)
+            } else if self.preview_loading {
+                Some(FinderPreview {
+                    loading: true,
+                    message: Some("Loading preview…".to_string()),
+                    title: self
+                        .selected_item()
+                        .and_then(|item| item.path.or_else(|| Some(PathBuf::from(item.title))))
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default(),
+                    ..FinderPreview::default()
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         FinderDisplay {
             query: self.query.clone(),
+            cursor: self.cursor,
             kind_label: self.kind_label.to_string(),
+            result_count: rows.len(),
             rows,
             selected,
-            loading: self.session.is_loading(),
+            loading,
+            empty_text,
+            preview,
+            preview_enabled: self.preview_enabled,
         }
     }
 }
@@ -214,7 +485,7 @@ struct App {
     overlay: Option<Overlay>,
     pending_pagers: VecDeque<Overlay>,
     shell_jobs: Vec<ShellJob>,
-    extension_mappings: Vec<(MapMode, Vec<KeyEvent>)>,
+    extension_mappings: Vec<(MapMode, Vec<KeyEvent>, String)>,
     extension_registrations: Vec<ExtensionRegistration>,
     terminal_sizes: HashMap<TerminalId, TerminalGeometry>,
     active_config: Config,
@@ -226,6 +497,7 @@ struct App {
     last_cell_px: Option<(u32, u32)>,
     quit: bool,
     pending_interactive_shell: Option<PathBuf>,
+    keyhint_root_view: bool,
 }
 
 fn main() {
@@ -351,10 +623,7 @@ fn run_loop(
             renderer.draw(state)?;
             dirty = false;
         }
-        let finder_loading = app
-            .finder
-            .as_ref()
-            .is_some_and(|finder| finder.session.is_loading());
+        let finder_loading = app.finder.as_ref().is_some_and(FinderUi::is_loading);
         let timeout = if app.terminals.has_pending() || finder_loading {
             Duration::from_millis(5)
         } else {
@@ -367,9 +636,13 @@ fn run_loop(
                 }
             }
             Some(TuiEvent::Paste(text)) => {
-                let actions = app.editor.handle_paste(&text);
-                app.handle_actions(actions);
-                app.drain_editor_events();
+                if app.finder.is_some() {
+                    app.handle_finder_paste(&text);
+                } else {
+                    let actions = app.editor.handle_paste(&text);
+                    app.handle_actions(actions);
+                    app.drain_editor_events();
+                }
                 dirty = true;
             }
             Some(TuiEvent::Resize(_, _)) => {
@@ -428,6 +701,7 @@ impl App {
             last_cell_px: None,
             quit: false,
             pending_interactive_shell: None,
+            keyhint_root_view: false,
         };
         if has_config_project {
             app.spawn_config_build(true);
@@ -664,7 +938,38 @@ impl App {
         );
         self.editor.set_statusline_config(config.statusline.clone());
         self.editor.set_ui_config(config.ui.clone());
-        let (mappings, errors) = create_mapping_engine(config);
+        // Preserve session `:map` entries (non-builtin, no config/extension
+        // description) across a configuration rebuild unless the new config
+        // explicitly defines the same left-hand side.
+        let runtime_mappings: Vec<_> = self
+            .mappings
+            .mappings()
+            .iter()
+            .filter(|mapping| {
+                !mapping.builtin
+                    && mapping
+                        .description
+                        .as_deref()
+                        .is_none_or(|description| !description.starts_with("Extension: "))
+            })
+            .cloned()
+            .collect();
+        let (mut mappings, errors) = create_mapping_engine(config);
+        for mapping in runtime_mappings {
+            let overridden = mappings
+                .mappings()
+                .iter()
+                .any(|existing| existing.mode == mapping.mode && existing.lhs == mapping.lhs);
+            if !overridden {
+                let _ = mappings.set_mapping_with_description(
+                    mapping.mode,
+                    mapping.lhs,
+                    mapping.rhs,
+                    mapping.recursive,
+                    mapping.description,
+                );
+            }
+        }
         self.mappings = mappings;
         self.extension_mappings.clear();
         for err in errors {
@@ -732,77 +1037,196 @@ impl App {
         }
     }
 
-    fn handle_finder_key(&mut self, key: KeyEvent) -> bool {
+    fn handle_finder_paste(&mut self, text: &str) -> bool {
+        let sanitized: String = text
+            .chars()
+            .map(|ch| {
+                if ch == '\n' || ch == '\r' || ch == '\t' {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .collect();
         let Some(ui) = self.finder.as_mut() else {
             return false;
         };
+        let mut chars: Vec<char> = ui.query.chars().collect();
+        let cursor = ui.cursor.min(chars.len());
+        let inserted: Vec<char> = sanitized.chars().collect();
+        let inserted_len = inserted.len();
+        let mut tail = chars.split_off(cursor);
+        chars.extend(inserted);
+        chars.append(&mut tail);
+        let query: String = chars.into_iter().collect();
+        ui.set_query(query, cursor + inserted_len);
+        let editor = &self.editor;
+        ui.ensure_preview(editor);
+        true
+    }
+
+    fn handle_finder_key(&mut self, key: KeyEvent) -> bool {
+        if self.finder.is_none() {
+            return false;
+        }
         let ctrl = key.modifiers.ctrl && !key.modifiers.alt;
-        if ctrl && matches!(key.code, KeyCode::Char('c' | '[')) {
+        if (ctrl && matches!(key.code, KeyCode::Char('c' | '[')))
+            || matches!(key.code, KeyCode::Esc)
+        {
             self.finder = None;
+            self.keyhint_root_view = false;
             return true;
         }
-        if matches!(key.code, KeyCode::Esc) {
-            self.finder = None;
-            return true;
-        }
-        if ctrl {
-            match key.code {
-                KeyCode::Char('p') => {
-                    ui.move_selection(-1);
-                    return true;
-                }
-                KeyCode::Char('n') => {
-                    ui.move_selection(1);
-                    return true;
-                }
-                KeyCode::Char('u') => {
-                    ui.set_query(String::new());
-                    return true;
-                }
-                _ => return true,
-            }
-        }
-        match key.code {
-            KeyCode::Enter => {
-                let item = ui.selected_item();
-                self.finder = None;
-                if let Some(item) = item {
-                    if item.kind == FinderKindLib::Buffers {
-                        if let Some(id) = item
-                            .id
-                            .strip_prefix("buffer:")
-                            .and_then(|raw| raw.parse::<usize>().ok())
-                        {
-                            if !self.editor.focus_buffer(id) {
-                                self.editor.notify(
-                                    lugide_core::MessageLevel::Error,
-                                    "Buffer no longer exists",
-                                );
-                            }
+        let mut close_item: Option<FinderItem> = None;
+        {
+            let Some(ui) = self.finder.as_mut() else {
+                return false;
+            };
+            if ctrl {
+                match key.code {
+                    KeyCode::Char('p') | KeyCode::Char('k') => ui.move_selection(-1),
+                    KeyCode::Char('n') | KeyCode::Char('j') => ui.move_selection(1),
+                    KeyCode::Char('u') => ui.set_query(String::new(), 0),
+                    KeyCode::Char('a') => ui.cursor = 0,
+                    KeyCode::Char('e') => ui.cursor = ui.query.chars().count(),
+                    KeyCode::Char('w') => {
+                        let mut chars: Vec<char> = ui.query.chars().collect();
+                        let mut cursor = ui.cursor.min(chars.len());
+                        while cursor > 0 && chars[cursor - 1].is_whitespace() {
+                            cursor -= 1;
+                            chars.remove(cursor);
                         }
-                    } else if let Some(path) = item.path {
-                        if let Err(err) = self.editor.open_path(&path) {
-                            self.editor.notify(lugide_core::MessageLevel::Error, err);
+                        while cursor > 0 && !chars[cursor - 1].is_whitespace() {
+                            cursor -= 1;
+                            chars.remove(cursor);
+                        }
+                        let query: String = chars.into_iter().collect();
+                        ui.set_query(query, cursor);
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Enter => {
+                        close_item = ui.selected_item();
+                    }
+                    KeyCode::Up => ui.move_selection(-1),
+                    KeyCode::Down | KeyCode::Tab => ui.move_selection(1),
+                    KeyCode::BackTab => ui.move_selection(-1),
+                    KeyCode::PageUp => {
+                        ui.preview_scroll_by(-10);
+                    }
+                    KeyCode::PageDown => {
+                        ui.preview_scroll_by(10);
+                    }
+                    KeyCode::Left => {
+                        ui.cursor = ui.cursor.saturating_sub(1);
+                    }
+                    KeyCode::Right => {
+                        let len = ui.query.chars().count();
+                        ui.cursor = (ui.cursor + 1).min(len);
+                    }
+                    KeyCode::Home => ui.cursor = 0,
+                    KeyCode::End => ui.cursor = ui.query.chars().count(),
+                    KeyCode::Backspace => {
+                        let mut chars: Vec<char> = ui.query.chars().collect();
+                        let cursor = ui.cursor.min(chars.len());
+                        if cursor > 0 {
+                            chars.remove(cursor - 1);
+                            let query: String = chars.into_iter().collect();
+                            ui.set_query(query, cursor - 1);
                         }
                     }
-                    self.drain_editor_events();
+                    KeyCode::Delete => {
+                        let mut chars: Vec<char> = ui.query.chars().collect();
+                        let cursor = ui.cursor.min(chars.len());
+                        if cursor < chars.len() {
+                            chars.remove(cursor);
+                            let query: String = chars.into_iter().collect();
+                            ui.set_query(query, cursor);
+                        }
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.alt => {
+                        let mut chars: Vec<char> = ui.query.chars().collect();
+                        let cursor = ui.cursor.min(chars.len());
+                        chars.insert(cursor, ch);
+                        let query: String = chars.into_iter().collect();
+                        ui.set_query(query, cursor + 1);
+                    }
+                    _ => {}
                 }
             }
-            KeyCode::Up => ui.move_selection(-1),
-            KeyCode::Down | KeyCode::Tab => ui.move_selection(1),
-            KeyCode::Backspace => {
-                let mut query = ui.query.clone();
-                query.pop();
-                ui.set_query(query);
-            }
-            KeyCode::Char(ch) if !key.modifiers.alt => {
-                let mut query = ui.query.clone();
-                query.push(ch);
-                ui.set_query(query);
-            }
-            _ => {}
+        }
+        if let Some(item) = close_item {
+            self.finder = None;
+            self.keyhint_root_view = false;
+            self.open_finder_item(item);
+            return true;
+        }
+        let editor = &self.editor;
+        if let Some(ui) = self.finder.as_mut() {
+            ui.ensure_preview(editor);
         }
         true
+    }
+
+    fn open_finder_item(&mut self, item: FinderItem) {
+        match item.kind {
+            FinderKindLib::Commands => {
+                let name = item
+                    .id
+                    .strip_prefix("command:")
+                    .unwrap_or(item.title.as_str())
+                    .to_string();
+                self.feed_core_key(KeyEvent::char(':'));
+                for ch in name.chars() {
+                    self.feed_core_key(KeyEvent::char(ch));
+                }
+            }
+            FinderKindLib::Buffers => {
+                let Some(id) = item
+                    .id
+                    .strip_prefix("buffer:")
+                    .and_then(|raw| raw.parse::<usize>().ok())
+                else {
+                    self.editor
+                        .notify(lugide_core::MessageLevel::Error, "Buffer no longer exists");
+                    return;
+                };
+                let result = match item.location {
+                    Some(location) => {
+                        self.editor
+                            .focus_buffer_at(id, location.line, location.column)
+                    }
+                    None => {
+                        if self.editor.focus_buffer(id) {
+                            Ok(())
+                        } else {
+                            Err("Buffer no longer exists".to_string())
+                        }
+                    }
+                };
+                if let Err(err) = result {
+                    self.editor.notify(lugide_core::MessageLevel::Error, err);
+                }
+            }
+            _ => {
+                let Some(path) = item.path else {
+                    return;
+                };
+                let result = match item.location {
+                    Some(location) => {
+                        self.editor
+                            .open_path_at(&path, location.line, location.column)
+                    }
+                    None => self.editor.open_path(&path),
+                };
+                if let Err(err) = result {
+                    self.editor.notify(lugide_core::MessageLevel::Error, err);
+                }
+            }
+        }
+        self.drain_editor_events();
     }
 
     fn mapping_mode(&self) -> MapMode {
@@ -810,33 +1234,46 @@ impl App {
     }
 
     fn compute_key_hints(&self, finder_open: bool) -> Option<lugide_core::keyhints::KeyHintState> {
-        compute_key_hints_for(
+        compute_key_hints_for_with_root(
             &self.editor,
             &self.mappings,
             finder_open || self.overlay.is_some(),
+            self.keyhint_root_view,
         )
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         if self.finder.is_some() {
+            self.keyhint_root_view = false;
             return self.handle_finder_key(key);
         }
         if self.overlay.is_some() {
+            self.keyhint_root_view = false;
             self.handle_overlay_key(key);
             return true;
         }
         if self.editor.confirm_prompt().is_some() {
+            self.keyhint_root_view = false;
             let actions = self.editor.handle_key(key);
             self.handle_actions(actions);
             self.drain_editor_events();
             return true;
         }
         if let Some(actions) = global_terminal_action(&mut self.editor, &self.mappings, key) {
+            self.keyhint_root_view = false;
             self.handle_actions(actions);
             self.drain_editor_events();
             return true;
         }
         let mode = self.mapping_mode();
+        let plain =
+            |k: &KeyEvent, code: KeyCode| k.code == code && !k.modifiers.ctrl && !k.modifiers.alt;
+        if self.keyhint_root_view {
+            // The root overview is display-only: the next key dismisses it and
+            // is handled normally in the current mode (so Esc exits Insert,
+            // cancels Command-line, and Backspace keeps normal behavior).
+            self.keyhint_root_view = false;
+        }
         if key.code == KeyCode::Esc
             && !key.modifiers.ctrl
             && !key.modifiers.alt
@@ -848,18 +1285,36 @@ impl App {
             self.editor.dismiss_notifications();
             return true;
         }
+        // Backspace rewinds a native editor prefix before it can reach the
+        // editor or a PTY (which would otherwise insert/delete text).
+        if plain(&key, KeyCode::Backspace)
+            && self.mappings.pending_keys().is_empty()
+            && self.editor.has_active_native_sequence()
+            && self.editor.rewind_native_prefix()
+        {
+            self.keyhint_root_view = !self.editor.has_active_native_sequence();
+            return true;
+        }
         let now = Instant::now();
         match self.mappings.resolve(mode, key, now) {
             Resolution::Unmatched => {
+                self.keyhint_root_view = false;
                 self.feed_core_key(key);
             }
             Resolution::Pending => {
+                self.keyhint_root_view = false;
                 if self.editor.has_native_prefix() {
                     self.editor.clear_native_prefix();
                 }
             }
-            Resolution::Cancelled => {}
+            Resolution::Cancelled => {
+                self.keyhint_root_view = false;
+            }
+            Resolution::Rewound => {
+                self.keyhint_root_view = self.mappings.pending_keys().is_empty();
+            }
             Resolution::Emit(keys) => {
+                self.keyhint_root_view = false;
                 if self.editor.has_native_prefix() {
                     self.editor.clear_native_prefix();
                 }
@@ -889,9 +1344,11 @@ impl App {
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
-        let area = overlay_rect(self.last_screen_size.0, self.last_screen_size.1);
-        let wrapped_width = area.width.saturating_sub(4).max(1) as usize;
-        let view_rows = area.height.saturating_sub(4).max(1) as usize;
+        let (wrapped_width, view_rows) = overlay_content_size(
+            self.last_screen_size.0,
+            self.last_screen_size.1,
+            self.editor.ui_config(),
+        );
         let wrapped_count = self
             .overlay
             .as_ref()
@@ -972,7 +1429,9 @@ impl App {
                             lugide_core::MessageLevel::Error,
                             format!("E475: Failed to open terminal: {err}"),
                         );
-                        self.editor.on_terminal_exit(id, None);
+                        let _ = self.editor.on_terminal_exit(id, None);
+                        self.terminals.close(id);
+                        self.terminal_sizes.remove(&id);
                     } else {
                         self.terminal_sizes.insert(id, geometry);
                     }
@@ -1006,7 +1465,9 @@ impl App {
                                 lugide_core::MessageLevel::Error,
                                 format!("E475: Failed to open floating terminal: {err}"),
                             );
-                            self.editor.on_terminal_exit(id, None);
+                            let _ = self.editor.on_terminal_exit(id, None);
+                            self.terminals.close(id);
+                            self.terminal_sizes.remove(&id);
                         } else {
                             self.terminal_sizes.insert(id, geometry);
                         }
@@ -1203,6 +1664,7 @@ impl App {
                     None => self.mappings.clear_mappings(None),
                 },
                 EditorAction::OpenFinder { kind } => {
+                    self.keyhint_root_view = false;
                     self.finder = Some(FinderUi::new(kind, &self.editor));
                 }
                 EditorAction::ShowKeymaps => {
@@ -1298,7 +1760,7 @@ impl App {
         let mut dirty = false;
 
         if let Some(finder) = self.finder.as_mut() {
-            if finder.poll() {
+            if finder.poll(&self.editor) {
                 dirty = true;
             }
         }
@@ -1356,7 +1818,8 @@ impl App {
         for event in events {
             match event {
                 lugide_terminal::TerminalEvent::Exited(id, status) => {
-                    self.editor.on_terminal_exit(id, status);
+                    let cleanup = self.editor.on_terminal_exit(id, status);
+                    self.handle_actions(cleanup);
                 }
                 lugide_terminal::TerminalEvent::Output(_) => {}
                 lugide_terminal::TerminalEvent::Title(id, title) => {
@@ -1625,8 +2088,16 @@ impl App {
     fn apply_registrations(&mut self, regs: Vec<ExtensionRegistration>) {
         self.extension_registrations = regs.clone();
         let old = std::mem::take(&mut self.extension_mappings);
-        for (mode, lhs) in old {
-            self.mappings.remove_mapping(mode, &lhs);
+        for (mode, lhs, owner) in old {
+            let marker = format!("Extension: {owner}");
+            let still_owned = self.mappings.mappings().iter().any(|mapping| {
+                mapping.mode == mode
+                    && mapping.lhs == lhs
+                    && mapping.description.as_deref() == Some(marker.as_str())
+            });
+            if still_owned {
+                self.mappings.remove_mapping(mode, &lhs);
+            }
         }
         let mut commands = Vec::new();
         for reg in regs {
@@ -1675,6 +2146,20 @@ impl App {
                         continue;
                     }
                 };
+                // Extension mappings must not overwrite explicit user/config/
+                // runtime mappings with the same left-hand side.
+                let blocked_by_owner = self.mappings.mappings().iter().any(|existing| {
+                    existing.mode == mode
+                        && existing.lhs == lhs
+                        && !existing.builtin
+                        && existing
+                            .description
+                            .as_deref()
+                            .is_none_or(|description| !description.starts_with("Extension: "))
+                });
+                if blocked_by_owner {
+                    continue;
+                }
                 if let Err(err) = self.mappings.set_mapping_with_description(
                     mode,
                     lhs.clone(),
@@ -1687,7 +2172,8 @@ impl App {
                         format!("Extension '{}': {err}", reg.extension),
                     );
                 } else {
-                    self.extension_mappings.push((mode, lhs));
+                    self.extension_mappings
+                        .push((mode, lhs, reg.extension.clone()));
                 }
             }
         }
@@ -1784,11 +2270,11 @@ impl App {
                 .floating_terminal()
                 .is_some_and(|view| view.terminal_id == id);
             if floating {
-                if let Some((_, _, w, h)) =
-                    floating_terminal_rect_with(width, height, &self.active_config.ui.terminal)
+                if let Some(layout) =
+                    floating_terminal_layout(width, height, &self.editor.ui_config().terminal)
                 {
-                    cols = w.saturating_sub(2).max(1);
-                    rows = h.saturating_sub(3).max(1);
+                    cols = layout.content_cols;
+                    rows = layout.content_rows;
                 }
             } else {
                 for rect in self.editor.layout(width, area_h) {
@@ -1798,7 +2284,7 @@ impl App {
                     let bid = win.buffer_id();
                     if self.editor.buffer(bid).and_then(|b| b.terminal_id()) == Some(id) {
                         cols = rect.width.max(1);
-                        rows = if rect.height >= 2 { rect.height - 1 } else { 1 };
+                        rows = rect.height.max(1);
                         break;
                     }
                 }
@@ -1860,7 +2346,7 @@ impl App {
                 continue;
             };
             let cols = r.width.max(1);
-            let rows = if r.height >= 2 { r.height - 1 } else { 1 };
+            let rows = r.height.max(1);
             let pixel_width = if cell_w > 0 {
                 (u32::from(cols) * u32::from(cell_w)).min(u32::from(u16::MAX)) as u16
             } else {
@@ -1886,11 +2372,11 @@ impl App {
         }
         // Floating terminal geometry follows terminal resizes.
         if let Some(view) = self.editor.floating_terminal() {
-            if let Some((_, _, w, h)) =
-                floating_terminal_rect_with(width, height, &self.active_config.ui.terminal)
+            if let Some(layout) =
+                floating_terminal_layout(width, height, &self.editor.ui_config().terminal)
             {
-                let cols = w.saturating_sub(2).max(1);
-                let rows = h.saturating_sub(3).max(1);
+                let cols = layout.content_cols;
+                let rows = layout.content_rows;
                 let geometry = terminal_geometry(
                     cols,
                     rows,
@@ -1982,10 +2468,11 @@ fn global_terminal_action(
     Some(editor.global_terminal_toggle())
 }
 
-fn compute_key_hints_for(
+fn compute_key_hints_for_with_root(
     editor: &Editor,
     mappings: &MappingEngine,
     suppressed: bool,
+    root_view: bool,
 ) -> Option<lugide_core::keyhints::KeyHintState> {
     if suppressed {
         return None;
@@ -1993,7 +2480,8 @@ fn compute_key_hints_for(
     if !editor.effective_options(editor.active_window_id()).keyhint {
         return None;
     }
-    let mode = mapping_mode_for(editor.mode());
+    let editor_mode = mapping_mode_for(editor.mode());
+    let mode = mappings.pending_mode().unwrap_or(editor_mode);
     if !mappings.pending_keys().is_empty() {
         if let Some(hints) = lugide_core::keyhints::compute_key_hints(
             mode,
@@ -2003,7 +2491,23 @@ fn compute_key_hints_for(
             return Some(hints);
         }
     }
+    if root_view {
+        if let Some(hints) =
+            lugide_core::keyhints::compute_root_key_hints(mode, mappings.mappings())
+        {
+            return Some(hints);
+        }
+    }
     lugide_core::keyhints::compute_editor_key_hints(editor)
+}
+
+#[cfg(test)]
+fn compute_key_hints_for(
+    editor: &Editor,
+    mappings: &MappingEngine,
+    suppressed: bool,
+) -> Option<lugide_core::keyhints::KeyHintState> {
+    compute_key_hints_for_with_root(editor, mappings, suppressed, false)
 }
 
 fn terminal_mapped_ex_text(keys: &[KeyEvent]) -> Option<String> {
@@ -2204,7 +2708,7 @@ fn map_mode_char(mode: MapMode) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lugide_config::MappingConfig;
+    use lugide_config::{MappingConfig, Options};
 
     #[test]
     fn default_leader_mappings_and_keyhints_come_from_registry() {
@@ -2681,5 +3185,245 @@ mod tests {
         let hints = compute_key_hints_for(&editor, &engine, false).expect("terminal hints");
         assert_eq!(hints.mode, MapMode::Terminal);
         assert_eq!(hints.entries[0].next_key, "x");
+    }
+
+    #[test]
+    fn backspace_rewinds_which_key_prefixes_without_leaving_pending_state() {
+        let config = Config::default();
+        let (mut engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty());
+        let now = Instant::now();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), now),
+            Resolution::Pending
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char('f'), now),
+            Resolution::Pending
+        );
+        let leader_hints = lugide_core::keyhints::compute_key_hints(
+            MapMode::Normal,
+            engine.pending_keys(),
+            engine.mappings(),
+        )
+        .unwrap();
+        assert_eq!(leader_hints.prefix, "<Space>f");
+        assert!(leader_hints.entries.iter().any(|e| e.next_key == "f"));
+
+        // Rewind one level to the Leader view.
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Backspace), now),
+            Resolution::Rewound
+        );
+        assert_eq!(engine.pending_keys(), &[KeyEvent::char(' ')]);
+        let hints = lugide_core::keyhints::compute_key_hints(
+            MapMode::Normal,
+            engine.pending_keys(),
+            engine.mappings(),
+        )
+        .unwrap();
+        assert_eq!(hints.prefix, "<Space>");
+        assert!(hints.entries.iter().any(|e| e.next_key == "f"));
+
+        // Rewind again to the empty root and show the root mapping view.
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Backspace), now),
+            Resolution::Rewound
+        );
+        assert!(engine.pending_keys().is_empty());
+        let editor = Editor::new(Options::default(), std::env::temp_dir());
+        let root = compute_key_hints_for_with_root(&editor, &engine, false, true)
+            .expect("root mapping view");
+        assert_eq!(root.prefix, "(root)");
+        assert!(root.entries.iter().any(|entry| entry.next_key == "<Space>"));
+        // With no active prefix, Backspace is ordinary input again.
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Backspace), now),
+            Resolution::Unmatched
+        );
+    }
+
+    #[test]
+    fn native_prefix_backspace_rewinds_layers_and_never_edits_text() {
+        let mut editor = Editor::new(Options::default(), std::env::temp_dir());
+        editor.handle_key(KeyEvent::char('i'));
+        for ch in "abc".chars() {
+            editor.handle_key(KeyEvent::char(ch));
+        }
+        editor.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(editor.current_buffer().text(), "abc");
+
+        // Operator + text object rewinds to operator first.
+        editor.handle_key(KeyEvent::char('d'));
+        editor.handle_key(KeyEvent::char('i'));
+        let hints = lugide_core::keyhints::compute_editor_key_hints(&editor).unwrap();
+        assert_eq!(hints.prefix, "di");
+        assert!(editor.rewind_native_prefix());
+        let hints = lugide_core::keyhints::compute_editor_key_hints(&editor).unwrap();
+        assert_eq!(hints.prefix, "d");
+        assert!(editor.rewind_native_prefix());
+        assert!(!editor.has_active_native_sequence());
+        assert!(lugide_core::keyhints::compute_editor_key_hints(&editor).is_none());
+        assert_eq!(editor.current_buffer().text(), "abc");
+
+        // Insert register prompt rewinds without inserting or deleting text.
+        editor.handle_key(KeyEvent::char('i'));
+        editor.handle_key(KeyEvent::ctrl('r'));
+        assert!(editor.has_active_native_sequence());
+        assert!(editor.rewind_native_prefix());
+        assert!(!editor.has_active_native_sequence());
+        assert_eq!(editor.current_buffer().text(), "abc");
+    }
+
+    #[test]
+    fn mapping_mutations_and_leader_changes_stay_synchronized_with_keyhints() {
+        let mut engine = MappingEngine::new();
+        let now = Instant::now();
+        engine.set_leader(Some(KeyEvent::char(';')));
+        let lhs = engine.parse_keys("<Leader>x").unwrap();
+        engine
+            .set_mapping_with_description(
+                MapMode::Normal,
+                lhs,
+                engine.parse_keys(":w<CR>").unwrap(),
+                false,
+                Some("Leader x".to_string()),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(';'), now),
+            Resolution::Pending
+        );
+        let hints = compute_key_hints_for(
+            &Editor::new(Options::default(), std::env::temp_dir()),
+            &engine,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hints.prefix, ";");
+        assert!(hints.entries.iter().any(|e| e.next_key == "x"));
+
+        // Changing the leader reparses new mappings under the new prefix and
+        // the displayed hints follow the live registry.
+        engine.set_leader(Some(KeyEvent::char(',')));
+        let new_lhs = engine.parse_keys("<Leader>y").unwrap();
+        engine
+            .set_mapping_with_description(
+                MapMode::Normal,
+                new_lhs,
+                engine.parse_keys(":q<CR>").unwrap(),
+                false,
+                Some("Leader y".to_string()),
+            )
+            .unwrap();
+        engine.clear_pending();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(','), now),
+            Resolution::Pending
+        );
+        let hints = compute_key_hints_for(
+            &Editor::new(Options::default(), std::env::temp_dir()),
+            &engine,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hints.prefix, ",");
+        assert!(hints.entries.iter().any(|e| e.next_key == "y"));
+        assert!(!hints.entries.iter().any(|e| e.next_key == "x"));
+
+        // Removing a mapping while its prefix is pending drops stale hints.
+        let remove_lhs = engine.parse_keys("<Leader>y").unwrap();
+        engine.remove_mapping(MapMode::Normal, &remove_lhs);
+        assert!(engine.pending_keys().is_empty());
+        assert!(compute_key_hints_for(
+            &Editor::new(Options::default(), std::env::temp_dir()),
+            &engine,
+            false
+        )
+        .is_none());
+        // Replacing a prefix mapping updates its displayed description.
+        let lhs = engine.parse_keys(",z").unwrap();
+        engine
+            .set_mapping_with_description(
+                MapMode::Normal,
+                lhs.clone(),
+                engine.parse_keys(":w<CR>").unwrap(),
+                false,
+                Some("Old action".to_string()),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(','), now),
+            Resolution::Pending
+        );
+        engine
+            .set_mapping_with_description(
+                MapMode::Normal,
+                lhs,
+                engine.parse_keys(":q<CR>").unwrap(),
+                false,
+                Some("New action".to_string()),
+            )
+            .unwrap();
+        let hints = compute_key_hints_for(
+            &Editor::new(Options::default(), std::env::temp_dir()),
+            &engine,
+            false,
+        )
+        .unwrap();
+        assert!(hints.entries.iter().any(|e| e.description == "New action"));
+        assert!(!hints.entries.iter().any(|e| e.description == "Old action"));
+    }
+
+    #[test]
+    fn changing_configured_leader_reparses_effective_mappings_and_hints() {
+        let config = Config {
+            leader: ";".to_string(),
+            ..Config::default()
+        };
+        let (mut semicolon_engine, errors) = create_mapping_engine(&config);
+        assert!(errors.is_empty());
+        let now = Instant::now();
+        assert_eq!(
+            semicolon_engine.resolve(MapMode::Normal, KeyEvent::char(';'), now),
+            Resolution::Pending
+        );
+        let hints = compute_key_hints_for(
+            &Editor::new(Options::default(), std::env::temp_dir()),
+            &semicolon_engine,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hints.prefix, ";");
+        assert!(hints.entries.iter().any(|entry| entry.next_key == "f"));
+        semicolon_engine.clear_pending();
+        assert_eq!(
+            semicolon_engine.resolve(MapMode::Normal, KeyEvent::char(' '), now),
+            Resolution::Unmatched
+        );
+
+        let comma_config = Config {
+            leader: ",".to_string(),
+            ..Config::default()
+        };
+        let (mut comma_engine, errors) = create_mapping_engine(&comma_config);
+        assert!(errors.is_empty());
+        assert_eq!(
+            comma_engine.resolve(MapMode::Normal, KeyEvent::char(','), now),
+            Resolution::Pending
+        );
+        let hints = compute_key_hints_for(
+            &Editor::new(Options::default(), std::env::temp_dir()),
+            &comma_engine,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hints.prefix, ",");
+        assert!(hints.entries.iter().any(|entry| entry.next_key == "f"));
+        comma_engine.clear_pending();
+        assert_eq!(
+            comma_engine.resolve(MapMode::Normal, KeyEvent::char(';'), now),
+            Resolution::Unmatched
+        );
     }
 }

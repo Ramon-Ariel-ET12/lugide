@@ -1,14 +1,47 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ignore::WalkBuilder;
+use regex::{Regex, RegexBuilder};
 
-use crate::types::{FinderItem, FinderKind};
+use crate::types::{FinderItem, FinderKind, FinderLocation, FinderMatch};
 
-/// Extensible item source. `collect` runs on a background thread and must
-/// check `cancel` regularly so `FinderSession::drop` stays responsive.
+/// Maximum bytes inspected for one grep file.
+pub const GREP_MAX_FILE_BYTES: u64 = 512 * 1024;
+/// Maximum characters kept in one grep snippet/subtitle.
+pub const GREP_SNIPPET_CHARS: usize = 160;
+
+/// Extensible item source. Default providers collect items once and are scored
+/// by the fuzzy engine. Query-driven providers (such as live grep) override
+/// `is_query_driven` and `search_query` to perform cancellable live searches.
 pub trait SearchProvider: Send + 'static {
     fn collect(&self, cancel: &AtomicBool) -> Vec<FinderItem>;
+
+    fn kind(&self) -> FinderKind {
+        FinderKind::Files
+    }
+
+    fn is_query_driven(&self) -> bool {
+        false
+    }
+
+    fn search_query(&self, query: &str, cancel: &AtomicBool) -> Vec<FinderMatch> {
+        let _ = (query, cancel);
+        Vec::new()
+    }
+}
+
+/// Build the smartcase regex used by live grep and preview highlight.
+pub(crate) fn compile_smartcase_regex(query: &str) -> Option<Regex> {
+    if query.is_empty() {
+        return None;
+    }
+    let has_uppercase = query.chars().any(char::is_uppercase);
+    RegexBuilder::new(query)
+        .case_insensitive(!has_uppercase)
+        .multi_line(false)
+        .build()
+        .ok()
 }
 
 /// File walker rooted at a directory.
@@ -59,6 +92,82 @@ impl SearchProvider for FileProvider {
             self.max_items,
             cancel,
         )
+    }
+
+    fn kind(&self) -> FinderKind {
+        FinderKind::Files
+    }
+}
+
+/// Files from the nearest enclosing git repository (no git subprocesses).
+/// Returns no items when the start directory is not inside a git work tree.
+#[derive(Debug, Clone)]
+pub struct GitFilesProvider {
+    pub start: PathBuf,
+    pub root: Option<PathBuf>,
+    pub hidden: bool,
+    pub max_items: usize,
+}
+
+impl GitFilesProvider {
+    pub fn new(start: impl Into<PathBuf>) -> Self {
+        let start = start.into();
+        let root = find_git_root(&start);
+        Self {
+            start,
+            root,
+            hidden: false,
+            max_items: 50_000,
+        }
+    }
+
+    pub fn hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    pub fn max_items(mut self, max_items: usize) -> Self {
+        self.max_items = max_items;
+        self
+    }
+}
+
+fn find_git_root(start: &Path) -> Option<PathBuf> {
+    let mut current = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(start)
+    };
+    if current.is_file() {
+        current.pop();
+    }
+    loop {
+        if current.join(".git").exists() {
+            return Some(current);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
+impl SearchProvider for GitFilesProvider {
+    fn collect(&self, cancel: &AtomicBool) -> Vec<FinderItem> {
+        let Some(root) = &self.root else {
+            return Vec::new();
+        };
+        walk_provider(
+            root,
+            FinderKind::GitFiles,
+            self.hidden,
+            true,
+            self.max_items,
+            cancel,
+        )
+    }
+
+    fn kind(&self) -> FinderKind {
+        FinderKind::GitFiles
     }
 }
 
@@ -111,6 +220,10 @@ impl SearchProvider for DirectoryProvider {
             cancel,
         )
     }
+
+    fn kind(&self) -> FinderKind {
+        FinderKind::Directories
+    }
 }
 
 /// Caller-supplied items such as open buffers or recent files. Order is
@@ -139,6 +252,198 @@ impl SearchProvider for StaticProvider {
             return Vec::new();
         }
         self.items.clone()
+    }
+
+    fn kind(&self) -> FinderKind {
+        self.items
+            .first()
+            .map(|item| item.kind)
+            .unwrap_or(FinderKind::Files)
+    }
+}
+
+/// Native live grep provider: walks the workspace with `ignore` rules and
+/// searches file contents with a smartcase regex. Runs entirely in-process and
+/// checks cancellation between files, lines, and matches.
+#[derive(Debug, Clone)]
+pub struct GrepProvider {
+    pub root: PathBuf,
+    pub hidden: bool,
+    pub respect_gitignore: bool,
+    pub max_files: usize,
+    pub max_matches: usize,
+    pub max_file_bytes: u64,
+}
+
+impl GrepProvider {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            hidden: false,
+            respect_gitignore: true,
+            max_files: 20_000,
+            max_matches: 500,
+            max_file_bytes: GREP_MAX_FILE_BYTES,
+        }
+    }
+
+    pub fn hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    pub fn respect_gitignore(mut self, respect: bool) -> Self {
+        self.respect_gitignore = respect;
+        self
+    }
+
+    pub fn max_files(mut self, max_files: usize) -> Self {
+        self.max_files = max_files;
+        self
+    }
+
+    pub fn max_matches(mut self, max_matches: usize) -> Self {
+        self.max_matches = max_matches;
+        self
+    }
+}
+
+impl SearchProvider for GrepProvider {
+    fn collect(&self, _cancel: &AtomicBool) -> Vec<FinderItem> {
+        Vec::new()
+    }
+
+    fn kind(&self) -> FinderKind {
+        FinderKind::Grep
+    }
+
+    fn is_query_driven(&self) -> bool {
+        true
+    }
+
+    fn search_query(&self, query: &str, cancel: &AtomicBool) -> Vec<FinderMatch> {
+        if query.trim().is_empty() || cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Some(regex) = compile_smartcase_regex(query) else {
+            return Vec::new();
+        };
+        let mut builder = WalkBuilder::new(&self.root);
+        builder
+            .hidden(!self.hidden)
+            .follow_links(false)
+            .ignore(false)
+            .parents(self.respect_gitignore)
+            .git_ignore(self.respect_gitignore)
+            .git_global(self.respect_gitignore)
+            .git_exclude(self.respect_gitignore)
+            .require_git(false);
+        let mut results = Vec::new();
+        let mut files_seen = 0usize;
+        'walk: for entry in builder.build() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if results.len() >= self.max_matches || files_seen >= self.max_files {
+                break;
+            }
+            let Ok(entry) = entry else { continue };
+            if entry.depth() == 0 {
+                continue;
+            }
+            let Some(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() || file_type.is_symlink() {
+                continue;
+            }
+            files_seen += 1;
+            let path = entry.path().to_path_buf();
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.len() > self.max_file_bytes {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if bytes.len() as u64 > self.max_file_bytes {
+                continue;
+            }
+            if bytes.iter().take(8192).any(|byte| *byte == 0) {
+                continue;
+            }
+            let Ok(content) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let relative = path
+                .strip_prefix(&self.root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (line_idx, line) in content.split('\n').enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break 'walk;
+                }
+                if results.len() >= self.max_matches {
+                    break 'walk;
+                }
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                let mut matches = regex.find_iter(line);
+                let Some(first) = matches.next() else {
+                    continue;
+                };
+                let match_byte = first.start();
+                let column = line[..match_byte].chars().count();
+                let snippet = trim_snippet(line);
+                let snippet_matches = regex
+                    .find_iter(&snippet)
+                    .map(|found| {
+                        let start = snippet[..found.start()].chars().count() as u32;
+                        let end = snippet[..found.end()].chars().count() as u32;
+                        (start, end)
+                    })
+                    .collect::<Vec<_>>();
+                let prefix = format!("{}:{}  ", line_idx + 1, column + 1);
+                let prefix_chars = prefix.chars().count() as u32;
+                let mut subtitle_indices = Vec::new();
+                for (start, end) in &snippet_matches {
+                    for index in *start..*end {
+                        subtitle_indices.push(prefix_chars + index);
+                    }
+                }
+                subtitle_indices.sort_unstable();
+                subtitle_indices.dedup();
+                let item = FinderItem::new(
+                    format!("{}:{}:{}", path.display(), line_idx + 1, column + 1),
+                    relative.clone(),
+                    format!("{prefix}{snippet}"),
+                    Some(path.clone()),
+                    FinderKind::Grep,
+                )
+                .with_location(FinderLocation::new(line_idx, column))
+                .with_snippet(snippet);
+                results.push(FinderMatch {
+                    item,
+                    score: 0,
+                    indices: Vec::new(),
+                    subtitle_indices,
+                });
+            }
+        }
+        results
+    }
+}
+
+fn trim_snippet(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= GREP_SNIPPET_CHARS {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(GREP_SNIPPET_CHARS).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -181,9 +486,11 @@ fn walk_provider(
             continue;
         };
         let keep = match kind {
-            FinderKind::Files => file_type.is_file(),
+            FinderKind::Files | FinderKind::GitFiles => file_type.is_file(),
             FinderKind::Directories => file_type.is_dir(),
-            FinderKind::Buffers | FinderKind::Recent => false,
+            FinderKind::Grep | FinderKind::Buffers | FinderKind::Recent | FinderKind::Commands => {
+                false
+            }
         };
         if !keep || file_type.is_symlink() {
             continue;
@@ -193,13 +500,7 @@ fn walk_provider(
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let title = relative.to_string_lossy().replace('\\', "/");
         let id = path.to_string_lossy().into_owned();
-        items.push(FinderItem {
-            id,
-            title,
-            subtitle: String::new(),
-            path: Some(path),
-            kind,
-        });
+        items.push(FinderItem::new(id, title, String::new(), Some(path), kind));
     }
     items
 }

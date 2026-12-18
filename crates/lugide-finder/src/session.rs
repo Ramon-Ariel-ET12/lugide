@@ -17,6 +17,9 @@ struct SharedState {
     results: Vec<FinderMatch>,
     loading: bool,
     canceled: bool,
+    /// Cancellation flag for the in-flight query (set when the query changes
+    /// or the session closes). Query-driven providers check this frequently.
+    query_cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Asynchronous fuzzy-finder session. `new` returns immediately; collection and
@@ -49,6 +52,7 @@ impl FinderSession {
                 results: Vec::new(),
                 loading: true,
                 canceled: false,
+                query_cancel: None,
             }),
             Condvar::new(),
         ));
@@ -70,7 +74,9 @@ impl FinderSession {
     }
 
     /// Update the fuzzy query. Coalesces to the latest query and returns
-    /// without waiting for matching.
+    /// without waiting for matching. Previous results remain visible while the
+    /// new query computes, but a result for an obsolete generation can never
+    /// be published. The in-flight query is cancelled immediately.
     pub fn set_query(&mut self, query: &str) {
         let (lock, condition) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
@@ -80,13 +86,14 @@ impl FinderSession {
         if state.query == query {
             return;
         }
+        if let Some(previous) = state.query_cancel.take() {
+            previous.store(true, Ordering::SeqCst);
+        }
+        state.query_cancel = Some(Arc::new(AtomicBool::new(false)));
         state.query.clear();
         state.query.push_str(query);
         state.generation = state.generation.wrapping_add(1);
         state.loading = true;
-        // Never expose results for a previous query while the new query is
-        // being matched; bumping the version lets `poll` observe the clear.
-        state.results.clear();
         state.version = state.version.wrapping_add(1);
         condition.notify_all();
     }
@@ -123,6 +130,9 @@ impl FinderSession {
         let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
         state.canceled = true;
         state.loading = false;
+        if let Some(flag) = state.query_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
         condition.notify_all();
     }
 }
@@ -136,13 +146,32 @@ impl Drop for FinderSession {
     }
 }
 
+fn publish(
+    shared: &Arc<(Mutex<SharedState>, Condvar)>,
+    generation: u64,
+    results: Vec<FinderMatch>,
+) {
+    let (lock, _) = &**shared;
+    let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
+    if state.generation == generation && !state.canceled {
+        state.results = results;
+        state.version = state.version.wrapping_add(1);
+        state.loading = false;
+    }
+}
+
 fn worker_loop(
     provider: Box<dyn SearchProvider>,
     cancel: Arc<AtomicBool>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     limit: usize,
 ) {
-    let items = provider.collect(&cancel);
+    let query_driven = provider.is_query_driven();
+    let items = if query_driven {
+        Vec::new()
+    } else {
+        provider.collect(&cancel)
+    };
     let mut last_generation = u64::MAX;
 
     loop {
@@ -160,7 +189,11 @@ fn worker_loop(
                 if state.generation != last_generation {
                     last_generation = state.generation;
                     state.loading = true;
-                    break Some((state.query.clone(), state.generation));
+                    let query_cancel = state
+                        .query_cancel
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                    break Some((state.query.clone(), state.generation, query_cancel));
                 }
                 let (next_state, _timeout) = condition
                     .wait_timeout(state, Duration::from_millis(20))
@@ -169,39 +202,44 @@ fn worker_loop(
             }
         };
 
-        let Some((query, generation)) = next else {
+        let Some((query, generation, query_cancel)) = next else {
             break;
         };
 
-        let computed = compute_matches(&items, &query, limit, &cancel, || {
-            let (lock, _) = &*shared;
-            let state = lock.lock().unwrap_or_else(|err| err.into_inner());
-            state.generation != generation || state.canceled
-        });
-
-        let Some(results) = computed else {
+        if query_driven {
+            let results = provider.search_query(&query, &query_cancel);
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
-            continue;
-        };
-
-        if cancel.load(Ordering::SeqCst) {
-            break;
-        }
-
-        let (lock, _) = &*shared;
-        let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
-        if state.generation == generation && !state.canceled {
-            state.results = results;
-            state.version = state.version.wrapping_add(1);
-            state.loading = false;
+            if query_cancel.load(Ordering::SeqCst) {
+                continue;
+            }
+            publish(&shared, generation, results);
+        } else {
+            let computed = compute_matches(&items, &query, limit, &cancel, || {
+                let (lock, _) = &*shared;
+                let state = lock.lock().unwrap_or_else(|err| err.into_inner());
+                state.generation != generation || state.canceled
+            });
+            let Some(results) = computed else {
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                continue;
+            };
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            publish(&shared, generation, results);
         }
     }
 
     let (lock, _) = &*shared;
     let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
     state.loading = false;
+    if let Some(flag) = state.query_cancel.take() {
+        flag.store(true, Ordering::SeqCst);
+    }
     if cancel.load(Ordering::SeqCst) {
         state.canceled = true;
     }

@@ -8,3 +8,5 @@ license.workspace = true
 # Official matcher engine from the nucleo project (helix-editor/nucleo).
 nucleo-matcher = "0.3"
 ignore = "0.4"
+regex.workspace = true
+lugide-syntax.workspace = true

@@ -315,6 +315,12 @@ pub enum Action {
     FindRecent,
     /// Open the native directories fuzzy finder.
     FindDirectories,
+    /// Open the live grep fuzzy finder.
+    FindGrep,
+    /// Open the git-repository files fuzzy finder.
+    FindGitFiles,
+    /// Open the commands fuzzy finder.
+    FindCommands,
     /// Open an editable directory buffer for the current directory.
     OpenDirectory,
     /// Show message history.
@@ -353,6 +359,9 @@ impl Action {
             Action::FindBuffers => ":FindBuffers<CR>".to_string(),
             Action::FindRecent => ":FindRecent<CR>".to_string(),
             Action::FindDirectories => ":FindDirectories<CR>".to_string(),
+            Action::FindGrep => ":FindGrep<CR>".to_string(),
+            Action::FindGitFiles => ":FindGitFiles<CR>".to_string(),
+            Action::FindCommands => ":FindCommands<CR>".to_string(),
             Action::OpenDirectory => ":Directory<CR>".to_string(),
             Action::Messages => ":Messages<CR>".to_string(),
             Action::Keymaps => ":Keymaps<CR>".to_string(),
@@ -1616,7 +1625,7 @@ impl Default for CmdlineUiBuilder {
     fn default() -> Self {
         Self {
             enabled: true,
-            position: "bottom".to_string(),
+            position: "top".to_string(),
             width_percent: 80,
             min_width: 24,
             max_width: 120,
@@ -1748,7 +1757,7 @@ impl Default for SearchUiBuilder {
     fn default() -> Self {
         Self {
             enabled: true,
-            position: "bottom".to_string(),
+            position: "top".to_string(),
             width_percent: 80,
             min_width: 24,
             max_width: 120,
@@ -1869,6 +1878,7 @@ pub struct NotificationsUiBuilder {
     dismiss_on_escape: bool,
     spacing: usize,
     width: u16,
+    max_width_percent: u8,
     border: String,
     border_color: String,
     info_color: String,
@@ -1888,8 +1898,9 @@ impl Default for NotificationsUiBuilder {
             error_duration_ms: 8000,
             persist_errors: true,
             dismiss_on_escape: true,
-            spacing: 1,
-            width: 44,
+            spacing: 0,
+            width: 120,
+            max_width_percent: 45,
             border: "rounded".to_string(),
             border_color: "cyan".to_string(),
             info_color: "cyan".to_string(),
@@ -1947,6 +1958,11 @@ impl NotificationsUiBuilder {
         self
     }
 
+    pub fn max_width_percent(&mut self, value: u8) -> &mut Self {
+        self.max_width_percent = value;
+        self
+    }
+
     pub fn border(&mut self, value: impl Into<String>) -> &mut Self {
         self.border = value.into();
         self
@@ -1994,9 +2010,14 @@ impl NotificationsUiBuilder {
         if self.spacing > 4 {
             return Err("notifications spacing must be between 0 and 4".into());
         }
-        if !(16..=120).contains(&self.width) {
-            return Err("notifications width must be between 16 and 120".into());
+        if !(4..=240).contains(&self.width) {
+            return Err("notifications width must be between 4 and 240".into());
         }
+        validate_ui_percent_min(
+            "notifications max_width_percent",
+            self.max_width_percent,
+            10,
+        )?;
         Ok(())
     }
 
@@ -2019,6 +2040,8 @@ impl NotificationsUiBuilder {
         output.push_str(&self.spacing.to_string());
         output.push_str(",\"width\":");
         output.push_str(&self.width.to_string());
+        output.push_str(",\"max_width_percent\":");
+        output.push_str(&self.max_width_percent.to_string());
         output.push_str(",\"border\":");
         push_json_string(output, &self.border);
         output.push_str(",\"border_color\":");
@@ -2133,8 +2156,8 @@ pub struct TerminalUiBuilder {
 impl Default for TerminalUiBuilder {
     fn default() -> Self {
         Self {
-            width_percent: 75,
-            height_percent: 75,
+            width_percent: 80,
+            height_percent: 80,
             min_width: 32,
             min_height: 8,
             border: "rounded".to_string(),
@@ -2225,6 +2248,131 @@ impl TerminalUiBuilder {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinderUiBuilder {
+    width_percent: u8,
+    height_percent: u8,
+    min_width: u16,
+    min_height: u16,
+    border: String,
+    border_color: String,
+    title_color: String,
+    background: Option<String>,
+    preview: bool,
+    preview_width_percent: u8,
+}
+
+impl Default for FinderUiBuilder {
+    fn default() -> Self {
+        Self {
+            width_percent: 88,
+            height_percent: 85,
+            min_width: 40,
+            min_height: 10,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            background: None,
+            preview: true,
+            preview_width_percent: 60,
+        }
+    }
+}
+
+impl FinderUiBuilder {
+    pub fn width_percent(&mut self, value: u8) -> &mut Self {
+        self.width_percent = value;
+        self
+    }
+
+    pub fn height_percent(&mut self, value: u8) -> &mut Self {
+        self.height_percent = value;
+        self
+    }
+
+    pub fn min_width(&mut self, value: u16) -> &mut Self {
+        self.min_width = value;
+        self
+    }
+
+    pub fn min_height(&mut self, value: u16) -> &mut Self {
+        self.min_height = value;
+        self
+    }
+
+    pub fn border(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border = value.into();
+        self
+    }
+
+    pub fn border_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.border_color = value.into();
+        self
+    }
+
+    pub fn title_color(&mut self, value: impl Into<String>) -> &mut Self {
+        self.title_color = value.into();
+        self
+    }
+
+    pub fn background(&mut self, value: impl Into<String>) -> &mut Self {
+        self.background = Some(value.into());
+        self
+    }
+
+    pub fn preview(&mut self, value: bool) -> &mut Self {
+        self.preview = value;
+        self
+    }
+
+    pub fn preview_width_percent(&mut self, value: u8) -> &mut Self {
+        self.preview_width_percent = value;
+        self
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_percent_min("finder width_percent", self.width_percent, 50)?;
+        validate_ui_percent_min("finder height_percent", self.height_percent, 50)?;
+        validate_ui_border("finder", &self.border)?;
+        validate_ui_color("finder border_color", &self.border_color)?;
+        validate_ui_color("finder title_color", &self.title_color)?;
+        validate_ui_color_opt("finder background", &self.background)?;
+        if self.min_width < 24 || self.min_height < 6 {
+            return Err("finder min_width/min_height are too small (min 24x6)".into());
+        }
+        validate_ui_percent_min(
+            "finder preview_width_percent",
+            self.preview_width_percent,
+            25,
+        )?;
+        Ok(())
+    }
+
+    fn write_json(&self, output: &mut String) {
+        output.push_str("{\"width_percent\":");
+        output.push_str(&self.width_percent.to_string());
+        output.push_str(",\"height_percent\":");
+        output.push_str(&self.height_percent.to_string());
+        output.push_str(",\"min_width\":");
+        output.push_str(&self.min_width.to_string());
+        output.push_str(",\"min_height\":");
+        output.push_str(&self.min_height.to_string());
+        output.push_str(",\"border\":");
+        push_json_string(output, &self.border);
+        output.push_str(",\"border_color\":");
+        push_json_string(output, &self.border_color);
+        output.push_str(",\"title_color\":");
+        push_json_string(output, &self.title_color);
+        output.push_str(",\"background\":");
+        push_json_option(output, &self.background);
+        output.push_str(",\"preview\":");
+        output.push_str(bool_text(self.preview));
+        output.push_str(",\"preview_width_percent\":");
+        output.push_str(&self.preview_width_percent.to_string());
+        output.push('}');
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UiBuilder {
     keyhints: KeyHintsUiBuilder,
@@ -2233,6 +2381,7 @@ pub struct UiBuilder {
     notifications: NotificationsUiBuilder,
     popup: PopupUiBuilder,
     terminal: TerminalUiBuilder,
+    finder: FinderUiBuilder,
 }
 
 impl UiBuilder {
@@ -2260,6 +2409,10 @@ impl UiBuilder {
         &mut self.terminal
     }
 
+    pub fn finder(&mut self) -> &mut FinderUiBuilder {
+        &mut self.finder
+    }
+
     fn validate(&self) -> Result<(), String> {
         self.keyhints.validate()?;
         self.cmdline.validate()?;
@@ -2267,6 +2420,7 @@ impl UiBuilder {
         self.notifications.validate()?;
         self.popup.validate()?;
         self.terminal.validate()?;
+        self.finder.validate()?;
         Ok(())
     }
 
@@ -2283,6 +2437,8 @@ impl UiBuilder {
         self.popup.write_json(output);
         output.push_str(",\"terminal\":");
         self.terminal.write_json(output);
+        output.push_str(",\"finder\":");
+        self.finder.write_json(output);
         output.push('}');
     }
 }
@@ -2324,11 +2480,15 @@ fn validate_ui_color_opt(context: &str, value: &Option<String>) -> Result<(), St
 }
 
 fn validate_ui_percent(context: &str, value: u8) -> Result<(), String> {
-    if (10..=100).contains(&value) {
+    validate_ui_percent_min(context, value, 10)
+}
+
+fn validate_ui_percent_min(context: &str, value: u8, min: u8) -> Result<(), String> {
+    if (min..=100).contains(&value) {
         Ok(())
     } else {
         Err(format!(
-            "{context}: percentage must be between 10 and 100 (got {value})"
+            "{context}: percentage must be between {min} and 100 (got {value})"
         ))
     }
 }
@@ -2716,8 +2876,10 @@ mod tests {
         assert!(snapshot.contains("\"keyhint\":true"));
         assert!(snapshot.contains("\"statusline\":{\"enabled\":true"));
         assert!(snapshot.contains("\"ui\":{\"keyhints\":{\"enabled\":true,\"transparent\":true"));
-        assert!(snapshot.contains("\"terminal\":{\"width_percent\":75,\"height_percent\":75"));
+        assert!(snapshot.contains("\"terminal\":{\"width_percent\":80,\"height_percent\":80"));
         assert!(snapshot.contains("\"notifications\":{\"enabled\":true,\"position\":\"top_right\""));
+        assert!(snapshot.contains("\"max_width_percent\":45"));
+        assert!(snapshot.contains("\"finder\":{\"width_percent\":88,\"height_percent\":85"));
         for id in ["mode", "filename", "filetype", "position", "progress"] {
             assert!(snapshot.contains(&format!("\"id\":\"{id}\"")));
         }
@@ -2800,6 +2962,7 @@ mod tests {
             .dismiss_on_escape(false)
             .spacing(0)
             .width(36)
+            .max_width_percent(50)
             .level_colors("cyan", "green", "yellow", "red");
         builder
             .ui()
@@ -2815,6 +2978,17 @@ mod tests {
             .min_height(10)
             .border("double")
             .transparent();
+        builder
+            .ui()
+            .finder()
+            .width_percent(90)
+            .height_percent(82)
+            .min_width(44)
+            .min_height(12)
+            .preview(false)
+            .preview_width_percent(50)
+            .border("single")
+            .border_color("magenta");
         assert!(builder.validate().is_ok());
         let snapshot = builder.snapshot_json();
         assert!(snapshot.contains("\"transparent\":false"));
@@ -2828,6 +3002,9 @@ mod tests {
         assert!(snapshot.contains("\"persist_errors\":false"));
         assert!(snapshot.contains("\"selection_background\":\"magenta\""));
         assert!(snapshot.contains("\"width_percent\":60"));
+        assert!(snapshot.contains("\"max_width_percent\":50"));
+        assert!(snapshot.contains("\"finder\":{\"width_percent\":90,\"height_percent\":82"));
+        assert!(snapshot.contains("\"preview\":false"));
         assert!(snapshot.contains("\"background\":null"));
 
         let mut bad = ConfigBuilder::new();
@@ -2838,6 +3015,15 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad = ConfigBuilder::new();
         bad.ui().cmdline().min_width(20).max_width(10);
+        assert!(bad.validate().is_err());
+        let mut bad = ConfigBuilder::new();
+        bad.ui().notifications().max_width_percent(5);
+        assert!(bad.validate().is_err());
+        let mut bad = ConfigBuilder::new();
+        bad.ui().finder().preview_width_percent(10);
+        assert!(bad.validate().is_err());
+        let mut bad = ConfigBuilder::new();
+        bad.ui().finder().width_percent(20);
         assert!(bad.validate().is_err());
     }
 

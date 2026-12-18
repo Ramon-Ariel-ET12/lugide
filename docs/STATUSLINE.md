@@ -6,7 +6,10 @@ required.
 
 ## Default layout
 
-Each window renders a one-row statusline with three sections:
+Lugide renders exactly one global one-row statusline at the absolute bottom of
+the editor viewport (above nothing; floating cards and split windows never
+render their own duplicate statuslines). It follows the active editor/terminal
+context and macro recording indicator, with three sections:
 
 - **Left**: colored mode block, filename, relevant parent path, `[+]` when
   modified, `[RO]` when the backing file is read-only, and context badges for
@@ -27,7 +30,8 @@ resize), not by polling.
 Narrow terminals are handled by dropping lower-priority components first
 (path, line ending, encoding, progress, context columns) so mode, filename,
 filetype and cursor position stay readable; if even a single component is too
-wide it is clipped safely. Inactive window statuslines are dimmed.
+wide it is clipped safely. The statusline row is reserved by the layout manager
+so prompts, notifications, Which-Key, and floating terminals never overwrite it.
 
 ## Rust configuration customization
 

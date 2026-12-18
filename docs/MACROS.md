@@ -13,7 +13,7 @@ normal input pipeline, registers, counts, and undo.
 | `N@{register}` | Replay macro N times |
 | `@@` | Replay the last used macro |
 
-While recording, the bottom row shows `RECORDING @a`. The indicator clears when
+While recording, the single global statusline shows `RECORDING @a`. The indicator clears when
 recording stops, and a status message reports the recorded key count.
 
 Keys reaching the editor's Normal/Insert/Visual/Replace pipeline are recorded;

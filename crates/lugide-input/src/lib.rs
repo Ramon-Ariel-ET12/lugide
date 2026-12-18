@@ -264,6 +264,9 @@ pub enum Resolution {
     Pending,
     /// The pending sequence was explicitly cancelled (for example with Esc).
     Cancelled,
+    /// Backspace consumed as Which-Key navigation: the last pending key was
+    /// removed without forwarding anything to the editor/terminal.
+    Rewound,
     /// Resolved key events to feed to the editor/terminal, in order.
     Emit(Vec<KeyEvent>),
 }
@@ -336,6 +339,7 @@ impl MappingEngine {
             Some(index) => self.mappings[index] = mapping,
             None => self.mappings.push(mapping),
         }
+        self.normalize_pending();
         Ok(())
     }
 
@@ -370,6 +374,7 @@ impl MappingEngine {
             Some(index) => self.mappings[index] = mapping,
             None => self.mappings.push(mapping),
         }
+        self.normalize_pending();
         Ok(())
     }
 
@@ -380,6 +385,7 @@ impl MappingEngine {
             .position(|m| m.mode == mode && m.lhs.as_slice() == lhs)
         {
             self.mappings.remove(index);
+            self.normalize_pending();
             true
         } else {
             false
@@ -423,6 +429,31 @@ impl MappingEngine {
         self.pending_mode = Some(mode);
     }
 
+    /// Drop pending keys that no longer resolve to a live prefix after the
+    /// registry changed (mapping added/removed/overridden).
+    fn normalize_pending(&mut self) {
+        if self.pending.is_empty() {
+            self.pending_mode = None;
+            return;
+        }
+        let Some(mode) = self.pending_mode else {
+            self.clear_pending();
+            return;
+        };
+        while !self.pending.is_empty() && !self.has_prefix(mode, &self.pending) {
+            self.pending.pop();
+            // If a shorter prefix is itself an exact mapping, pending cannot
+            // wait there; drop the whole state so the caller re-resolves.
+            if !self.pending.is_empty() && self.find_exact(mode, &self.pending).is_some() {
+                self.clear_pending();
+                return;
+            }
+        }
+        if self.pending.is_empty() {
+            self.pending_mode = None;
+        }
+    }
+
     /// Resolve one input key in the given mapping mode.
     ///
     /// Exact mappings dispatch immediately even if they are also prefixes of
@@ -433,6 +464,17 @@ impl MappingEngine {
 
         if self.pending_mode.is_some() && self.pending_mode != Some(mode) {
             self.clear_pending();
+        }
+
+        if !self.pending.is_empty() && self.pending_mode == Some(mode) && is_plain_backspace(&key) {
+            self.pending.pop();
+            while !self.pending.is_empty() && !self.has_prefix(mode, &self.pending) {
+                self.pending.pop();
+            }
+            if self.pending.is_empty() {
+                self.pending_mode = None;
+            }
+            return Resolution::Rewound;
         }
 
         let mut queue = VecDeque::new();
@@ -540,6 +582,10 @@ impl MappingEngine {
         self.pending.clear();
         self.pending_mode = None;
     }
+}
+
+fn is_plain_backspace(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Backspace) && !key.modifiers.ctrl && !key.modifiers.alt
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -828,5 +874,92 @@ mod tests {
             engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Esc), now),
             Resolution::Unmatched
         );
+    }
+
+    #[test]
+    fn backspace_rewinds_pending_prefixes_and_preserves_normal_backspace() {
+        let mut engine = MappingEngine::new();
+        engine
+            .set_mapping(MapMode::Normal, keys(" ff"), keys(":w<CR>"), false)
+            .unwrap();
+        engine
+            .set_mapping(MapMode::Normal, keys(" fg"), keys(":q<CR>"), false)
+            .unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), now),
+            Resolution::Pending
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char('f'), now),
+            Resolution::Pending
+        );
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Backspace), now),
+            Resolution::Rewound
+        );
+        assert_eq!(engine.pending_keys(), &keys(" ")[..]);
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Backspace), now),
+            Resolution::Rewound
+        );
+        assert!(engine.pending_keys().is_empty());
+        assert_eq!(engine.pending_mode(), None);
+        // Backspace with no active prefix is a normal key again.
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::plain(KeyCode::Backspace), now),
+            Resolution::Unmatched
+        );
+    }
+
+    #[test]
+    fn backspace_rewinds_pending_mappings_in_every_mode_and_never_forwards_keys() {
+        let now = Instant::now();
+        for mode in [
+            MapMode::Normal,
+            MapMode::Insert,
+            MapMode::Visual,
+            MapMode::Cmdline,
+            MapMode::Terminal,
+        ] {
+            let mut engine = MappingEngine::new();
+            engine
+                .set_mapping(mode, keys("jk"), keys("<Esc>"), false)
+                .unwrap();
+            assert_eq!(
+                engine.resolve(mode, KeyEvent::char('j'), now),
+                Resolution::Pending
+            );
+            assert_eq!(
+                engine.resolve(mode, KeyEvent::plain(KeyCode::Backspace), now),
+                Resolution::Rewound
+            );
+            assert!(engine.pending_keys().is_empty());
+            // Now that no prefix is active, Backspace is ordinary input again.
+            assert_eq!(
+                engine.resolve(mode, KeyEvent::plain(KeyCode::Backspace), now),
+                Resolution::Unmatched
+            );
+        }
+    }
+
+    #[test]
+    fn mapping_removal_drops_only_invalidated_pending_prefixes() {
+        let mut engine = MappingEngine::new();
+        engine
+            .set_mapping(MapMode::Normal, keys(" ff"), keys(":w<CR>"), false)
+            .unwrap();
+        engine
+            .set_mapping(MapMode::Normal, keys(" fg"), keys(":q<CR>"), false)
+            .unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            engine.resolve(MapMode::Normal, KeyEvent::char(' '), now),
+            Resolution::Pending
+        );
+        engine.remove_mapping(MapMode::Normal, &keys(" fg"));
+        assert_eq!(engine.pending_keys(), &keys(" ")[..]);
+        engine.remove_mapping(MapMode::Normal, &keys(" ff"));
+        assert!(engine.pending_keys().is_empty());
     }
 }

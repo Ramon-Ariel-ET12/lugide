@@ -19,7 +19,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use lugide_config::TerminalUiConfig;
+use lugide_config::{TerminalUiConfig, UiConfig};
 use lugide_core::{Editor, WindowId, WindowRect};
 use lugide_input::{KeyCode, KeyEvent, Modifiers};
 use lugide_terminal::{GraphicsCapabilities, GraphicsImage, TerminalManager};
@@ -60,21 +60,67 @@ impl GraphicsSupport {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FinderRow {
     pub title: String,
     pub subtitle: String,
     /// Character indices inside `title` to highlight.
     pub indices: Vec<u32>,
+    /// Character indices inside `subtitle` to highlight.
+    pub subtitle_indices: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinderPreviewHighlight {
+    /// Character range within the preview line.
+    pub start: usize,
+    pub end: usize,
+    pub group: lugide_syntax::HighlightGroup,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinderPreviewLine {
+    /// One-based original line number.
+    pub number: usize,
+    pub text: String,
+    pub syntax: Vec<FinderPreviewHighlight>,
+    /// All query matches on this line as character ranges.
+    pub matches: Vec<(usize, usize)>,
+    pub is_focus: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinderPreview {
+    /// File/path label shown in the preview column header.
+    pub title: String,
+    pub lines: Vec<FinderPreviewLine>,
+    pub first_line: usize,
+    pub total_lines: usize,
+    pub focused_line: Option<usize>,
+    /// Character range of the selected occurrence on the focused line.
+    pub selected_match: Option<(usize, usize)>,
+    pub truncated: bool,
+    pub loading: bool,
+    /// Fallback/status message when the preview has no lines.
+    pub message: Option<String>,
+    /// App-controlled vertical scroll offset within `lines`.
+    pub scroll: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinderDisplay {
     pub query: String,
+    /// Character cursor offset inside the query.
+    pub cursor: usize,
     pub kind_label: String,
     pub rows: Vec<FinderRow>,
     pub selected: usize,
     pub loading: bool,
+    /// Status text shown when there are no rows (empty query/no matches).
+    pub empty_text: Option<String>,
+    pub result_count: usize,
+    pub preview: Option<FinderPreview>,
+    pub preview_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,20 +151,20 @@ impl Overlay {
 }
 
 /// Geometry of the centered floating terminal panel: (x, y, width, height).
-/// Defaults to 75% of the editor width and available height, centered with
+/// Defaults to 80% of the editor width and available height, centered with
 /// sensible minimum dimensions clamped to small terminals.
 pub fn floating_terminal_rect(screen_w: u16, screen_h: u16) -> Option<(u16, u16, u16, u16)> {
     floating_terminal_rect_with(screen_w, screen_h, &TerminalUiConfig::default())
 }
 
 /// Geometry with explicit configured percentages and minimum dimensions.
-/// The available editor height excludes the bottom command/message row.
+/// The available editor height excludes the global statusline row.
 pub fn floating_terminal_rect_with(
     screen_w: u16,
     screen_h: u16,
     config: &TerminalUiConfig,
 ) -> Option<(u16, u16, u16, u16)> {
-    let area_h = screen_h.saturating_sub(1).max(1);
+    let area_h = screen_h.saturating_sub(ui::GLOBAL_STATUSLINE_HEIGHT).max(1);
     if screen_w < 8 || area_h < 4 {
         return None;
     }
@@ -131,36 +177,82 @@ pub fn floating_terminal_rect_with(
     Some((x, y, width, height))
 }
 
-/// Geometry for overlay/message pagers using the shared popup layout layer.
+/// Panel rect and terminal content (body) dimensions shared by rendering and
+/// PTY sizing. Card borders, integrated title, footer, and the global statusline
+/// are never counted as usable terminal content space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloatingTerminalLayout {
+    pub panel: Rect,
+    pub content_cols: u16,
+    pub content_rows: u16,
+}
+
+pub fn floating_terminal_layout(
+    screen_w: u16,
+    screen_h: u16,
+    config: &TerminalUiConfig,
+) -> Option<FloatingTerminalLayout> {
+    let (x, y, width, height) = floating_terminal_rect_with(screen_w, screen_h, config)?;
+    let panel = Rect::new(x, y, width, height);
+    let card = ui::card_layout(
+        panel,
+        ui::BorderKind::parse(&config.border),
+        true,
+        ui::Padding::none(),
+    );
+    Some(FloatingTerminalLayout {
+        panel,
+        content_cols: card.body.width.max(1),
+        content_rows: card.body.height.max(1),
+    })
+}
+
+/// Panel geometry for overlay/message pagers using the shared layout layer.
 pub fn overlay_rect(screen_w: u16, screen_h: u16) -> Rect {
-    ui::popup_rect(
-        Rect::new(0, 0, screen_w, screen_h),
-        ui::UiPosition::Center,
-        88,
-        40,
-        160,
-        screen_h.saturating_sub(4).max(5),
-        1,
+    let screen = Rect::new(0, 0, screen_w, screen_h);
+    let mut manager = ui::LayoutManager::new(screen);
+    manager
+        .place_centered(ui::SurfaceId::Overlay, 88, 85, 40, 7, 0)
+        .unwrap_or(screen)
+}
+
+/// Wrapped body width and visible rows for the overlay pager, matching the
+/// renderer exactly so scrolling maxima are correct after resizes.
+pub fn overlay_content_size(screen_w: u16, screen_h: u16, config: &UiConfig) -> (usize, usize) {
+    let screen = Rect::new(0, 0, screen_w, screen_h);
+    let mut manager = ui::LayoutManager::new(screen);
+    let Some(rect) = manager.place_centered(ui::SurfaceId::Overlay, 88, 85, 40, 7, 0) else {
+        return (1, 1);
+    };
+    let card = ui::card_layout(
+        rect,
+        ui::BorderKind::parse(&config.popup.border),
+        true,
+        ui::Padding::horizontal(1),
+    );
+    (
+        card.body.width.max(1) as usize,
+        card.body.height.max(1) as usize,
     )
 }
 
 #[cfg(test)]
 mod floating_tests {
-    use super::{floating_terminal_rect, floating_terminal_rect_with};
+    use super::{floating_terminal_layout, floating_terminal_rect, floating_terminal_rect_with};
     use lugide_config::TerminalUiConfig;
 
     #[test]
-    fn floating_terminal_geometry_is_75_percent_centered_and_clamped() {
+    fn floating_terminal_geometry_is_80_percent_centered_and_clamped() {
         let (x, y, w, h) = floating_terminal_rect(140, 40).expect("140x40");
-        assert_eq!(w, 105); // 75% of 140
-        assert_eq!(h, 29); // 75% of usable 39
+        assert_eq!(w, 112); // 80% of 140
+        assert_eq!(h, 31); // 80% of usable 39
         assert_eq!((x, y), ((140 - w) / 2, (39 - h) / 2));
         assert!(x > 0 && y > 0);
 
         // Resizing recalculates geometry and keeps the panel centered.
         let (x2, y2, w2, h2) = floating_terminal_rect(90, 25).expect("90x25");
-        assert_eq!(w2, 67);
-        assert_eq!(h2, 18);
+        assert_eq!(w2, 72);
+        assert_eq!(h2, 19);
         assert_eq!((x2, y2), ((90 - w2) / 2, (24 - h2) / 2));
 
         // Minimum dimensions clamp to the available area on small terminals.
@@ -168,10 +260,11 @@ mod floating_tests {
         assert_eq!(w_small, 20);
         assert_eq!(h_small, 8);
         let (_, _, w_large, h_large) = floating_terminal_rect(300, 120).expect("large");
-        assert_eq!(w_large, 225);
-        assert_eq!(h_large, 89);
+        assert_eq!(w_large, 240);
+        assert_eq!(h_large, 95);
 
-        // Configurable dimensions are honored.
+        // Configurable dimensions are honored and card chrome is excluded from
+        // the terminal body dimensions used for PTY rows/columns.
         let config = TerminalUiConfig {
             width_percent: 50,
             height_percent: 50,
@@ -181,6 +274,9 @@ mod floating_tests {
             floating_terminal_rect_with(120, 30, &config).expect("configured");
         assert_eq!(configured_w, 60);
         assert_eq!(configured_h, 14);
+        let layout = floating_terminal_layout(120, 30, &config).expect("layout");
+        assert_eq!(layout.content_cols, configured_w - 2);
+        assert_eq!(layout.content_rows, configured_h - 4);
 
         // Too-small terminals degrade safely instead of panicking.
         assert!(floating_terminal_rect(7, 10).is_none());

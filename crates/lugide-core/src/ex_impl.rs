@@ -150,7 +150,6 @@ impl Editor {
             ExCommand::Terminal { command } => self.open_floating_terminal_command(command),
             ExCommand::NoHighlightSearch => {
                 self.search.suppressed = true;
-                self.clear_status();
                 Vec::new()
             }
             ExCommand::Help { topic } => {
@@ -193,6 +192,9 @@ impl Editor {
                     FindKind::Buffers => crate::FinderKind::Buffers,
                     FindKind::Recent => crate::FinderKind::Recent,
                     FindKind::Directories => crate::FinderKind::Directories,
+                    FindKind::Grep => crate::FinderKind::Grep,
+                    FindKind::GitFiles => crate::FinderKind::GitFiles,
+                    FindKind::Commands => crate::FinderKind::Commands,
                 };
                 vec![EditorAction::OpenFinder { kind }]
             }
@@ -721,8 +723,6 @@ impl Editor {
         if clear {
             self.message_history.clear();
             self.notifications.clear();
-            self.status = None;
-            self.clear_status();
             return;
         }
         let content = self.message_history.format_for_display();

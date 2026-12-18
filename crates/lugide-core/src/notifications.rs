@@ -142,18 +142,7 @@ impl Editor {
 
     /// Remove expired notifications; returns true when the visible stack changed.
     pub fn expire_notifications(&mut self, now: Instant) -> bool {
-        let before = self.notifications.len();
-        let changed = self.notifications.expire(now);
-        if self.notifications.is_empty()
-            && before > 0
-            && self
-                .status
-                .as_ref()
-                .is_some_and(|message| message.level != MessageLevel::Error)
-        {
-            self.status = None;
-        }
-        changed
+        self.notifications.expire(now)
     }
 
     pub fn next_notification_expiry(&self, now: Instant) -> Option<Duration> {
@@ -162,7 +151,6 @@ impl Editor {
 
     pub fn dismiss_notifications(&mut self) {
         self.notifications.clear();
-        self.status = None;
     }
 
     pub fn normal_input_clean(&self) -> bool {

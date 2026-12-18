@@ -175,7 +175,7 @@ fn max_component_width(id: &str) -> usize {
         "progress" => 6,
         "encoding" => 10,
         "line_ending" => 6,
-        "mode" => 14,
+        "mode" => 22,
         _ => 32,
     }
 }

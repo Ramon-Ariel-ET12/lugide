@@ -28,42 +28,51 @@ to a verified host terminal.
 - **Editable directory buffers**: Oil.nvim-inspired buffers. Edit the listing
   like text and commit creates, renames, moves, copies, and confirmed
   transaction-safe deletes with `:w`.
-- **Native fuzzy finder**: nucleo-based asynchronous finder for files, open
-  buffers, recent files, and directories, with ignore-file awareness,
-  cancellation, and match highlighting.
+- **Native fuzzy finder**: Telescope-style two-column floating finder (80–90%
+  viewport) with live preview, syntax highlighting, match highlighting, and
+  preview scrolling for files, open buffers, recent files, directories, live
+  grep, git-repository files, and Ex commands, with ignore-file awareness,
+  cancellation of obsolete searches, and open-at-match-location.
 - **Macros**: `q{reg}` record, `q` stop, `@{reg}` replay, `N@{reg}` repeat,
   `@@` repeat last; recursive playback is rejected safely.
 - **Clipboard**: `"+`/`"*` registers use native clipboard APIs when available
   and OSC 52 copy fallback for SSH/remote terminals, with explicit errors when
   paste is unavailable.
 - **Discoverability**: native prefixes (`Ctrl-W`, `g`, `z`, operator-pending,
-  Visual, Insert `Ctrl-R`) and registered prefixes (including Space leader,
-  runtime, `.rs`, and extension mappings) open a persistent, full-width,
-  transparent-background keymap panel at the bottom. `<Leader>?` lists all
-  mappings. Redundant leader shortcuts were removed; native `Ctrl-W` remains
-  the primary window-management interface and `:FindFiles`/`<Leader>ff` is the
-  single file fuzzy finder.
-- **Native UI**: shared component/layout layer for popup command-line input with
-  completion, incremental search prompt with live match count, stacked
-  info/success/warning/error notifications, `:messages` history with wrapping,
-  confirmation dialogs, popup lists, and the fuzzy finder. All defaults work
-  without configuration and can be tuned through `.rs` builders.
+  Visual, Insert `Ctrl-R`, parameter prompts) and registered prefixes
+  (including Space leader, runtime, `.rs`, and extension mappings) open a
+  persistent, full-width, transparent-background Which-Key panel above the
+  global statusline. Backspace rewinds active prefixes down to a root mapping
+  view without editing text; hints stay synchronized with live registry and
+  leader changes. `<Leader>?` lists all mappings. Redundant leader shortcuts
+  were removed; native `Ctrl-W` remains the primary window-management interface
+  and `:FindFiles`/`<Leader>ff` remains the single file fuzzy finder.
+- **Native UI**: shared Card and layout-manager layer (header integrated in the
+  border, body, separated footer, focus styling, collision-aware placement) for
+  top command-line/search prompts, completion suggestions, compact
+  info/success/warning/error notifications capped at 45% viewport width,
+  `:messages` history, confirmation dialogs, popup lists, the two-column fuzzy
+  finder, and the floating terminal. All defaults work without configuration
+  and can be tuned through `.rs` builders.
 - **Wrapping-aware navigation**: Unicode- and tab-aware visual-line movement
   for `j`/`k`/`gj`/`gk`, half-page and page scrolling, insert-mode arrows, and
   terminal resize handling.
 - **Multicursor**: `Ctrl-N` selects successive occurrences, `Ctrl-P` removes
   the last, and simultaneous Insert edits are transactional with one undo
   group.
-- **Statusline**: default lualine-style segmented statusline with mode,
+- **Statusline**: one global lualine-style segmented statusline at the
+  absolute bottom (never duplicated in splits or floating panels) with mode,
   filename/path, filetype, modified/read-only state, cursor position, progress,
   search/selection counts, encoding/line ending, and directory/terminal context;
   customizable through Rust configuration.
 - **Buffers/windows/terminal**: splits, buffer management, atomic file saving,
-  centered floating PTY terminal (75% width/height by default) toggled globally
-  by `Ctrl-\` from Normal, Insert, Visual, operator-pending, Command-line, and
-  Terminal modes (Terminal intercepts before forwarding; same process reopens;
-  hide is separate from close), scrollback, bounded queues, pixel geometry, and
-  host-terminal graphics forwarding.
+  centered floating PTY Card (80% width/height of usable viewport by default, no
+  internal statusline) toggled globally by `Ctrl-\` from Normal, Insert, Visual,
+  operator-pending, Command-line, and Terminal modes (Terminal intercepts
+  before forwarding; same process reopens on hide; exit code 0/nonzero closes
+  and cleans up the panel and restores previous editor focus; close is separate
+  from hide), scrollback, bounded queues, pixel geometry, and host-terminal
+  graphics forwarding.
 - **Rust configuration and extensions**: native Cargo configuration project,
   transactional `:LugideRebuild`, and supervised extension worker processes.
 
@@ -101,12 +110,12 @@ No setup is required. Lugide starts with:
   and line ending,
 - Space leader mappings for the fuzzy finder, directory buffers, keymaps,
   saving, and messages,
-- `Ctrl-\` toggling a centered 75% floating terminal from every editor mode
-  while preserving its shell process when hidden,
-- a persistent, transparent full-width which-key panel for native and mapping
-  prefixes,
-- popup command-line/search prompts, stacked notifications, and shared popup
-  components.
+- `Ctrl-\` toggling a centered 80% floating terminal from every editor mode
+  while preserving its shell process when hidden and cleaning up on exit,
+- a persistent, transparent full-width Which-Key panel for native and mapping
+  prefixes with Backspace rewinding,
+- top-anchored command/search Cards, compact 45%-capped stacked notifications,
+  a two-column preview finder, and shared Card components.
 
 To customize, create a minimal Rust configuration project from inside Lugide:
 

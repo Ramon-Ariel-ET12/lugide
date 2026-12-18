@@ -4,8 +4,8 @@ use crate::search_state::SearchState;
 use crate::window::{LayoutNode, SplitDir};
 use crate::{
     Buffer, BufferId, CommandLine, Cursor, EditorAction, EditorEvent, ExtensionBufferInfo,
-    ExtensionCommandInfo, FileFormat, Message, MessageLevel, Mode, TerminalId, VisualSelection,
-    Window, WindowId, WindowRect,
+    ExtensionCommandInfo, FileFormat, MessageLevel, Mode, TerminalId, VisualSelection, Window,
+    WindowId, WindowRect,
 };
 use lugide_config::{
     canonical_option_name, is_boolean_option, OptionValue, Options, OptionsOverrides, UiConfig,
@@ -142,7 +142,6 @@ pub struct Editor {
     pub(crate) cmdline_search_origin: Option<Cursor>,
     pub(crate) cmdline_search_original_pattern: Option<String>,
     pub(crate) cmdline_search_original_suppressed: bool,
-    pub(crate) status: Option<Message>,
     pub(crate) message_history: crate::MessageHistory,
     pub(crate) confirm: Option<ConfirmState>,
     pub(crate) dir_confirm: Option<lugide_fs::FsPlan>,
@@ -195,7 +194,6 @@ impl Editor {
             cmdline_search_origin: None,
             cmdline_search_original_pattern: None,
             cmdline_search_original_suppressed: false,
-            status: None,
             message_history: crate::MessageHistory::default(),
             confirm: None,
             dir_confirm: None,
@@ -785,7 +783,6 @@ impl Editor {
         self.window_default_options = window_defaults;
         self.buffer_options.clear();
         self.window_options.clear();
-        self.clear_status();
     }
 
     pub(crate) fn effective_options_map(&self, window_id: WindowId) -> Options {
@@ -1331,10 +1328,6 @@ impl Editor {
             let wid = self.windows[i].id;
             self.ensure_cursor_visible(wid);
         }
-    }
-
-    pub(crate) fn clear_status(&mut self) {
-        self.status = None;
     }
 }
 

@@ -28,13 +28,16 @@ leader shortcut duplicates native window-management commands.
 
 Any valid incomplete shortcut prefix opens the full-width bottom which-key
 panel: Space leader mappings, custom/extension mappings, native `Ctrl-W`, `g`,
-`z`, operator-pending motions/text objects, Visual `g`, and Insert `Ctrl-R`.
-The panel is transparent by default and stays visible no matter how long you
-pause; it closes when the mapping completes, `Esc` cancels, or an unrelated key
-abandons the prefix. An ordinary standalone key with no continuation shows no
-panel. Press `<Leader>f` for nested hints. Runtime
-`:map`/`:nmap`/`:unmap`, Rust-configuration, and extension mappings update hints
-automatically.
+`z`, operator-pending motions/text objects, Visual `g`, Insert `Ctrl-R`, and
+parameter prefixes. The panel is transparent by default, sits above the global
+statusline, and stays visible no matter how long you pause; it closes when the
+mapping completes, `Esc` cancels, or an unrelated key abandons the prefix.
+During any pending mapping or native prefix, `Backspace` rewinds the last key
+(repeatedly down to the root mapping view) without editing text or forwarding
+to a PTY; normal `Backspace` works again when no prefix is active. An ordinary
+standalone key with no continuation shows no panel. Press `<Leader>f` for
+nested hints. Runtime `:map`/`:nmap`/`:unmap`, Rust-configuration rebuilds
+(including leader changes), and extension mappings update hints automatically.
 
 ## Modes
 
@@ -105,7 +108,7 @@ Text objects work with operators and in Visual mode:
 
 | Key | Action |
 |---|---|
-| `q{register}` | Start recording in Normal mode; bottom row shows `RECORDING @a` |
+| `q{register}` | Start recording in Normal mode; the global statusline shows `RECORDING @a` |
 | `q` | Stop recording |
 | `@{register}` | Replay macro through the normal input pipeline |
 | `N@{register}` | Replay N times |
@@ -207,21 +210,25 @@ Press `Ctrl-W` then:
 
 ## Command-line keys
 
-Command-line input appears in a popup with command suggestions. `Left`/`Right`/
-`Home`/`End`, `Backspace`, `Delete`, `Ctrl-W` (delete word), `Ctrl-U` (clear),
-`Up`/`Down` (history), `Tab`/`Shift-Tab` (cycle command completion), `Enter`
-(execute), `Esc`/`Ctrl-C` (cancel). Long input scrolls horizontally and the
-popup reflows on resize. Search (`/` `?`) uses the same prompt layer with live
-match count; typing previews matches incrementally, `Enter` commits, and `Esc`
-restores the prior cursor/pattern/highlight state. Disable via
+Command-line input appears in a top-anchored Card popup with command
+suggestions. `Left`/`Right`/`Home`/`End`, `Backspace`, `Delete`, `Ctrl-W`
+(delete word), `Ctrl-U` (clear), `Up`/`Down` (history), `Tab`/`Shift-Tab`
+(cycle command completion), `Enter` (execute), `Esc`/`Ctrl-C` (cancel). Long
+input scrolls horizontally and the popup reflows on resize. Search (`/` `?`)
+uses the same top prompt layer with live match count; typing previews matches
+incrementally, `Enter` commits, and `Esc` restores the prior
+cursor/pattern/highlight state. Disable via
 `config.ui().cmdline().enabled(false)` / `config.ui().search().enabled(false)`
-to fall back to the classic bottom row.
+to fall back to an inline top-anchored prompt (never a bottom command row).
 
 ## Finder keys
 
-While the fuzzy finder is open: type to filter, `Up`/`Down` or `Ctrl-P`/
-`Ctrl-N`/`Tab` move, `Enter` opens the selection, `Backspace` edits the query,
-`Ctrl-U` clears, `Esc`/`Ctrl-C` cancels. See [Fuzzy finder](FINDER.md).
+While the fuzzy finder is open: type to filter, `Left`/`Right`/`Home`/`End`
+and `Backspace`/`Delete`/`Ctrl-W`/`Ctrl-U` edit the query, `Up`/`Down` or
+`Ctrl-P`/`Ctrl-N`/`Tab`/`Shift-Tab` move the selection, `PageUp`/`PageDown`
+scroll the preview, `Enter` opens the selection at its target line/column (or
+pre-fills Ex for command results), and `Esc`/`Ctrl-C` cancels. See
+[Fuzzy finder](FINDER.md).
 
 ## Terminal mode keys
 
@@ -229,16 +236,20 @@ While the fuzzy finder is open: type to filter, `Up`/`Down` or `Ctrl-P`/
 Command-line, and Terminal modes; `:terminal [command]` opens the same floating
 panel. In Terminal mode, `Ctrl-\` is intercepted before forwarding to the shell
 and hides the floating panel while leaving the shell process and its state
-alive. Pressing `Ctrl-\` again reopens the same instance (restarting it if the
-process had exited). Hiding and closing are separate: hide with `Ctrl-\`;
-terminate and remove with `:TerminalClose` (or run `exit` in the shell and
-reopen to restart). Resizing the outer terminal recalculates the
-floating panel and PTY geometry. See [Integrated terminal](TERMINAL.md).
+alive. Pressing `Ctrl-\` again reopens the same instance. When the shell exits
+(code `0` or nonzero), the panel closes automatically, PTY/buffer state is
+cleaned up, focus returns to the previous editor window, and `Ctrl-\` opens a
+fresh shell. Hiding and closing are separate: hide with `Ctrl-\`; terminate a
+running process and remove the panel with `:TerminalClose`. The panel defaults
+to 80% x 80% of the usable viewport above the global statusline and has no
+internal statusline. Resizing the outer terminal recalculates panel and PTY
+geometry. See [Integrated terminal](TERMINAL.md).
 
 ## Statusline
 
-Lugide renders a default lualine-style segmented statusline for every window.
-It shows mode, filename/path, modified/read-only state, filetype, cursor
-position, progress, search count, selection, encoding, line ending, and
+Lugide renders exactly one global lualine-style segmented statusline at the
+absolute bottom of the viewport (panels and splits never embed duplicates). It
+shows mode/recording state, filename/path, modified/read-only state, filetype,
+cursor position, progress, search count, selection, encoding, line ending, and
 directory/terminal context, adapting to narrow widths. Customize it with
 `config.statusline()` in Rust configuration; see [Statusline](STATUSLINE.md).

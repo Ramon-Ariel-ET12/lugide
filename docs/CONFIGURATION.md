@@ -61,8 +61,16 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
 
     // Customize the native UI without replacing built-in defaults.
     config.ui().keyhints().border("rounded").transparent(true);
-    config.ui().notifications().position("top_right").duration_ms(3000);
-    config.ui().terminal().width_percent(75).height_percent(75);
+    config.ui()
+        .notifications()
+        .position("top_right")
+        .max_width_percent(45)
+        .duration_ms(3000);
+    config.ui()
+        .finder()
+        .preview(true)
+        .preview_width_percent(60);
+    config.ui().terminal().width_percent(80).height_percent(80);
     Ok(())
 }
 ```
@@ -124,13 +132,19 @@ your configuration; user config can override any of them.
 The default leader is `Space`. There is no standalone `Find File` alias and no
 redundant leader window-close shortcut (`<Leader>q` was removed in favor of
 native `Ctrl-W c`/`q`). Pressing any valid incomplete prefix opens the
-full-width bottom which-key panel: registered mappings plus native prefixes
-(`Ctrl-W`, `g`, `z`, operator-pending, Visual `g`, Insert `Ctrl-R`). The panel
-is transparent by default, stays visible through idle pauses, and closes when
-the mapping completes, `Esc` cancels, or the prefix is abandoned. Exact
-mappings dispatch immediately (also when they are prefixes of longer mappings);
-non-exact prefixes wait indefinitely. `timeoutlen` remains accepted for
-snapshot compatibility but no longer flushes or hides pending mappings.
+full-width Which-Key panel above the global statusline: registered mappings
+plus native prefixes (`Ctrl-W`, `g`, `z`, operator-pending, Visual `g`, Insert
+`Ctrl-R`, parameter prompts). `Backspace` rewinds pending mappings/native
+prefixes without editing text, down to the root mapping view. The panel is
+transparent by default, stays visible through idle pauses, and closes when the
+mapping completes, `Esc` cancels, or the prefix is abandoned. Exact mappings
+dispatch immediately (also when they are prefixes of longer mappings); non-exact
+prefixes wait indefinitely. `timeoutlen` remains accepted for snapshot
+compatibility but no longer flushes or hides pending mappings. Runtime `:map`
+changes and configuration rebuilds (including leader changes) update hints
+live; session `:map` entries are preserved across a rebuild unless the new
+config defines the same left-hand side, and extension reloads only remove
+extension-owned mappings.
 
 ## SDK API overview
 
@@ -139,11 +153,11 @@ snapshot compatibility but no longer flushes or hides pending mappings.
   `map(mode, lhs, action)`, `noremap(mode, lhs, action)`, and
   `map_keys(mode, lhs, rhs, recursive)`.
 - `UiBuilder` — `keyhints()`, `cmdline()`, `search()`, `notifications()`,
-  `popup()`, `terminal()`; each returns a typed builder to enable/disable,
-  change placement, size/percentages/minimums, borders, colors, backgrounds,
-  spacing, completion, search count/incremental preview, notification
-  durations/persistence/dismissal, and terminal 75% geometry/style. See
-  [Native UI](UI.md).
+  `popup()`, `terminal()`, `finder()`; each returns a typed builder to
+  enable/disable, change placement, size/percentages/minimums, borders, colors,
+  backgrounds, spacing, completion, search count/incremental preview,
+  notification durations/persistence/dismissal/max width percentage, finder
+  size/preview ratio, and terminal 80% geometry/style. See [Native UI](UI.md).
 - `StatuslineBuilder` / `StatuslineComponent` / `StatuslineCondition` /
   `StatuslineSection` — statusline enabled state, separators, accent/muted
   colors, mode colors, inactive dimming, component enable/disable/order,
@@ -155,8 +169,9 @@ snapshot compatibility but no longer flushes or hides pending mappings.
 - `Mode` — `Normal`, `Insert`, `Visual`, `Cmdline`, `Terminal`.
 - `Action` — `Write`, `Quit`, `ForceQuit`, `WriteQuit`, `ForceWriteQuit`,
   `OpenTerminal`, `Rebuild`, `Help`, `FindFiles`, `FindBuffers`, `FindRecent`,
-  `FindDirectories`, `OpenDirectory`, `Messages`, `Keymaps`,
-  `Command(String)`, and `Keys(KeySequence)`.
+  `FindDirectories`, `FindGrep`, `FindGitFiles`, `FindCommands`,
+  `OpenDirectory`, `Messages`, `Keymaps`, `Command(String)`, and
+  `Keys(KeySequence)`.
 - `OptionsBuilder` / `LocalOptionsBuilder` — typed setters for all 18 options
   listed above. Local builders only serialize values explicitly set.
 - `CONFIG_API_VERSION` / `api_version()` — snapshot API version (`1`).

@@ -28,12 +28,15 @@ Default leader and mappings (leader = Space; override in Rust config)
   Ctrl-\\      Toggle floating terminal globally (Normal, Insert, Visual,
               operator-pending, Command-line and Terminal modes)
   No standalone Find File alias or redundant <Leader>q window mapping exists.
-  Key hints: any valid incomplete prefix opens a transparent full-width bottom
-  panel: mapping registry entries plus native Ctrl-W, g, z, operator-pending
-  text objects, Visual g, and Insert Ctrl-R. It stays visible until the mapping
-  resolves, Esc cancels, or the prefix is abandoned; there is no inactivity
-  timeout. Ordinary standalone keys with no continuation show no panel. Exact
-  mappings dispatch immediately and take precedence over longer prefixes.
+  Key hints: any valid incomplete prefix opens a transparent full-width panel
+  above the statusline: mapping registry entries plus native Ctrl-W, g, z,
+  operator-pending text objects, Visual g, Insert Ctrl-R and parameter prompts.
+  It stays visible until the mapping resolves, Esc cancels, or the prefix is
+  abandoned; there is no inactivity timeout. Backspace rewinds the last pending
+  key (repeatedly down to a root mapping view) without editing text or affecting
+  the terminal; normal Backspace resumes when no prefix is active. Ordinary
+  standalone keys with no continuation show no panel. Exact mappings dispatch
+  immediately and take precedence over longer prefixes.
 
 Normal-mode motions
 -------------------
@@ -54,7 +57,7 @@ Operators, editing and registers
 
 Macros
 ------
-  q{register}  start recording in Normal mode (bottom row shows RECORDING)
+  q{register}  start recording in Normal mode (statusline shows RECORDING)
   q            stop recording
   @{register}  replay macro; N@{register} replays N times
   @@           replay the most recently used macro
@@ -92,7 +95,10 @@ Files, buffers and windows
   :bnext  :bprevious  :buffer {N|name}  :pwd  :cd [dir]
   Ctrl-W then: h j k l w (focus) c (close) o (only) s v (split) + - > < =
   :FindFiles :FindBuffers :FindRecent :FindDirectories
-  In the finder: type to filter, Up/Down/Tab move, Enter opens, Esc cancels.
+  :FindGrep :FindGitFiles :FindCommands  (two-column preview finder)
+  In the finder: type to filter, Left/Right/Home/End edit, Up/Down/Tab move,
+  PageUp/PageDown scroll preview, Enter opens at target, Esc cancels.
+  Grep preview focuses the match with context and highlights the occurrence.
 
 Editable directory buffers (Oil-style)
 ---------------------------------------
@@ -115,34 +121,41 @@ Editable directory buffers (Oil-style)
 
 Native UI, messages and notifications
 -------------------------------------
-  :  command popup with suggestions (Tab/Shift-Tab completion, long input scrolls)
-  / ?  search popup with live count; incremental preview; Esc restores prior state
-  Notifications stack by level (info/success/warn/error), expire after a
-  configurable duration; errors persist until Esc dismisses them or history is
-  cleared. Full text is retained even if a notification is visually truncated.
-  :messages        open full wrapped history in a scrollable centered panel
-  :messages clear  clear history, visible notifications and status row
+  :  top-anchored command popup with suggestions (Tab/Shift-Tab, long input scrolls)
+  / ?  top-anchored search popup with live count; incremental preview; Esc restores
+  Notifications are compact Cards (severity icon/title + wrapped body) capped
+  at 45% of viewport width in the top region with compact spacing; errors
+  persist until Esc dismisses them or history is cleared. Full text is retained.
+  The legacy bottom-row notification area is gone; one global statusline stays.
+  :messages        open full wrapped history in a scrollable centered Card
+  :messages clear  clear history and visible notifications
   History is bounded (500 entries), preserves multiline text, coalesces repeated
   identical messages and evicts older non-error entries before errors.
+  Floating Cards share an integrated-title top border, padded body, separated
+  footer, and focused/unfocused border styling.
   Customize with config.ui() (keyhints, cmdline, search, notifications, popup,
-  terminal). See docs/UI.md.
+  terminal, finder). See docs/UI.md.
 
 Statusline
 ----------
-  Default segmented layout: mode block, filename/path, modified/read-only,
-  directory/terminal context, search count and selection (center), filetype,
-  line:col, progress %, encoding and line ending (right). Adapts to narrow
-  terminals. Customize in Rust config: config.statusline().separator(...)
+  Exactly one global statusline at the absolute bottom of the viewport (never
+  duplicated in splits or floating panels). Segmented layout: mode block,
+  filename/path, modified/read-only, directory/terminal context, search count
+  and selection (center), filetype, line:col, progress %, encoding and line
+  ending (right). Adapts to narrow terminals. Customize in Rust config:
+  config.statusline().separator(...)
   .accent(...).muted(...).disable('path').order(&[...]).add_custom(...).
   Components, sections, conditions, icons, separators and colors are supported.
 
 Terminal and shell
 ------------------
-  Ctrl-\\ / :terminal [command]  toggle/open centered 75% floating terminal panel
+  Ctrl-\\ / :terminal [command]  toggle/open centered 80% floating terminal Card
   Ctrl-\\ globally               works from every editor mode; intercepted in
                                  Terminal mode before forwarding to the shell
-  Ctrl-\\ in panel               hide panel (process stays alive)
-  Ctrl-\\ again                   reopen same instance/process; restarts if exited
+  Ctrl-\\ in panel               hide panel (process stays alive; focus restored)
+  Ctrl-\\ again                   reopen same instance/process
+  process exit (0/nonzero)       panel closes and cleans up; focus restores;
+                                 next Ctrl-\\ starts a fresh shell
   :TerminalClose                  close floating terminal and terminate process
   :!command                       run a shell command and show output (async)
   :sh                             start an interactive shell, return when it exits

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lugide_finder::{
-    DirectoryProvider, FileProvider, FinderItem, FinderKind, FinderSession, SearchProvider,
+    load_preview, DirectoryProvider, FileProvider, FinderItem, FinderKind, FinderLocation,
+    FinderSession, GrepProvider, PreviewRequest, PreviewSession, PreviewStatus, SearchProvider,
     StaticProvider,
 };
 
@@ -222,7 +223,9 @@ fn unicode_queries_and_highlight_indices_are_char_based() {
 
     session.set_query("é");
     assert!(wait_until(&mut session, |s| {
-        s.results().first().map(|m| m.item.title.as_str()) == Some("café.txt")
+        !s.is_loading()
+            && s.results().first().map(|m| m.item.title.as_str()) == Some("café.txt")
+            && s.results()[0].indices == vec![3]
     }));
     let matched = &session.results()[0];
     assert_eq!(matched.indices, vec![3]);
@@ -287,6 +290,58 @@ fn cancellation_and_drop_do_not_hang() {
     assert!(
         after < 1_000_000,
         "provider should observe cancellation, ran {after} iterations"
+    );
+}
+
+struct SlowQueryProvider {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SearchProvider for SlowQueryProvider {
+    fn collect(&self, _cancel: &AtomicBool) -> Vec<FinderItem> {
+        Vec::new()
+    }
+
+    fn is_query_driven(&self) -> bool {
+        true
+    }
+
+    fn search_query(&self, query: &str, cancel: &AtomicBool) -> Vec<lugide_finder::FinderMatch> {
+        for _ in 0..200 {
+            if cancel.load(Ordering::SeqCst) {
+                self.cancelled.store(true, Ordering::SeqCst);
+                return Vec::new();
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        vec![lugide_finder::FinderMatch {
+            item: item(query, FinderKind::Grep),
+            score: 0,
+            indices: Vec::new(),
+            subtitle_indices: Vec::new(),
+        }]
+    }
+}
+
+#[test]
+fn query_driven_search_cancels_obsolete_generation_and_never_publishes_stale_results() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut session = FinderSession::new(Box::new(SlowQueryProvider {
+        cancelled: Arc::clone(&cancelled),
+    }));
+    session.set_query("stale-query");
+    std::thread::sleep(Duration::from_millis(20));
+    session.set_query("fresh-query");
+    assert!(wait_until(&mut session, |s| {
+        !s.is_loading() && !s.results().is_empty() && s.results()[0].item.title == "fresh-query"
+    }));
+    assert!(!session
+        .results()
+        .iter()
+        .any(|found| found.item.title == "stale-query"));
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "in-flight obsolete query must be cancelled when query changes"
     );
 }
 
@@ -362,4 +417,170 @@ fn many_static_items_are_ranked_asynchronously() {
     assert!(wait_until(&mut session, |s| {
         !s.is_loading() && !s.results().is_empty() && s.results()[0].item.title.contains("file_199")
     }));
+}
+
+#[test]
+fn grep_provider_searches_live_with_smartcase_ignore_rules_bounds_and_highlight_indices() {
+    let dir = TempDir::new("grep");
+    dir.write(
+        "src/main.rs",
+        "fn main() {\n    let needle = 1;\n    let Needle = 2;\n}\n",
+    );
+    dir.write(".gitignore", "ignored.log\n");
+    dir.write("ignored.log", "needle ignored\n");
+    dir.write(".hidden.txt", "needle hidden\n");
+    fs::write(dir.path().join("binary.bin"), b"needle\0binary").unwrap();
+    let provider = GrepProvider::new(dir.path());
+    let cancel = AtomicBool::new(false);
+    let lower = provider.search_query("needle", &cancel);
+    assert_eq!(lower.len(), 2, "one result per matching line: {lower:?}");
+    for found in &lower {
+        assert_eq!(found.item.title, "src/main.rs");
+        assert_eq!(found.item.kind, FinderKind::Grep);
+        assert!(found.item.path.is_some());
+        assert!(found.item.location.is_some());
+        assert!(
+            found.item.subtitle.contains("needle")
+                || found.item.subtitle.contains("Needle")
+                || found.item.subtitle.to_ascii_lowercase().contains("needle")
+        );
+        assert!(!found.subtitle_indices.is_empty());
+    }
+    let upper = provider.search_query("Needle", &cancel);
+    assert_eq!(upper.len(), 1, "smartcase uppercase restricts matches");
+    assert!(upper[0]
+        .item
+        .subtitle
+        .to_ascii_lowercase()
+        .contains("needle"));
+    assert!(lower.iter().all(|found| found.item.title != ".hidden.txt"));
+    assert!(lower.iter().all(|found| found.item.title != "ignored.log"));
+    assert!(lower.iter().all(|found| found.item.title != "binary.bin"));
+
+    // Invalid regex and empty query yield no results without panicking.
+    assert!(provider.search_query("(", &cancel).is_empty());
+    assert!(provider.search_query("   ", &cancel).is_empty());
+
+    // Bounded results and immediate cancellation.
+    let bounded = GrepProvider::new(dir.path()).max_matches(1);
+    assert_eq!(bounded.search_query("needle", &cancel).len(), 1);
+    let cancelled = AtomicBool::new(true);
+    assert!(provider.search_query("needle", &cancelled).is_empty());
+
+    // Live query-driven session updates results as the query changes.
+    let mut session = FinderSession::new(Box::new(GrepProvider::new(dir.path())));
+    session.set_query("Needle");
+    assert!(wait_until(&mut session, |s| {
+        !s.is_loading()
+            && s.results().len() == 1
+            && s.results()[0]
+                .item
+                .subtitle
+                .to_ascii_lowercase()
+                .contains("needle")
+    }));
+    session.set_query("needle");
+    assert!(wait_until(&mut session, |s| {
+        !s.is_loading() && s.results().len() == 2
+    }));
+}
+
+#[test]
+fn preview_loads_bounded_content_syntax_and_match_focus() {
+    let dir = TempDir::new("preview");
+    dir.write(
+        "src/lib.rs",
+        "fn main() {\n    let alpha = 1;\n    let needle = alpha + 1;\n    println!(\"{needle}\");\n}\n",
+    );
+    let cancel = AtomicBool::new(false);
+    let request = PreviewRequest::file(dir.path().join("src/lib.rs"))
+        .with_location(FinderLocation::new(2, 8))
+        .with_query("needle", true)
+        .with_context_lines(1);
+    let document = load_preview(&request, &cancel);
+    assert_eq!(document.status, PreviewStatus::Ready);
+    assert!(document.focused_line.is_some());
+    assert_eq!(document.lines[document.focused_line.unwrap()].number, 3);
+    let focus = &document.lines[document.focused_line.unwrap()];
+    assert!(focus.is_focus);
+    assert!(focus.text.contains("needle"));
+    assert!(!focus.matches.is_empty());
+    assert_eq!(focus.matches[0], (8, 14));
+    assert_eq!(document.selected_match, Some((8, 14)));
+    assert!(focus
+        .syntax
+        .iter()
+        .any(|span| span.group == lugide_syntax::HighlightGroup::Keyword));
+
+    // CRLF normalization and multiline context.
+    dir.write("crlf.txt", "one\r\ntwo\r\nthree\r\n");
+    let crlf = load_preview(&PreviewRequest::file(dir.path().join("crlf.txt")), &cancel);
+    assert!(!crlf.lines.iter().any(|line| line.text.contains('\r')));
+    assert!(crlf.lines.iter().any(|line| line.text == "two"));
+
+    // Binary, missing, directory, empty, and bounded line windows.
+    fs::write(dir.path().join("blob.bin"), b"abc\0def").unwrap();
+    let binary = load_preview(&PreviewRequest::file(dir.path().join("blob.bin")), &cancel);
+    assert_eq!(binary.status, PreviewStatus::Binary);
+    let missing = load_preview(
+        &PreviewRequest::file(dir.path().join("missing.txt")),
+        &cancel,
+    );
+    assert_eq!(missing.status, PreviewStatus::Missing);
+    dir.write("empty.txt", "");
+    assert_eq!(
+        load_preview(&PreviewRequest::file(dir.path().join("empty.txt")), &cancel).status,
+        PreviewStatus::Empty
+    );
+    dir.write(
+        "many.txt",
+        &(0..50).map(|i| format!("line {i}\n")).collect::<String>(),
+    );
+    let bounded = load_preview(
+        &PreviewRequest::file(dir.path().join("many.txt")).with_max_lines(5),
+        &cancel,
+    );
+    assert_eq!(bounded.lines.len(), 5);
+    assert!(bounded.truncated);
+    assert!(bounded.total_lines >= 50);
+
+    // Open/unsaved buffer snapshot takes precedence and is bounded by max_bytes.
+    let snapshot = PreviewRequest::buffer("fn edited() {}\nsecond\n", None).with_max_lines(1);
+    let snapshot_doc = load_preview(&snapshot, &cancel);
+    assert_eq!(snapshot_doc.lines.len(), 1);
+    assert!(snapshot_doc.lines[0].text.contains("edited"));
+    assert!(snapshot_doc.truncated);
+}
+
+#[test]
+fn preview_session_is_latest_wins_and_nonblocking() {
+    let dir = TempDir::new("preview-session");
+    dir.write("a.txt", &"a\n".repeat(200));
+    dir.write("b.txt", "fn selected_b() {}\n");
+    let mut session = PreviewSession::new();
+    session.request(PreviewRequest::file(dir.path().join("a.txt")));
+    session.request(PreviewRequest::file(dir.path().join("b.txt")));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut matched = false;
+    while Instant::now() < deadline {
+        session.poll();
+        if session.latest().is_some_and(|doc| {
+            doc.path
+                .as_ref()
+                .is_some_and(|path| path.ends_with("b.txt"))
+                && doc.status == PreviewStatus::Ready
+        }) {
+            matched = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(matched, "latest request should publish");
+    let published_version = session.latest().unwrap().path.clone();
+    session.clear();
+    session.poll();
+    assert!(session.latest().is_none());
+    assert!(!session.is_loading());
+    drop(session);
+    let _ = published_version;
 }

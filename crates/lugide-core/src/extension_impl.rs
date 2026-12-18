@@ -1,8 +1,8 @@
 use crate::editor::{Editor, Pending};
 use crate::{
     Buffer, BufferId, CommandLine, Cursor, EditorAction, EditorEvent, ExtensionActionRequest,
-    ExtensionBufferInfo, ExtensionCommandInfo, ExtensionTextEdit, Message, MessageLevel, Mode,
-    TerminalId, Window, WindowId,
+    ExtensionBufferInfo, ExtensionCommandInfo, ExtensionTextEdit, MessageLevel, Mode, TerminalId,
+    Window, WindowId,
 };
 use lugide_config::OptionValue;
 use std::path::{Path, PathBuf};
@@ -35,10 +35,6 @@ impl Editor {
 
     pub fn cmdline(&self) -> Option<&CommandLine> {
         self.cmdline.as_ref()
-    }
-
-    pub fn status_message(&self) -> Option<&Message> {
-        self.status.as_ref()
     }
 
     pub fn message_history(&self) -> &crate::MessageHistory {
@@ -113,6 +109,62 @@ impl Editor {
         Ok(())
     }
 
+    /// Open a file or directory in the active window and place the cursor at
+    /// the given zero-based line and column. Used by grep-style finder results.
+    pub fn open_path_at(&mut self, path: &Path, line: usize, column: usize) -> Result<(), String> {
+        self.open_path(path)?;
+        self.jump_active_cursor(line, column);
+        Ok(())
+    }
+
+    /// Focus an existing buffer and place the cursor at a zero-based location.
+    pub fn focus_buffer_at(
+        &mut self,
+        id: BufferId,
+        line: usize,
+        column: usize,
+    ) -> Result<(), String> {
+        if self.buffer(id).is_none() {
+            return Err("buffer no longer exists".to_string());
+        }
+        let switched = self.switch_to_buffer(id);
+        if !switched {
+            return Err("cannot leave the current buffer".to_string());
+        }
+        if self.active_buffer_id() != id {
+            return Err("focus was refused by the current buffer".to_string());
+        }
+        self.jump_active_cursor(line, column);
+        Ok(())
+    }
+
+    fn jump_active_cursor(&mut self, line: usize, column: usize) {
+        let buffer_id = self.active_buffer_id();
+        let Some(buffer) = self.buffer(buffer_id) else {
+            return;
+        };
+        let line_count = buffer.line_count();
+        if line_count == 0 {
+            return;
+        }
+        let line = line.min(line_count.saturating_sub(1));
+        let max_col = buffer.line(line).map(|l| l.chars().count()).unwrap_or(0);
+        let column = column.min(max_col);
+        let window_id = self.active_window;
+        if let Some(window) = self.window_mut(window_id) {
+            window.cursor = Cursor { line, col: column };
+            window.top_line = line.saturating_sub(2);
+            window.left_col = 0;
+            window.desired_col = None;
+        }
+        self.visual_anchor_none();
+        self.ensure_cursor_visible(window_id);
+    }
+
+    fn visual_anchor_none(&mut self) {
+        self.input.visual_anchor = None;
+    }
+
     /// Focus an existing buffer by id (used by the buffer finder).
     pub fn focus_buffer(&mut self, id: BufferId) -> bool {
         if self.buffer(id).is_none() {
@@ -147,28 +199,79 @@ impl Editor {
         self.input.register = None;
     }
 
+    /// True when a native editor sequence (operator, text object, g/z/Ctrl-w,
+    /// register or parameter prompt) is awaiting another key.
+    pub fn has_active_native_sequence(&self) -> bool {
+        self.input.pending != Pending::None
+            || self.input.operator.is_some()
+            || self.input.register.is_some()
+    }
+
+    /// Remove the most recent native prefix layer (used by Which-Key Backspace).
+    /// Returns true when a prefix was consumed.
+    pub fn rewind_native_prefix(&mut self) -> bool {
+        if self.input.pending != Pending::None {
+            self.input.pending = Pending::None;
+            return true;
+        }
+        if self.input.operator.is_some() {
+            self.input.operator = None;
+            self.input.count = None;
+            self.input.register = None;
+            return true;
+        }
+        if self.input.register.is_some() {
+            self.input.register = None;
+            return true;
+        }
+        false
+    }
+
     pub fn notify(&mut self, level: MessageLevel, text: impl Into<String>) {
         let text = text.into();
         self.message_history.push(level, text.clone());
         let config = self.ui_config.notifications.clone();
         self.notifications
-            .push(level, text.clone(), &config, std::time::Instant::now());
-        self.status = Some(Message { level, text });
+            .push(level, text, &config, std::time::Instant::now());
     }
 
-    pub fn on_terminal_exit(&mut self, id: TerminalId, status: Option<i32>) {
-        let floating = self
-            .floating_terminals
-            .find_by_terminal_id_mut(id)
-            .map(|inst| {
-                inst.exited = true;
-            })
-            .is_some();
-        if floating {
+    /// Handle terminal process termination. Floating terminal panels are closed
+    /// and cleaned up for every exit status (including 0), their buffer/PTY
+    /// references are removed, and editor focus returns to the previous window.
+    pub fn on_terminal_exit(&mut self, id: TerminalId, status: Option<i32>) -> Vec<EditorAction> {
+        if let Some(instance) = self.floating_terminals.find_by_terminal_id(id).cloned() {
+            self.floating_terminals.remove(instance.instance);
             if self.mode == Mode::Terminal {
                 self.set_mode(Mode::Normal);
             }
-        } else if self.mode == Mode::Terminal && self.current_terminal_id() == Some(id) {
+            self.input.pending = Pending::None;
+            self.input.count = None;
+            self.input.register = None;
+            self.input.operator = None;
+            self.input.insert = None;
+            self.input.visual_anchor = None;
+            if self.buffer(instance.buffer_id).is_some() {
+                if let Some(index) = self.buffer_index(instance.buffer_id) {
+                    self.buffers.remove(index);
+                }
+                self.buffer_options.remove(&instance.buffer_id);
+                self.emit(EditorEvent::BufferClosed {
+                    buffer: instance.buffer_id,
+                });
+                self.detach_removed_buffer(instance.buffer_id, instance.previous_buffer);
+            }
+            if instance.visible || self.window(self.active_window).is_none() {
+                self.restore_focus_snapshot(instance.previous_window, instance.previous_buffer);
+            }
+            let (level, detail) = match status {
+                Some(0) => (MessageLevel::Info, " with status 0".to_string()),
+                Some(code) => (MessageLevel::Warning, format!(" with status {code}")),
+                None => (MessageLevel::Info, String::new()),
+            };
+            self.notify(level, format!("Floating terminal exited{detail}"));
+            return vec![EditorAction::CloseTerminal(id)];
+        }
+        if self.mode == Mode::Terminal && self.current_terminal_id() == Some(id) {
             self.set_mode(Mode::Normal);
         }
         let active_shows_terminal = self
@@ -181,14 +284,13 @@ impl Editor {
                 w.cursor = Cursor { line: 0, col: 0 };
             }
         }
-        let detail = match status {
-            Some(code) => format!(" with status {code}"),
-            None => String::new(),
+        let (level, detail) = match status {
+            Some(0) => (MessageLevel::Info, " with status 0".to_string()),
+            Some(code) => (MessageLevel::Warning, format!(" with status {code}")),
+            None => (MessageLevel::Info, String::new()),
         };
-        self.notify(
-            MessageLevel::Info,
-            format!("[Terminal {id} exited{detail}]"),
-        );
+        self.notify(level, format!("[Terminal {id} exited{detail}]"));
+        Vec::new()
     }
 
     pub fn set_extension_commands(&mut self, commands: Vec<ExtensionCommandInfo>) {

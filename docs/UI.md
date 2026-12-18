@@ -1,58 +1,92 @@
 # Native UI System
 
-Lugide ships with a consistent native UI layer inspired by the component and
-layout models of Noice.nvim and Nui.nvim. It is implemented entirely in Rust;
-there is no Lua runtime, Neovim dependency, or copied plugin API. All defaults
-are active without a configuration file; the Rust configuration project is an
-override layer.
+Lugide ships a native terminal UI layer inspired by the component and layout
+models of Noice.nvim and Nui.nvim. Everything is implemented in Rust; there is
+no Lua runtime, Neovim dependency, or copied plugin API. All default behavior
+works without configuration; the Rust configuration project is an override
+layer.
 
-## Shared primitives
+## Shared primitives and Card structure
 
-Every prompt, popup, notification, pager, list, key-hint panel, and the floating
-terminal uses the same primitives in `crates/lugide-tui/src/ui.rs`:
+All floating surfaces use `crates/lugide-tui/src/ui.rs`:
 
-- placement (`center`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`,
-  `bottom_right`);
-- proportional width with minimum/maximum bounds and safe clamping on narrow
-  terminals;
-- reusable borders (`rounded`, `single`, `double`, `none`), embedded titles and
-  footers, padding, background or transparent surfaces, and foreground accents;
-- wrapped text rendering, horizontally scrolling input lines, highlighted list
-  rows, and a shared palette derived from configuration.
+- **Reusable Card** with three regions:
+  - **Header**: the title is embedded into the top border
+    (`╭─ Title ─────╮`), not an unrelated row.
+  - **Body**: bordered, padded content area supporting wrapping, scrolling,
+    clipping, and multiline content.
+  - **Footer**: optional distinct row separated by a rule (`├───┤`), used for
+    contextual hints, shortcuts, and status. Components without a footer or
+    title still render safely.
+- Focused cards use bold configured border/title colors; unfocused panels use
+  dimmed, muted colors so keyboard focus is visually distinguishable without
+  relying only on background fills. Borders remain visible after resize.
+- Placement and collision management:
+  - `LayoutManager` reserves the single global statusline row at the absolute
+    bottom and computes the usable editor area above it.
+  - Top-anchored transient surfaces (command line, search, completions, and
+    notifications) are placed in the top region. Legacy `bottom`/`center`
+    position values are accepted for snapshot compatibility and map to top
+    placement.
+  - Notifications avoid collisions with top prompts and centered modals, shifting
+    downward deterministically when needed. Reserved rectangles are recomputed
+    each frame, so closed surfaces release their space and resize simply
+    recalculates everything.
+  - Which-Key docks full-width immediately above the global statusline. Modal
+    finder/overlay/terminal panels are clamped to the usable viewport and never
+    overwrite the statusline.
 
 ## Default components
 
-- **Command line**: `:` opens a popup-style command input with title, `:`
-  prefix, cursor, and matching command suggestions. `Tab`/`Shift-Tab` cycle
-  completions in the first token. Long input scrolls horizontally; the popup
-  reflows on resize. `Enter` runs the command, `Esc` cancels.
-- **Search**: `/` and `?` open the search popup showing the query, live match
-  count, and inline match preview/highlights while typing (`incremental`
-  default on). `Enter` commits the search; `Esc` restores the prior cursor,
-  pattern, and highlight state. `n`/`N` and the statusline search component
-  remain unchanged.
-- **Notifications**: info, success, warning, and error notifications stack in a
-  configured corner (default top-right) with wrapped text and repeated-message
-  counts. Default durations are 4 seconds for non-errors; errors persist until
-  dismissed with `Esc` or a history clear. `max_visible`, position, width,
-  spacing, colors, border, background, durations, persistence, and Escape
-  dismissal are configurable. Visual truncation beyond 8 wrapped lines shows a
-  `+N more lines (see :messages)` notice; full text always stays in history.
-- **Messages**: `:messages` opens the history in a centered scrollable panel
-  (`j`/`k`, arrows, `PageUp`/`PageDown`, `g`/`G`, `q`/`Esc`). Long lines wrap
-  instead of being clipped. `:messages clear` clears both visible notifications
-  and history. Every notification is also recorded in the bounded message
-  history (500 entries; consecutive duplicates coalesce; errors are evicted
-  last).
-- **Popups and lists**: the fuzzy finder, keymap/messages pagers, confirmation
-  dialogs (`y`/`n` directory deletes and substitute confirmation), and command
-  completion all use the shared frame/list primitives.
-- **Key hints**: the full-width bottom panel is transparent by default
-  (foreground only, no filled background), discovers native and registered
-  prefixes in every supported mode, and never expires by inactivity timeout.
-- **Floating terminal**: centered floating panel using the shared border/title
-  primitives with 75% default width/height, minimum dimensions, and live resize
-  recalculation.
+- **Command line**: top-anchored bordered popup with integrated title, input
+  cursor, horizontal scrolling, and command completion (`Tab`/`Shift-Tab`,
+  first token). `Enter` runs the command; `Esc` cancels. Disabling the popup
+  with `config.ui().cmdline().enabled(false)` falls back to a top-anchored
+  inline prompt, never an obsolete bottom row.
+- **Search**: top-anchored popup for `/` and `?` with live match count,
+  incremental preview/highlights, horizontal input scrolling, cancellation
+  restoration, and the same footer/body structure. Disabling falls back to a
+  top inline prompt.
+- **Notifications**: one notification renderer only (the obsolete bottom-row
+  status renderer is removed). Info, success, warning, and error cards use
+  severity icons/titles in the header and wrapped message text in the body.
+  Default placement is top-right; compact width follows content and is capped
+  at **45% of the available viewport width** (`max_width_percent = 45`, with
+  `width` as an absolute column cap). Long and multiline text wraps naturally;
+  only when it cannot physically fit the viewport is explicit
+  `+N more lines (see :messages)` text shown. Default vertical spacing between
+  cards is compact (`spacing = 0`). Non-error notifications expire after 4 s;
+  errors persist until dismissed with `Esc` or history is cleared. Full text is
+  always retained in bounded history.
+- **Messages**: `:messages` opens the history in a centered Card (`j`/`k`,
+  arrows, `PageUp`/`PageDown`, `g`/`G`, `q`/`Esc`). Long lines wrap. `:messages
+  clear` clears both visible notifications and history. Every notification is
+  recorded (500-entry bound, coalescing, errors evicted last).
+- **Fuzzy finder**: large centered floating Card occupying 88% x 85% of the
+  usable viewport by default, with a two-column layout (left: search input and
+  results; right: preview). File, directory, buffer, recent, live grep, git-file,
+  and command sources are supported. File previews show bounded syntax
+  highlighting; grep previews focus the matching line with surrounding context
+  and highlight the selected occurrence. `PageUp`/`PageDown` scroll the preview.
+  Narrow terminals collapse to a single results column without breaking.
+- **Popups and lists**: keymap/messages pagers, confirmation dialogs, finder
+  lists, completion lists, and selection rows use the shared Card and palette.
+- **Key hints (Which-Key)**: full-width bottom Card above the global
+  statusline, transparent by default (foreground only, no filled background).
+  Discovers live registry mappings (built-in, `.rs`, runtime, extension) and
+  native prefixes across Normal/Visual/Insert/Cmdline/Terminal/operator-pending
+  contexts. Never dismisses on an inactivity timer. Backspace rewinds the last
+  pending key (repeatedly down to the root mapping view) without forwarding the
+  key to the editor or terminal; normal Backspace works again once no prefix is
+  active.
+- **Floating terminal**: centered Card using **80% x 80%** of the available
+  viewport (excluding the global statusline and bottom reservations), with
+  minimum dimensions and safe clamping. It has a header and footer but no
+  internal statusline; the one global statusline follows the terminal context.
+  Exit code 0 and nonzero exits both close and clean up the panel, restore
+  previous editor focus, and allow reopening a fresh shell.
+- **Statusline**: exactly one global statusline renders at the bottom of the
+  viewport. Editor splits and floating panels never embed duplicate statuslines.
 
 ## Rust customization
 
@@ -72,7 +106,7 @@ config.ui()
 config.ui()
     .cmdline()
     .enabled(true)
-    .position("bottom")
+    .position("top")
     .width_percent(80)
     .min_width(24)
     .max_width(120)
@@ -83,7 +117,7 @@ config.ui()
 config.ui()
     .search()
     .enabled(true)
-    .position("bottom")
+    .position("top")
     .border("rounded")
     .show_count(true)
     .incremental(true);
@@ -97,8 +131,19 @@ config.ui()
     .error_duration_ms(8000)
     .persist_errors(true)
     .dismiss_on_escape(true)
-    .spacing(1)
-    .width(44)
+    .spacing(0)
+    .width(120)
+    .max_width_percent(45)
+    .border("rounded");
+
+config.ui()
+    .finder()
+    .width_percent(88)
+    .height_percent(85)
+    .min_width(40)
+    .min_height(10)
+    .preview(true)
+    .preview_width_percent(60)
     .border("rounded");
 
 config.ui()
@@ -108,8 +153,8 @@ config.ui()
 
 config.ui()
     .terminal()
-    .width_percent(75)
-    .height_percent(75)
+    .width_percent(80)
+    .height_percent(80)
     .min_width(32)
     .min_height(8)
     .border("rounded");
@@ -118,14 +163,14 @@ config.ui()
 Backgrounds are `None` (transparent/default terminal theme) unless set with
 builder methods such as `.background("#11131e")`; the floating terminal
 defaults to a subtle dark surface and can be made transparent with
-`.terminal().transparent()`. Colors accept ANSI color names or `#rrggbb` (true
-color host support required for RGB). Invalid borders, positions, colors,
+`.terminal().transparent()`. Colors accept ANSI names or `#rrggbb` (true color
+host support required for RGB). Invalid borders, positions, colors,
 percentages, dimensions, or durations are rejected during SDK validation and
 snapshot loading.
 
-Older snapshots that omit `ui` load the complete defaults. `:LugideRebuild`
-replaces the active UI configuration atomically; failed builds keep the
-previous configuration.
+Older snapshots that omit `ui` or newer fields load complete defaults.
+`:LugideRebuild` replaces the active UI configuration atomically; failed builds
+keep the previous configuration.
 
 ## Deliberate limits
 
@@ -133,4 +178,7 @@ previous configuration.
   rules, or user-defined component trees (the typed builders above cover the
   shipped components).
 - No mouse interaction for notifications/popups; dismissal is keyboard based.
-- No LSP or Git components are fabricated; statusline/UI only show real state.
+- No LSP/diagnostic symbol providers or fabricated Git metadata in the finder.
+- Preview highlighting parses a bounded snapshot (128 KiB read / 400 lines
+  default) and skips syntax above 512 KiB; the full file remains available in
+  the editor.

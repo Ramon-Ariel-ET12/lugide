@@ -62,9 +62,11 @@ fn configure(config: &mut ConfigBuilder) -> Result<(), ConfigError> {
     //     .add_custom("work", "WORK", StatuslineSection::Right);
     // Optional native UI override (built-in defaults already work):
     // config.ui()
-    //     .notifications().position("top_right").duration_ms(3000);
+    //     .notifications().position("top_right").max_width_percent(45).duration_ms(3000);
     // config.ui()
-    //     .terminal().width_percent(75).height_percent(75).border("rounded");
+    //     .finder().preview(true).preview_width_percent(60);
+    // config.ui()
+    //     .terminal().width_percent(80).height_percent(80).border("rounded");
     Ok(())
 }
 "#;

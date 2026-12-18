@@ -240,6 +240,14 @@ impl OutputQueue {
         !state.chunks.is_empty() || (state.exit_status.is_some() && !state.exit_reported)
     }
 
+    fn has_exited(&self) -> bool {
+        let state = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.exit_status.is_some()
+    }
+
     fn close(&self) {
         let mut state = match self.state.lock() {
             Ok(guard) => guard,
@@ -813,8 +821,12 @@ impl Session {
             return;
         }
         self.shutdown_started = true;
-        if let Some(pid) = self.pid {
-            signal_session_members(pid, libc::SIGHUP);
+        // Once the waiter reaped the direct child its PID may have been
+        // reused, so never signal a session id derived from a reaped child.
+        if !self.output.has_exited() {
+            if let Some(pid) = self.pid {
+                signal_session_members(pid, libc::SIGHUP);
+            }
         }
         self.input.close();
         self.output.close();
@@ -828,11 +840,12 @@ impl Session {
         self.begin_shutdown();
         self.shutdown_finished = true;
         let _ = self.control.wait_done(SHUTDOWN_WAIT_TIMEOUT);
-        // Escalate any remaining session descendants even if the direct child
-        // or waiter already exited (for example a shell that exited naturally
-        // while background jobs still held the PTY slave open).
-        if let Some(pid) = self.pid {
-            signal_session_members(pid, libc::SIGKILL);
+        // Escalate any remaining session descendants only while the direct
+        // child is still live (its PID is not safe to signal after reaping).
+        if !self.output.has_exited() {
+            if let Some(pid) = self.pid {
+                signal_session_members(pid, libc::SIGKILL);
+            }
         }
         let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
         join_thread_bounded(

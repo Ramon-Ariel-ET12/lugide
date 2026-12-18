@@ -89,6 +89,9 @@ pub enum FindKind {
     Buffers,
     Recent,
     Directories,
+    Grep,
+    GitFiles,
+    Commands,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +246,9 @@ enum CommandKind {
     FindBuffers,
     FindRecent,
     FindDirectories,
+    FindGrep,
+    FindGitFiles,
+    FindCommands,
     Directory,
     DirectoryCopy,
     Messages,
@@ -549,6 +555,21 @@ static COMMANDS: &[CommandSpec] = &[
         kind: CommandKind::FindDirectories,
     },
     CommandSpec {
+        name: "findgrep",
+        aliases: &["FindGrep", "Grep", "livegrep"],
+        kind: CommandKind::FindGrep,
+    },
+    CommandSpec {
+        name: "findgitfiles",
+        aliases: &["FindGitFiles", "GitFiles"],
+        kind: CommandKind::FindGitFiles,
+    },
+    CommandSpec {
+        name: "findcommands",
+        aliases: &["FindCommands", "Commands"],
+        kind: CommandKind::FindCommands,
+    },
+    CommandSpec {
         name: "directory",
         aliases: &["Directory", "dir", "oil", "Oil"],
         kind: CommandKind::Directory,
@@ -796,6 +817,24 @@ pub fn parse(input: &str) -> Result<ExInvocation, ExError> {
                 kind: FindKind::Directories,
             }
         }
+        CommandKind::FindGrep => {
+            check_no_args(args, bang, false)?;
+            ExCommand::Find {
+                kind: FindKind::Grep,
+            }
+        }
+        CommandKind::FindGitFiles => {
+            check_no_args(args, bang, false)?;
+            ExCommand::Find {
+                kind: FindKind::GitFiles,
+            }
+        }
+        CommandKind::FindCommands => {
+            check_no_args(args, bang, false)?;
+            ExCommand::Find {
+                kind: FindKind::Commands,
+            }
+        }
         CommandKind::Directory => ExCommand::Directory {
             path: non_empty_arg(args),
             bang,
@@ -897,6 +936,23 @@ pub fn parse_substitute(args: &str) -> Result<SubstituteCommand, ExError> {
         ignore_case,
         confirm,
     })
+}
+
+/// All canonical Ex command names (plus app-level commands) for the Commands
+/// finder source. Sorted and deduplicated.
+pub fn command_names() -> Vec<String> {
+    let mut names: Vec<String> = COMMANDS.iter().map(|spec| spec.name.to_string()).collect();
+    for extra in [
+        "LugideConfigInit",
+        "LugideMigrateConfig",
+        "TerminalToggle",
+        "TerminalClose",
+    ] {
+        names.push(extra.to_string());
+    }
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    names.dedup();
+    names
 }
 
 /// Return command-name completions for the first Ex token.
@@ -1361,5 +1417,36 @@ mod tests {
         assert!(uppercase
             .iter()
             .all(|name| !name.eq_ignore_ascii_case("findfile")));
+        let names = command_names();
+        for expected in [
+            "findfiles",
+            "findbuffers",
+            "findrecent",
+            "finddirectories",
+            "findgrep",
+            "findgitfiles",
+            "findcommands",
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "missing {expected}"
+            );
+        }
+        assert!(!names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("findfile")));
+    }
+
+    #[test]
+    fn extra_finder_sources_parse_to_their_kinds() {
+        for (spec, kind) in [
+            ("FindGrep", FindKind::Grep),
+            ("Grep", FindKind::Grep),
+            ("FindGitFiles", FindKind::GitFiles),
+            ("FindCommands", FindKind::Commands),
+        ] {
+            let invocation = parse(spec).unwrap_or_else(|err| panic!("{spec}: {err}"));
+            assert!(matches!(invocation.command, ExCommand::Find { kind: got } if got == kind));
+        }
     }
 }

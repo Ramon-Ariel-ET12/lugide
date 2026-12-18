@@ -5,7 +5,9 @@
 //! while the default instance remains the only built-in one.
 
 use crate::editor::Pending;
-use crate::{Buffer, BufferId, Editor, EditorAction, EditorEvent, MessageLevel, Mode, TerminalId};
+use crate::{
+    Buffer, BufferId, Editor, EditorAction, EditorEvent, MessageLevel, Mode, TerminalId, WindowId,
+};
 use std::collections::BTreeMap;
 
 pub const DEFAULT_FLOATING_TERMINAL_INSTANCE: TerminalId = 1;
@@ -29,6 +31,11 @@ pub struct FloatingTerminalInstance {
     pub command: Option<String>,
     pub visible: bool,
     pub exited: bool,
+    /// Editor window focused when the terminal was opened (restored on
+    /// hide/exit/close).
+    pub previous_window: Option<WindowId>,
+    /// Editor buffer focused when the terminal was opened.
+    pub previous_buffer: Option<BufferId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -48,12 +55,17 @@ impl FloatingTerminalManager {
 
     pub fn active_visible(&self) -> Option<&FloatingTerminalInstance> {
         let active = self.active?;
-        self.instances.get(&active).filter(|inst| inst.visible)
+        self.instances
+            .get(&active)
+            .filter(|inst| inst.visible && !inst.exited)
     }
 
     pub fn visible(&self) -> Option<&FloatingTerminalInstance> {
-        self.active_visible()
-            .or_else(|| self.instances.values().find(|inst| inst.visible))
+        self.active_visible().or_else(|| {
+            self.instances
+                .values()
+                .find(|inst| inst.visible && !inst.exited)
+        })
     }
 
     pub fn find_by_terminal_id(
@@ -101,6 +113,75 @@ impl FloatingTerminalInstance {
 }
 
 impl Editor {
+    fn capture_focus_snapshot(&self) -> (Option<WindowId>, Option<BufferId>) {
+        let window = self.window(self.active_window);
+        let buffer = window.map(|w| w.buffer);
+        (Some(self.active_window), buffer)
+    }
+
+    /// Restore editor focus to the window/buffer that was active before the
+    /// floating terminal was opened. Falls back to a valid non-floating window
+    /// if the saved target disappeared while the terminal was active.
+    pub(crate) fn restore_focus_snapshot(
+        &mut self,
+        previous_window: Option<WindowId>,
+        previous_buffer: Option<BufferId>,
+    ) {
+        let target_window = previous_window.filter(|id| self.window(*id).is_some());
+        if let Some(id) = target_window {
+            self.active_window = id;
+        } else if let Some(buffer_id) = previous_buffer {
+            if let Some(window) = self
+                .windows
+                .iter()
+                .find(|w| w.buffer == buffer_id)
+                .map(|w| w.id)
+            {
+                self.active_window = window;
+            } else if self.window(self.active_window).is_none() {
+                if let Some(first) = self.windows.first() {
+                    self.active_window = first.id;
+                }
+            }
+        } else if self.window(self.active_window).is_none() {
+            if let Some(first) = self.windows.first() {
+                self.active_window = first.id;
+            }
+        }
+        self.ensure_cursor_visible(self.active_window);
+    }
+
+    /// If a normal window was showing the floating terminal buffer, detach it
+    /// to a valid fallback buffer before the terminal buffer is removed.
+    pub(crate) fn detach_removed_buffer(&mut self, removed: BufferId, fallback: Option<BufferId>) {
+        let fallback = fallback
+            .filter(|id| *id != removed && self.buffer(*id).is_some())
+            .or_else(|| {
+                self.buffers
+                    .iter()
+                    .find(|buffer| buffer.id() != removed && buffer.terminal_id().is_none())
+                    .map(Buffer::id)
+            })
+            .or_else(|| {
+                self.buffers
+                    .iter()
+                    .find(|buffer| buffer.id() != removed)
+                    .map(Buffer::id)
+            });
+        let Some(fallback) = fallback else {
+            return;
+        };
+        for window in &mut self.windows {
+            if window.buffer == removed {
+                window.buffer = fallback;
+                window.cursor = crate::Cursor { line: 0, col: 0 };
+                window.top_line = 0;
+                window.left_col = 0;
+                window.desired_col = None;
+            }
+        }
+    }
+
     /// Clean up transient modal state so the global terminal shortcut works
     /// identically from every editor mode (including insert, visual,
     /// operator-pending, and command-line mode).
@@ -157,13 +238,16 @@ impl Editor {
         instance: TerminalId,
         command: Option<String>,
     ) -> Vec<EditorAction> {
-        if let Some(existing) = self.floating_terminals.get(instance) {
+        if let Some(existing) = self.floating_terminals.get(instance).cloned() {
             if existing.visible {
                 if let Some(inst) = self.floating_terminals.get_mut(instance) {
                     inst.visible = false;
                 }
                 self.floating_terminals.active = None;
+                let (previous_window, previous_buffer) =
+                    (existing.previous_window, existing.previous_buffer);
                 self.prepare_for_floating_terminal();
+                self.restore_focus_snapshot(previous_window, previous_buffer);
                 self.set_mode(Mode::Normal);
                 self.notify(
                     MessageLevel::Info,
@@ -171,24 +255,19 @@ impl Editor {
                 );
                 return Vec::new();
             }
-            // Hidden: show and ask the host to focus/resize or restart if exited.
-            let (terminal_id, buffer_id, command, exited) = {
-                let inst = self
-                    .floating_terminals
-                    .get_mut(instance)
-                    .expect("checked instance");
+            // Hidden: capture the current editor focus, show, and ask the host
+            // to focus/resize (or restart if the process had exited).
+            let (previous_window, previous_buffer) = self.capture_focus_snapshot();
+            let command = existing.command.clone();
+            let terminal_id = existing.terminal_id;
+            let exited = existing.exited;
+            if let Some(inst) = self.floating_terminals.get_mut(instance) {
                 inst.visible = true;
-                (
-                    inst.terminal_id,
-                    inst.buffer_id,
-                    inst.command.clone(),
-                    inst.exited,
-                )
-            };
+                inst.exited = false;
+                inst.previous_window = previous_window;
+                inst.previous_buffer = previous_buffer;
+            }
             if exited {
-                if let Some(inst) = self.floating_terminals.get_mut(instance) {
-                    inst.exited = false;
-                }
                 self.notify(
                     MessageLevel::Info,
                     "Floating terminal restarted after exit".to_string(),
@@ -197,7 +276,6 @@ impl Editor {
             self.floating_terminals.active = Some(instance);
             self.prepare_for_floating_terminal();
             self.set_mode(Mode::Terminal);
-            let _ = buffer_id;
             return vec![
                 EditorAction::OpenFloatingTerminal {
                     id: terminal_id,
@@ -218,6 +296,7 @@ impl Editor {
         let buffer_id = self.next_buffer_id;
         self.next_buffer_id += 1;
         let cwd = self.cwd.clone();
+        let (previous_window, previous_buffer) = self.capture_focus_snapshot();
         let label = command.clone().unwrap_or_else(|| "$SHELL".to_string());
         let name = format!("term://{}//{}:{}", cwd.display(), terminal_id, label);
         self.buffers
@@ -233,6 +312,8 @@ impl Editor {
             command: command.clone(),
             visible: true,
             exited: false,
+            previous_window,
+            previous_buffer,
         };
         self.floating_terminals.instances.insert(instance, inst);
         self.floating_terminals.active = Some(instance);
@@ -256,11 +337,10 @@ impl Editor {
     /// Open (or focus) the floating terminal for `:terminal [command]`.
     pub fn open_floating_terminal_command(&mut self, command: Option<String>) -> Vec<EditorAction> {
         let instance = DEFAULT_FLOATING_TERMINAL_INSTANCE;
-        if let Some(existing) = self.floating_terminals.get(instance) {
-            if existing.visible {
-                let exited = existing.exited;
+        if let Some(existing) = self.floating_terminals.get(instance).cloned() {
+            if existing.visible && !existing.exited {
                 let id = existing.terminal_id;
-                if command.is_some() && !exited {
+                if command.is_some() {
                     self.notify(
                         MessageLevel::Warning,
                         "Floating terminal already running; use :TerminalClose to restart it"
@@ -268,6 +348,11 @@ impl Editor {
                     );
                 }
                 if self.mode != Mode::Terminal {
+                    let (previous_window, previous_buffer) = self.capture_focus_snapshot();
+                    if let Some(inst) = self.floating_terminals.get_mut(instance) {
+                        inst.previous_window = previous_window;
+                        inst.previous_buffer = previous_buffer;
+                    }
                     self.prepare_for_floating_terminal();
                     self.set_mode(Mode::Terminal);
                     return vec![EditorAction::TerminalScroll {
@@ -277,6 +362,20 @@ impl Editor {
                     }];
                 }
                 return Vec::new();
+            }
+            if existing.exited {
+                // A dead instance should normally already be cleaned up; clear
+                // any stale state defensively and reopen a fresh process.
+                self.floating_terminals.remove(instance);
+                if self.buffer(existing.buffer_id).is_some() {
+                    if let Some(index) = self.buffer_index(existing.buffer_id) {
+                        self.buffers.remove(index);
+                    }
+                    self.buffer_options.remove(&existing.buffer_id);
+                    self.emit(EditorEvent::BufferClosed {
+                        buffer: existing.buffer_id,
+                    });
+                }
             }
         }
         self.toggle_floating_terminal_instance(instance, command)
@@ -306,6 +405,8 @@ impl Editor {
         self.input.count = None;
         self.input.register = None;
         self.input.operator = None;
+        self.input.insert = None;
+        self.input.visual_anchor = None;
         if let Some(index) = self.buffer_index(existing.buffer_id) {
             self.buffers.remove(index);
         }
@@ -313,6 +414,8 @@ impl Editor {
         self.emit(EditorEvent::BufferClosed {
             buffer: existing.buffer_id,
         });
+        self.detach_removed_buffer(existing.buffer_id, existing.previous_buffer);
+        self.restore_focus_snapshot(existing.previous_window, existing.previous_buffer);
         self.notify(MessageLevel::Info, "Floating terminal closed".to_string());
         vec![EditorAction::CloseTerminal(existing.terminal_id)]
     }

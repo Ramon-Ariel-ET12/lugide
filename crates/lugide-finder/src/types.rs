@@ -7,6 +7,22 @@ pub enum FinderKind {
     Buffers,
     Recent,
     Directories,
+    Grep,
+    GitFiles,
+    Commands,
+}
+
+/// Zero-based line and character column target (used for grep and buffer jumps).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FinderLocation {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl FinderLocation {
+    pub fn new(line: usize, column: usize) -> Self {
+        Self { line, column }
+    }
 }
 
 /// One searchable item supplied by a provider.
@@ -17,6 +33,10 @@ pub struct FinderItem {
     pub subtitle: String,
     pub path: Option<PathBuf>,
     pub kind: FinderKind,
+    /// Optional jump target (grep match line/column, buffer cursor, ...).
+    pub location: Option<FinderLocation>,
+    /// Optional snippet/context text associated with a match.
+    pub snippet: Option<String>,
 }
 
 impl FinderItem {
@@ -33,15 +53,29 @@ impl FinderItem {
             subtitle: subtitle.into(),
             path,
             kind,
+            location: None,
+            snippet: None,
         }
+    }
+
+    pub fn with_location(mut self, location: FinderLocation) -> Self {
+        self.location = Some(location);
+        self
+    }
+
+    pub fn with_snippet(mut self, snippet: impl Into<String>) -> Self {
+        self.snippet = Some(snippet.into());
+        self
     }
 }
 
 /// One ranked match. `indices` are Unicode scalar (char) indices into
-/// `item.title`, sorted ascending, for highlighting.
+/// `item.title`, sorted ascending, for highlighting. `subtitle_indices` use the
+/// same convention for `item.subtitle`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinderMatch {
     pub item: FinderItem,
     pub score: u32,
     pub indices: Vec<u32>,
+    pub subtitle_indices: Vec<u32>,
 }

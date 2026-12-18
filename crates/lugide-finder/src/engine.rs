@@ -37,6 +37,7 @@ where
                 item: item.clone(),
                 score: 0,
                 indices: Vec::new(),
+                subtitle_indices: Vec::new(),
             });
         }
         return Some(results);
@@ -78,6 +79,7 @@ where
             item: item.clone(),
             score,
             indices,
+            subtitle_indices: Vec::new(),
         });
     }
     Some(results)

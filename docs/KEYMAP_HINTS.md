@@ -3,7 +3,7 @@
 ## Which-key hints
 
 When `keyhint` is enabled (default) and a valid incomplete prefix is pending,
-Lugide renders a full-width, bottom-anchored panel spanning the terminal width.
+Lugide renders a full-width panel spanning the terminal width directly above the global statusline.
 It is a polished keybinding guide, not a small centered popup, and it keeps a
 transparent background by default: foreground text only, with no opaque filled
 surface.
@@ -33,6 +33,14 @@ surface.
   `Esc` (or `Ctrl-C`) to cancel, or when the wrong key abandons the pending
   prefix and it is flushed normally. An ordinary standalone key with no valid
   continuation never opens the panel.
+- **Backspace rewinds:** while a mapping or native prefix is active, plain
+  `Backspace` removes the last pending key instead of being forwarded to the
+  editor or terminal, recomputes the available mappings, and can be repeated
+  down to the root mapping view (all top-level mappings for the current mode).
+  Once the sequence is empty, the next key is handled normally—including
+  `Backspace`—so normal editing behavior is preserved. This works in Normal,
+  Insert, Visual, Command-line, and Terminal mappings as well as native
+  operator/text-object prefixes.
 - **Determinism:** an exact mapping dispatches immediately, even if it is also
   a prefix of a longer mapping; a non-exact prefix waits indefinitely for the
   next key. No timeout is used to guess intent. `timeoutlen` remains accepted
@@ -73,9 +81,12 @@ Every notification/status message becomes a native stacked notification and is
 recorded in a bounded in-memory history (see [Native UI](UI.md)):
 
 - Levels: info, success, warning, and error; each has configurable colors.
-- Notifications stack in a configurable corner (default top-right), wrap long
-  text, coalesce repeats, and preserve full text. Visual truncation beyond
-  eight wrapped lines shows `+N more lines (see :messages)`.
+- Notifications render in the top region (default top-right), use compact
+  content-sized cards capped at 45% of the viewport width (`max_width_percent`),
+  wrap long/multiline text naturally, coalesce repeats, and preserve full text.
+  Only when text cannot physically fit the viewport is an explicit
+  `+N more lines (see :messages)` notice shown. Only the single native
+  notification renderer exists; there is no legacy bottom status row.
 - Non-error notifications expire after `duration_ms` (default 4000 ms); by
   default errors persist until `Esc` dismisses them or history is cleared.
   Disable persistence or change `error_duration_ms` in Rust config.
@@ -88,7 +99,9 @@ recorded in a bounded in-memory history (see [Native UI](UI.md)):
 - `:messages` opens the full history in a centered scrollable panel; long
   lines wrap so nothing is clipped (`j`/`k`, arrows, `PageUp`/`PageDown`,
   `g`/`G`, `q`/`Esc` close).
-- `:messages clear` clears history, visible notifications, and the status row.
-- The bottom row continues to show the latest status/error summary; full and
-  older messages remain accessible through notifications and `:messages`.
+- `:messages clear` clears history and visible notifications.
+- The global statusline shows editor/terminal context (including macro
+  recording); full and older messages remain accessible through notifications
+  and `:messages`. There is no separate legacy notification/status row beneath
+  the statusline.
 - History is session-only and not persisted to disk.

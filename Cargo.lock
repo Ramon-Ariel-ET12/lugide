@@ -856,7 +856,9 @@ name = "lugide-finder"
 version = "0.1.0"
 dependencies = [
  "ignore",
+ "lugide-syntax",
  "nucleo-matcher",
+ "regex",
 ]
 
 [[package]]

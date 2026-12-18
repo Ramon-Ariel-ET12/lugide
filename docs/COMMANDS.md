@@ -47,6 +47,9 @@ unsaved changes; use `:q!` or save them first.
 | `:FindBuffers` | Open finder for loaded non-terminal buffers. |
 | `:FindRecent` | Open finder for recent files. |
 | `:FindDirectories` | Open finder for directories under the current working directory. |
+| `:FindGrep` / `:Grep` / `:livegrep` | Live smartcase regex grep with snippet metadata, synchronized context preview, and open-at-match-location. |
+| `:FindGitFiles` | Files from the nearest enclosing git repository (no git subprocess). |
+| `:FindCommands` | Ex command list; Enter pre-fills the command line. |
 
 `:write` in a directory buffer validates and transactionally applies staged
 creates, renames, moves, and deletions. Destructive deletions prompt
@@ -98,7 +101,7 @@ Macros use Normal `q{reg}`, `q`, `@{reg}`, `N@{reg}`, `@@`; see
 | Command | Description |
 |---|---|
 | `:messages` | Open bounded in-memory notification/message history in a centered scrollable panel with timestamps/severity; long lines wrap. |
-| `:messages clear` | Clear message history, visible notifications, and status row. |
+| `:messages clear` | Clear message history and visible notifications. |
 | `:Keymaps` / `:whichkey` / `:WhichKey` | Open a list of all active mappings with descriptions/RHS. |
 
 Notifications also appear as stacked native popups (info/success/warning/error)
@@ -145,9 +148,12 @@ and scopes.
   existing prefix emits a warning notification.
 - Multi-key mapping prefixes are deterministic: an exact mapping dispatches
   immediately, non-exact prefixes wait indefinitely for the next key, and the
-  full-width bottom keymap panel stays visible until resolution, `Esc`
-  cancellation, or an abandoned prefix. No inactivity timeout hides it;
-  `timeoutlen` is accepted only for configuration snapshot compatibility.
+  full-width Which-Key panel stays visible until resolution, `Esc` cancellation,
+  Backspace rewrite, or an abandoned prefix. Backspace removes the last pending
+  key without editing text/PTY input, rewinding down to the root mapping view.
+  No inactivity timeout hides the panel; `timeoutlen` is accepted only for
+  configuration snapshot compatibility. Runtime registry changes and `.rs`
+  configuration rebuilds (including leader changes) update hints live.
 - Key notation: `<Esc>`, `<CR>`, `<Space>`, `<Tab>`, `<BS>`, `<Del>`, arrows,
   `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<F1>`..`<F12>`, `<C-x>`,
   `<S-x>`, `<A-x>`/`<M-x>`, `<Leader>`, `<lt>`, `<Bar>`.
@@ -158,9 +164,9 @@ and scopes.
 
 | Command | Description |
 |---|---|
-| `:terminal [command]` | Open the centered 75% floating PTY terminal (default instance). Default runs `$SHELL`; a command string is run with `$SHELL -c`. |
-| `:TerminalToggle` | Toggle the floating terminal panel (also bound globally to `Ctrl-\` from Normal, Insert, Visual, operator-pending, Command-line, and Terminal modes). Hiding preserves the running process. |
-| `:TerminalClose` | Close the floating terminal panel and terminate its process separately from hiding. |
+| `:terminal [command]` | Open the centered 80% floating PTY terminal (default instance). Default runs `$SHELL`; a command string is run with `$SHELL -c`. |
+| `:TerminalToggle` | Toggle the floating terminal panel (also bound globally to `Ctrl-\` from Normal, Insert, Visual, operator-pending, Command-line, and Terminal modes). Hiding preserves the running process and returns focus to the previous editor window. |
+| `:TerminalClose` | Remove the floating terminal panel and terminate its process separately from hiding. Process exit (code 0 or nonzero) automatically closes and cleans up the panel and restores focus. |
 | `:!command` | Run a shell command asynchronously. When finished, output, stderr, and exit status appear in a dismissible scrollable overlay. |
 | `:sh` | Suspend the editor UI, start an interactive `$SHELL`, and return when it exits. |
 | `:nohlsearch` / `:noh` | Clear search highlighting until the next search. |
@@ -183,9 +189,11 @@ example `:LugideExampleWordCount`). Unknown names produce
 
 ## Status and error messages
 
-Errors and notifications appear as stacked native notifications (default
-top-right, errors persist until `Esc` dismisses them) and as a bottom-row
-summary, and are stored in `:messages` history with full multiline text and
-Vim-style error codes where applicable (`E37`, `E354`, `E444`, `E486`, `E492`,
-`E518`, `E223`, ...). Press `Esc` to cancel an incomplete sequence or dismiss
-visible notifications; an invalid prefix does not leave the editor stuck.
+Errors and notifications appear only as stacked native notification Cards
+(default top-right, compact width capped at 45% of the viewport, errors persist
+until `Esc` dismisses them); the legacy bottom-row notification renderer is
+gone. Full multiline text and Vim-style error codes (`E37`, `E354`, `E444`,
+`E486`, `E492`, `E518`, `E223`, ...) are stored in `:messages` history. Press
+`Esc` to cancel an incomplete sequence or dismiss visible notifications; an
+invalid prefix does not leave the editor stuck. The single global statusline at
+the absolute bottom shows editor/terminal context and macro recording.

@@ -302,6 +302,9 @@ printf 'copy me\n' > "$WORKSPACE/copy_source.txt"
 printf 'clip_alpha\nclip_beta\n' > "$WORKSPACE/clip_target.txt"
 printf 'save seed\n' > "$WORKSPACE/save_target.txt"
 printf 'alpha one\nbeta two\nbeta three\n' > "$WORKSPACE/scratch.txt"
+{
+    for i in $(seq 1 80); do printf 'preview_line_%02d marker\n' "$i"; done
+} > "$WORKSPACE/long_preview.txt"
 printf 'second buffer marker\n' > "$WORKSPACE/scratch2.txt"
 printf 'foo bar foo\nfoo baz\n' > "$WORKSPACE/multicursor.txt"
 : > "$WORKSPACE/macro.txt"
@@ -383,9 +386,10 @@ for entry in \
     "showmatch|  showmatch" "keyhint|  keyhint"; do
     opt="${entry%%|*}"
     exp="${entry#*|}"
+    val="${exp#  }"
     ex_cmd "set ${opt}?"
-    if ! wait_screen_all 2000 "$exp"; then
-        defaults_ok=0; bad_opt="$opt expected [$exp]"; break
+    if ! wait_screen_all 2000 "INFO" "│ ${val}"; then
+        defaults_ok=0; bad_opt="$opt expected notification [$val]"; break
     fi
 done
 if [ "$defaults_ok" = "1" ]; then
@@ -398,16 +402,16 @@ runtime_ok=1
 runtime_detail=""
 ex_cmd "set tabstop=7"
 ex_cmd "set tabstop?"
-if wait_screen_all 2000 "  tabstop=7"; then
+if wait_screen_all 2000 "INFO" "│ tabstop=7"; then
     ex_cmd "set nonumber"
     ex_cmd "set number?"
-    if wait_screen_all 2000 "  nonumber"; then
+    if wait_screen_all 2000 "INFO" "│ nonumber"; then
         ex_cmd "set number"
         ex_cmd "set number?"
-        if wait_screen_all 2000 "  number"; then
+        if wait_screen_all 2000 "INFO" "│ number"; then
             ex_cmd "set tabstop=4"
             ex_cmd "set tabstop?"
-            if wait_screen_all 2000 "  tabstop=4"; then
+            if wait_screen_all 2000 "INFO" "│ tabstop=4"; then
                 :
             else
                 runtime_ok=0; runtime_detail="failed to restore tabstop=4"
@@ -416,10 +420,10 @@ if wait_screen_all 2000 "  tabstop=7"; then
             runtime_ok=0; runtime_detail="failed to restore number=true"
         fi
     else
-        runtime_ok=0; runtime_detail="nonumber query did not show  nonumber"
+        runtime_ok=0; runtime_detail="nonumber query did not show nonumber notification"
     fi
 else
-    runtime_ok=0; runtime_detail="tabstop=7 query did not show  tabstop=7"
+    runtime_ok=0; runtime_detail="tabstop=7 query did not show tabstop=7 notification"
 fi
 if [ "$runtime_ok" = "1" ]; then
     pass "options_runtime_set" ":set tabstop=7 and :set nonumber observed, defaults restored"
@@ -439,7 +443,7 @@ if wait_screen_all 5000 "rust" "1:1" "fn main" "folded_secret_marker"; then
     fi
     ex_cmd "set nosyntax"
     ex_cmd "set syntax?"
-    if wait_screen_all 2000 "  nosyntax"; then
+    if wait_screen_all 2000 "INFO" "│ nosyntax"; then
         off_line="$(colored_screen | tr -d '\r' | grep -a 'main' | head -n1 || true)"
         off_colored=0
         if printf '%s' "$off_line" | grep -qE "$(printf '\033')\[(1;)?(35|38;5;5)m" ; then
@@ -447,7 +451,7 @@ if wait_screen_all 5000 "rust" "1:1" "fn main" "folded_secret_marker"; then
         fi
         ex_cmd "set syntax"
         ex_cmd "set syntax?"
-        if wait_screen_all 2000 "  syntax" && [ "$off_colored" = "0" ]; then
+        if wait_screen_all 2000 "INFO" "│ syntax" && [ "$off_colored" = "0" ]; then
             if [ "$on_colored" = "1" ]; then
                 pass "syntax_highlighting" "Rust keyword ANSI color present with syntax on, gone with :set nosyntax"
             else
@@ -650,10 +654,10 @@ if wait_screen_all 1000 "NORMAL · prefix <C-w>" "Next window" "Previous window"
     sleep 1.2
     if wait_screen_all 500 "NORMAL · prefix <C-w>" "Next window"; then
         send_lit "s"
-        if wait_count_ge "main.rs" 2 2500; then
+        if wait_count_ge "let value = 1;" 2 2500; then
             ex_cmd "only"
-            wait_count_ge "main.rs" 1 2500 || true
-            pass "keyhints_native_ctrl_w" "Ctrl-w displayed native window continuations through >1s idle and continued into a real split"
+            wait_screen_all 2500 "let value = 1;" || true
+            pass "keyhints_native_ctrl_w" "Ctrl-w displayed native window continuations through >1s idle and continued into a real split (single global statusline)"
         else
             fail "keyhints_native_ctrl_w" "continuing Ctrl-w s did not split a window"
         fi
@@ -742,7 +746,8 @@ fi
 # Default keyhints must not paint an opaque background (foreground only).
 send_lit " "
 if wait_screen_all 800 "NORMAL · prefix <Space>" "Save file"; then
-    colored_panel="$(colored_screen | tail -n 4)"
+    panel_top_line="$(screen | grep -n 'NORMAL · prefix <Space>' | head -n1 | cut -d: -f1)"
+    colored_panel="$(colored_screen | sed -n "${panel_top_line:-1},40p" | head -n -1)"
     if printf '%s' "$colored_panel" | grep -q $'\x1b\\[48' || printf '%s' "$colored_panel" | grep -q $'\x1b\\[4[0-7]'; then
         fail "keyhints_transparent_background" "keyhint panel used an explicit background color"
     else
@@ -754,6 +759,119 @@ else
     fail "keyhints_transparent_background" "could not open keyhint panel for transparency check"
     send_key Escape
 fi
+
+# Which-Key Backspace rewinds pending sequences and shows the root view.
+ex_cmd "e! scratch.txt"
+wait_screen_all 2500 "alpha one" || true
+send_lit " "
+if wait_screen_all 1500 "NORMAL · prefix <Space>" "Save file"; then
+    send_lit "f"
+    if wait_screen_all 1500 "NORMAL · prefix <Space>f" "Find files"; then
+        send_key BSpace
+        if wait_screen_all 1500 "NORMAL · prefix <Space>" "Save file"; then
+            send_key BSpace
+            if wait_screen_all 1500 "NORMAL · prefix (root)" "<Space>"; then
+                send_key BSpace
+                if wait_screen_absent "prefix (root)" 1500 && wait_screen_absent "prefix <Space>" 1500; then
+                    if screen | grep -q "alpha one"; then
+                        pass "keyhints_backspace_rewind_and_root" "Backspace rewound Leader+f -> Leader -> root mapping view and normal Backspace outside a prefix did not edit text"
+                    else
+                        fail "keyhints_backspace_rewind_and_root" "editor text changed while rewinding Which-Key"
+                    fi
+                else
+                    fail "keyhints_backspace_rewind_and_root" "panel did not close/return after root Backspace"
+                fi
+            else
+                fail "keyhints_backspace_rewind_and_root" "second Backspace did not show root mapping view"
+                send_key Escape
+            fi
+        else
+            fail "keyhints_backspace_rewind_and_root" "Backspace did not rewind to Leader mappings"
+            send_key Escape
+        fi
+    else
+        fail "keyhints_backspace_rewind_and_root" "nested Leader f hints did not appear"
+        send_key Escape
+    fi
+else
+    fail "keyhints_backspace_rewind_and_root" "Leader hints did not appear"
+fi
+
+# Native prefixes rewind layer by layer without editing text.
+send_lit "d"
+if wait_screen_all 1200 "NORMAL · prefix d" "Delete line"; then
+    send_lit "i"
+    if wait_screen_all 1200 "NORMAL · prefix di" "Word"; then
+        send_key BSpace
+        if wait_screen_all 1200 "NORMAL · prefix d" "Delete line"; then
+            send_key BSpace
+            if wait_screen_all 1200 "NORMAL · prefix (root)"; then
+                send_key Escape
+                wait_screen_absent "prefix " 1500 || true
+                if screen | grep -q "alpha one"; then
+                    pass "keyhints_native_backspace_rewind" "native operator/text-object prefix rewound di -> d -> root without editing"
+                else
+                    fail "keyhints_native_backspace_rewind" "native rewind altered buffer text"
+                fi
+            else
+                fail "keyhints_native_backspace_rewind" "native rewind did not reach root view"
+            fi
+        else
+            fail "keyhints_native_backspace_rewind" "native rewind di did not return to d"
+            send_key Escape
+        fi
+    else
+        fail "keyhints_native_backspace_rewind" "di text-object hints did not appear"
+        send_key Escape
+    fi
+else
+    fail "keyhints_native_backspace_rewind" "operator-pending hints did not appear"
+fi
+
+# Live mapping registry changes update hints and removed mappings disappear.
+ex_cmd "nnoremap <Space>k :Messages<CR>"
+send_lit " "
+if wait_screen_all 1500 "NORMAL · prefix <Space>" ":Messages<CR>"; then
+    send_key Escape
+    wait_screen_absent "prefix " 1200 || true
+    ex_cmd "nunmap <Space>k"
+    send_lit " "
+    if wait_screen_all 1500 "NORMAL · prefix <Space>" "Save file"; then
+        if screen | grep -q ':Messages<CR>'; then
+            fail "keyhints_dynamic_mapping_sync" "removed runtime mapping remained visible"
+        else
+            pass "keyhints_dynamic_mapping_sync" "runtime mapping appeared live and disappeared after :nunmap"
+        fi
+        send_key Escape
+        wait_screen_absent "prefix " 1200 || true
+    else
+        fail "keyhints_dynamic_mapping_sync" "leader hints missing after unmap"
+        send_key Escape
+    fi
+else
+    fail "keyhints_dynamic_mapping_sync" "runtime mapping did not appear in hints"
+    send_key Escape
+fi
+
+# Backspace while an Insert mapping prefix is pending must not insert text.
+ex_cmd "inoremap jq <Esc>"
+send_lit "i"
+send_lit "j"
+if wait_screen_all 1200 "INSERT · prefix j" "q"; then
+    send_key BSpace
+    if wait_screen_absent "prefix j" 1500 && wait_screen_all 1200 "INSERT"; then
+        pass "keyhints_insert_backspace_no_edit" "Backspace consumed Insert mapping prefix without inserting the pending key"
+    else
+        fail "keyhints_insert_backspace_no_edit" "Insert pending prefix Backspace did not rewind cleanly"
+    fi
+else
+    fail "keyhints_insert_backspace_no_edit" "Insert mapping prefix hints missing"
+fi
+send_key Escape
+ex_cmd "iunmap jq"
+ex_cmd "w"
+wait_file_contains "$WORKSPACE/scratch.txt" "alpha one" 3000 || true
+wait_file_contains "$WORKSPACE/scratch.txt" "beta three" 3000 || true
 
 leader "?"
 if wait_screen_all 2500 "Keymaps" "Mode" "<Space>ff" "Find files with fuzzy finder" "<Space>fb" \
@@ -772,7 +890,7 @@ ex_cmd "nnoremap <Space>f :q<CR>"
 if wait_screen_all 2500 "Mapping conflict:" "<Space>f"; then
     ex_cmd "nunmap <Space>f"
     ex_cmd "set number?"
-    if wait_screen_all 2000 "  number"; then
+    if wait_screen_all 2000 "INFO" "│ number"; then
         pass "mapping_conflict_warning" "prefix-shadowing mapping emitted conflict warning; temporary mapping removed"
     else
         fail "mapping_conflict_warning" "editor did not respond after conflict mapping removal"
@@ -1097,8 +1215,15 @@ if wait_screen_all 3000 "Find directories"; then
         send_key Enter
         if wait_screen_all 3000 "dir_marker.txt" "deep" "[dir]"; then
             send_key Escape
-            wait_screen_absent "[dir]" 2500 || true
-            pass "finder_directories" "<Leader>fd opened nested/deep as directory buffer"
+            if ! wait_screen_absent "[dir]" 1200; then
+                # A transient notification may consume the first Esc; retry.
+                send_key Escape
+            fi
+            if wait_screen_absent "[dir]" 2500; then
+                pass "finder_directories" "<Leader>fd opened nested/deep as directory buffer"
+            else
+                fail "finder_directories" "Esc did not close finder-opened directory buffer"
+            fi
         else
             fail "finder_directories" "Enter did not open nested/deep directory buffer"
             send_key Escape
@@ -1109,6 +1234,144 @@ if wait_screen_all 3000 "Find directories"; then
     fi
 else
     fail "finder_directories" "<Leader>fd did not open Find directories"
+fi
+
+# Telescope-style finder: two columns, live preview, selection updates preview.
+leader "ff"
+if wait_screen_all 4000 "Find files" "Preview" "Enter open"; then
+    finder_ui_ok=1
+    finder_ui_detail=""
+    if ! screen | grep -q '│'; then
+        finder_ui_ok=0; finder_ui_detail="two-column divider missing"
+    fi
+    send_lit "scratch"
+    if wait_screen_all 4000 "scratch.txt"; then
+        # Preview shows the selected scratch file; moving selection swaps it.
+        if wait_screen_all 3000 "alpha one"; then
+            expect_preview="second buffer"
+        elif wait_screen_all 3000 "second buffer"; then
+            expect_preview="alpha one"
+        else
+            expect_preview=""
+        fi
+        if [ -n "$expect_preview" ]; then
+            send_key Down
+            if ! wait_screen_all 3500 "$expect_preview"; then
+                finder_ui_ok=0; finder_ui_detail="selection did not update preview"
+            fi
+        else
+            finder_ui_ok=0; finder_ui_detail="preview did not show selected file contents"
+        fi
+        send_key Escape
+        wait_screen_absent "Find files" 1500 || true
+    else
+        finder_ui_ok=0; finder_ui_detail="scratch results missing in finder"
+        send_key Escape
+    fi
+    # Preview shows syntax highlighted Rust source for a typed file query.
+    leader "ff"
+    if wait_screen_all 2500 "Find files"; then
+        send_lit "main.rs"
+        if wait_screen_all 4000 "fn main()"; then
+            if ! wait_screen_all 2000 "Preview"; then
+                finder_ui_ok=0; finder_ui_detail="preview column missing for Rust file"
+            fi
+        else
+            finder_ui_ok=0; finder_ui_detail="Rust preview content missing"
+        fi
+        send_key Escape
+        wait_screen_absent "Find files" 1500 || true
+    else
+        finder_ui_ok=0; finder_ui_detail="could not reopen finder for preview"
+    fi
+    # Preview vertical scrolling with PageDown on a long file.
+    leader "ff"
+    if wait_screen_all 2500 "Find files"; then
+        send_lit "long_preview"
+        if wait_screen_all 4000 "preview_line_01"; then
+            send_key PageDown
+            if wait_screen_regex 'preview_line_1[0-9]' 2500; then
+                :
+            else
+                finder_ui_ok=0; finder_ui_detail="preview did not scroll"
+            fi
+        else
+            finder_ui_ok=0; finder_ui_detail="long preview missing"
+        fi
+        send_key Escape
+        wait_screen_absent "Find files" 1500 || true
+    fi
+    if [ "$finder_ui_ok" = "1" ]; then
+        pass "finder_two_column_preview_and_scroll" "80-90% two-column Telescope-style finder rendered live syntax preview, updated preview on selection, and scrolled with PageDown"
+    else
+        fail "finder_two_column_preview_and_scroll" "$finder_ui_detail"
+    fi
+else
+    fail "finder_two_column_preview_and_scroll" "finder did not render header/preview/footer"
+    send_key Escape
+fi
+
+# Live grep source: results metadata, preview context/focus, open at match location.
+ex_cmd "FindGrep"
+if wait_screen_all 3500 "Find grep" "Preview"; then
+    grep_ok=1
+    grep_detail=""
+    send_lit "beta"
+    if wait_screen_all 4000 "scratch.txt" "beta two"; then
+        if ! screen | grep -q 'scratch.txt' || ! screen | grep -q '2:1' || ! screen | grep -q 'beta two'; then
+            grep_ok=0; grep_detail="grep result path/line metadata missing"
+        fi
+        # Preview opens around the matching line and keeps context lines.
+        if ! wait_screen_all 2500 "alpha one" "beta two"; then
+            grep_ok=0; grep_detail="grep preview context missing"
+        fi
+        send_key Down
+        if wait_screen_all 3000 "▌3 beta three"; then
+            :
+        else
+            grep_ok=0; grep_detail="preview focus did not follow second grep occurrence"
+        fi
+        send_key Enter
+        if wait_screen_all 4000 "beta three" "3:1"; then
+            :
+        else
+            grep_ok=0; grep_detail="Enter did not open grep result at matched line/column"
+        fi
+    else
+        grep_ok=0; grep_detail="live grep did not show matching line/snippet"
+        send_key Escape
+    fi
+    if [ "$grep_ok" = "1" ]; then
+        pass "finder_live_grep_preview_and_open_at" "live grep showed path/line/snippet, focused the selected occurrence with context, and opened at the match location"
+    else
+        fail "finder_live_grep_preview_and_open_at" "$grep_detail"
+    fi
+else
+    fail "finder_live_grep_preview_and_open_at" ":FindGrep did not open live grep finder"
+    send_key Escape
+fi
+
+# Commands and git-files sources are available and openable.
+ex_cmd "FindCommands"
+if wait_screen_all 3000 "Find commands" "Ex command"; then
+    send_lit "messages"
+    if wait_screen_all 2500 "messages" "Ex command"; then
+        send_key Enter
+        if wait_screen_all 2500 "Command" ":messages"; then
+            send_key Escape
+            wait_screen_absent "Command" 1500 || true
+            pass "finder_commands_source" "Commands finder filtered Ex commands and pre-filled the command line on Enter"
+        else
+            fail "finder_commands_source" "Enter on command did not pre-fill command line"
+            send_key Escape
+        fi
+    else
+        fail "finder_commands_source" "command list did not filter messages"
+        send_key Escape
+    fi
+else
+    fail "finder_commands_source" ":FindCommands did not open commands finder"
+    send_key Escape
 fi
 
 # ---------------------------------------------------------------------------
@@ -1200,7 +1463,7 @@ ex_cmd "e! clip_target.txt"
 if wait_screen_all 3000 "clip_alpha" "clip_beta"; then
     send_lit '"+yy'
     send_lit '"+p'
-    if wait_screen_all 5000 "Clipboard" && wait_screen_all 2000 "OSC 52 paste"; then
+    if wait_screen_all 5000 "Clipboard" && wait_screen_all 2000 "OSC 52"; then
         if wait_screen_all 1500 "clip_alpha" "clip_beta"; then
             if grep -Fq "clip_alpha" "$WORKSPACE/clip_target.txt" && \
                [ "$(cat "$WORKSPACE/clip_target.txt" 2>/dev/null)" = $'clip_alpha\nclip_beta' ]; then
@@ -1524,20 +1787,120 @@ else
     fail "notifications_error_dismiss_and_history" "error notification was not displayed"
 fi
 
+# Notification width cap, wrapping, compact stacking, top collision, resize.
+card_width() {
+    local needle="$1"
+    local line="$(screen | grep -m1 -- "$needle" || true)"
+    printf '%s\n' "$line" | awk '{ s=index($0,"╭"); e=index($0,"╮"); if (s>0 && e>=s) print e-s+1; else print 0 }'
+}
+ex_cmd "messages clear"
+ex_cmd "notacommandwithaverylongnameprefixTAILEND"
+if wait_screen_all 3000 "ERROR" "TAILEND"; then
+    notif_ok=1
+    notif_detail=""
+    notif_w="$(card_width 'ERROR')"
+    if [ "$notif_w" -le 63 ] && [ "$notif_w" -ge 20 ]; then
+        :
+    else
+        notif_ok=0; notif_detail="notification width $notif_w exceeded 45% cap (63) at 140 cols"
+    fi
+    if screen | grep -q '^  .*E492: Not an editor command' && [ "$(screen | tail -n1 | grep -c 'E492')" = "0" ]; then
+        :
+    fi
+    # Notification must not render beneath the statusline row.
+    if [ "$(screen | tail -n1 | grep -c 'E492')" != "0" ]; then
+        notif_ok=0; notif_detail="legacy notification rendered on bottom statusline row"
+    fi
+    # Open command popup: it occupies top center, notification shifts below it.
+    send_lit ":mes"
+    if wait_screen_all 2500 "Command"; then
+        cmd_row="$(screen | grep -n 'Command' | head -n1 | cut -d: -f1)"
+        cmd_footer_row="$(screen | grep -n 'Tab complete' | head -n1 | cut -d: -f1)"
+        err_row="$(screen | grep -n 'ERROR' | head -n1 | cut -d: -f1)"
+        if [ -z "$err_row" ] || [ -z "$cmd_footer_row" ] || [ "$err_row" -le "$cmd_footer_row" ]; then
+            notif_ok=0; notif_detail="notification collided with top command popup (cmd=$cmd_row footer=$cmd_footer_row err=$err_row)"
+        fi
+        send_key Escape
+        wait_screen_absent "Command" 1500 || true
+    else
+        notif_ok=0; notif_detail="command popup missing for collision check"
+        send_key Escape
+    fi
+    # Resize narrow: width recalculates within 45% of 80 columns (36).
+    tmux -L "$SOCKET" resize-window -t "$SESSION" -x 80 -y 24 >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do
+        nsize="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+        [ "$nsize" = "80x24" ] && break
+        sleep "$POLL_SLEEP"
+    done
+    sleep 0.2
+    narrow_w="$(card_width 'ERROR')"
+    if [ "$narrow_w" -gt 36 ] || [ "$narrow_w" -le 0 ]; then
+        notif_ok=0; notif_detail="narrow notification width $narrow_w exceeded 45% of 80 (or missing)"
+    fi
+    tmux -L "$SOCKET" resize-window -t "$SESSION" -x 140 -y 40 >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do
+        rsize="$(tmux -L "$SOCKET" display-message -p -t "$SESSION" '#{pane_width}x#{pane_height}' 2>/dev/null || true)"
+        [ "$rsize" = "140x40" ] && break
+        sleep "$POLL_SLEEP"
+    done
+    if [ "$notif_ok" = "1" ]; then
+        pass "notifications_width_wrap_collision_and_resize" "notifications compactly wrapped within 45% width, avoided the top command popup, never used a legacy row, and recalculated on resize"
+    else
+        fail "notifications_width_wrap_collision_and_resize" "$notif_detail"
+    fi
+else
+    fail "notifications_width_wrap_collision_and_resize" "long error notification with wrapped tail was not visible"
+    send_key Escape
+fi
+ex_cmd "messages clear"
+
+# Single global statusline + Card header/body/footer structure in overlay.
+ex_cmd "e! scratch.txt"
+wait_screen_all 2500 "alpha one" || true
+ex_cmd "vs"
+if wait_count_ge "alpha one" 2 2500; then
+    status_last="$(screen | tail -n1)"
+    if [ "$(screen | grep -c 'NORMAL')" = "1" ] && [ "$(printf '%s' "$status_last" | grep -o 'scratch.txt' | wc -l | tr -d ' ')" = "1" ]; then
+        ex_cmd "only"
+        wait_screen_absent "alpha one.*alpha one" 2000 || true
+        pass "single_global_statusline_in_splits" "split layout rendered exactly one global statusline at the absolute bottom"
+    else
+        fail "single_global_statusline_in_splits" "duplicate statuslines detected in split layout"
+        ex_cmd "only"
+    fi
+else
+    fail "single_global_statusline_in_splits" "split layout did not render second pane"
+fi
+ex_cmd "messages"
+if wait_screen_all 2500 "╭─ Messages" "j/k scroll" "├" "┤"; then
+    if [ "$(screen | tail -n1 | grep -c 'NORMAL')" = "1" ]; then
+        send_key Escape
+        wait_screen_absent "Messages" 1500 || true
+        pass "card_header_body_footer_and_global_statusline" "overlay used integrated titled border, separated footer, and kept one global statusline"
+    else
+        fail "card_header_body_footer_and_global_statusline" "statusline hidden/not global behind overlay"
+        send_key Escape
+    fi
+else
+    fail "card_header_body_footer_and_global_statusline" "Messages card structure missing title/divider/footer"
+    send_key Escape
+fi
+
 # ---------------------------------------------------------------------------
 # Splits, native Ctrl-w close window; buffers bnext/bprevious
 # ---------------------------------------------------------------------------
 if wait_screen_all 2000 "alpha one"; then
     ex_cmd "vs"
-    if wait_count_ge "scratch.txt" 2 2500; then
+    if wait_count_ge "alpha one" 2 2500; then
         ex_cmd "sp"
-        if wait_count_ge "scratch.txt" 3 2500; then
+        if wait_count_ge "alpha one" 3 2500; then
             send_key C-w
             send_key q
-            if wait_count_ge "scratch.txt" 2 2500; then
+            if wait_count_ge "alpha one" 2 2500; then
                 ex_cmd "only"
-                if wait_count_ge "scratch.txt" 1 2500; then
-                    pass "splits_and_ctrl_w_close" ":vs then :sp produced 2/3 windows; native Ctrl-w q closed one; :only restored"
+                if wait_count_ge "alpha one" 1 2500 && [ "$(screen | grep -c 'NORMAL')" -ge 1 ]; then
+                    pass "splits_and_ctrl_w_close" ":vs then :sp produced 2/3 windows; native Ctrl-w q closed one; :only restored with a single global statusline"
                 else
                     fail "splits_and_ctrl_w_close" ":only did not restore single window"
                 fi
@@ -1582,12 +1945,13 @@ if wait_screen_all 2000 "alpha one"; then
         panel_bottom="$(screen | grep -n 'process stays alive' | head -n1 | cut -d: -f1)"
         panel_h=0
         if [ -n "$panel_top" ] && [ -n "$panel_bottom" ]; then
-            panel_h=$((panel_bottom - panel_top + 1))
+            # Footer is a distinct Card row on the line before the bottom border.
+            panel_h=$((panel_bottom - panel_top + 2))
         fi
-        if [ "$panel_x" = "17" ] && [ "$panel_w" = "105" ] && [ "$panel_top" = "6" ] && [ "$panel_h" = "29" ]; then
-            pass "terminal_float_open_normal" "Ctrl-\\ opened the 75% centered floating panel (105x29 at x=17,y=5 on 140x40)"
+        if [ "$panel_x" = "14" ] && [ "$panel_w" = "112" ] && [ "$panel_top" = "5" ] && [ "$panel_h" = "31" ]; then
+            pass "terminal_float_open_normal" "Ctrl-\\ opened the 80% centered floating panel (112x31 at x=14,y=4 on 140x40)"
         else
-            fail "terminal_float_open_normal" "panel is not 75%/centered (x=$panel_x w=$panel_w top=$panel_top h=$panel_h)"
+            fail "terminal_float_open_normal" "panel is not 80%/centered (x=$panel_x w=$panel_w top=$panel_top h=$panel_h)"
         fi
         send_lit "export LU_FLOAT_MARK=alive; echo \$\$ > $QA_TMP/float_pid1"
         send_key Enter
@@ -1665,53 +2029,79 @@ if wait_screen_all 2000 "alpha one"; then
                 send_key Enter
                 wait_file_exists "$QA_TMP/float_size3" 3000 || true
                 size3="$(cat "$QA_TMP/float_size3" 2>/dev/null || true)"
-                if [ "$size1" = "26 103" ] && [ "$size2" = "15 65" ] && [ "$size3" = "26 103" ]; then
-                    pass "terminal_float_resize_geometry" "75% floating PTY geometry followed resize 140x40 -> 90x25 -> 140x40 ($size1 / $size2 / $size3)"
+                if [ "$size1" = "27 110" ] && [ "$size2" = "15 70" ] && [ "$size3" = "27 110" ]; then
+                    pass "terminal_float_resize_geometry" "80% floating PTY geometry followed resize 140x40 -> 90x25 -> 140x40 ($size1 / $size2 / $size3)"
                 else
-                    fail "terminal_float_resize_geometry" "unexpected stty sizes: '$size1' '$size2' '$size3' (expected 26 103 / 15 65 / 26 103)"
+                    fail "terminal_float_resize_geometry" "unexpected stty sizes: '$size1' '$size2' '$size3' (expected 27 110 / 15 70 / 27 110)"
                 fi
-                # Process exit is distinct from hiding: exited panel remains,
-                # Ctrl-\ hides, reopening restarts with a new pid.
+                # Process exit code 0 closes panel, cleans up state and focus.
                 send_lit "exit"
                 send_key Enter
-                if wait_screen_all 4000 "again restarts" "NORMAL"; then
+                if wait_screen_absent "process stays alive" 4500 \
+                    && wait_screen_absent "Terminal 1" 2000 \
+                    && wait_screen_absent "TERMINAL" 2000 \
+                    && wait_screen_all 2500 "NORMAL" "alpha one"; then
+                    pass "terminal_float_exit_zero_closes" "exit code 0 closed and cleaned floating panel, restored Normal editor focus"
+                    # Reopening after exit creates a new valid process.
                     toggle_float_term
-                    if wait_screen_absent "again restarts" 2500; then
-                        toggle_float_term
-                        if wait_screen_all 4000 "Terminal 1" "process stays alive"; then
-                            send_lit "echo \$\$ > $QA_TMP/float_pid4"
-                            send_key Enter
-                            wait_file_exists "$QA_TMP/float_pid4" 4000 || true
-                            pid4="$(cat "$QA_TMP/float_pid4" 2>/dev/null || true)"
-                            if [ -n "$pid4" ] && [ "$pid4" != "$pid1" ]; then
-                                pass "terminal_float_exit_restart" "exited panel stayed visible; hiding then reopening restarted a fresh shell"
-                            else
-                                fail "terminal_float_exit_restart" "reopening exited terminal did not restart (pid4='$pid4', pid1='$pid1')"
-                            fi
+                    if wait_screen_all 4000 "Terminal 1" "process stays alive"; then
+                        send_lit "echo \$\$ > $QA_TMP/float_pid4"
+                        send_key Enter
+                        wait_file_exists "$QA_TMP/float_pid4" 4000 || true
+                        pid4="$(cat "$QA_TMP/float_pid4" 2>/dev/null || true)"
+                        if [ -n "$pid4" ] && [ "$pid4" != "$pid1" ]; then
+                            pass "terminal_float_reopen_after_exit" "reopening after process termination created a fresh valid shell process (pid=$pid4)"
                         else
-                            fail "terminal_float_exit_restart" "reopened exited terminal did not show running panel"
+                            fail "terminal_float_reopen_after_exit" "reopened terminal reused stale pid (pid4='$pid4', pid1='$pid1')"
+                        fi
+                        # Nonzero exit code closes identically with a visible warning.
+                        send_lit "exit 3"
+                        send_key Enter
+                        if wait_screen_absent "process stays alive" 4500 \
+                            && wait_screen_absent "Terminal 1" 2000 \
+                            && wait_screen_all 2500 "NORMAL" && wait_screen_all 2500 "WARN" "status 3"; then
+                            pass "terminal_float_exit_nonzero_closes" "nonzero exit code (3) closed floating panel with warning and returned to editor"
+                        else
+                            fail "terminal_float_exit_nonzero_closes" "nonzero exit did not close/clean or report warning"
                         fi
                     else
-                        fail "terminal_float_exit_restart" "exited panel did not hide"
+                        fail "terminal_float_reopen_after_exit" "reopened terminal did not show running panel"
+                        fail "terminal_float_exit_nonzero_closes" "skipped: reopen after exit failed"
                     fi
                 else
-                    fail "terminal_float_exit_restart" "shell exit did not leave exited panel/Normal mode"
+                    fail "terminal_float_exit_zero_closes" "exit 0 did not auto-close panel / restore Normal"
+                    fail "terminal_float_reopen_after_exit" "skipped: exit 0 did not close"
+                    fail "terminal_float_exit_nonzero_closes" "skipped: exit 0 did not close"
                 fi
-                # Close is separate from hide: hide, then :TerminalClose kills.
-                if wait_screen_all 2000 "process stays alive"; then
+                # Close is separate from hide: hidden running terminal survives
+                # hiding and is then terminated only by :TerminalClose.
+                if wait_screen_all 2500 "NORMAL" "alpha one"; then
                     toggle_float_term
-                fi
-                ex_cmd "TerminalClose"
-                if wait_screen_absent "process stays alive" 3000 && wait_screen_all 3000 "NORMAL" "alpha one"; then
-                    pass "terminal_float_close_separate" "hiding preserved process; :TerminalClose terminated and removed panel"
+                    if wait_screen_all 4000 "Terminal 1" "process stays alive"; then
+                        toggle_float_term
+                        if wait_screen_absent "process stays alive" 2000; then
+                            ex_cmd "TerminalClose"
+                            if wait_screen_absent "Terminal 1" 2500 && wait_screen_all 2500 "NORMAL" "alpha one"; then
+                                pass "terminal_float_close_separate" "hiding preserved process; :TerminalClose terminated and removed panel"
+                            else
+                                fail "terminal_float_close_separate" ":TerminalClose did not close hidden floating terminal"
+                            fi
+                        else
+                            fail "terminal_float_close_separate" "hide did not hide running terminal before close"
+                        fi
+                    else
+                        fail "terminal_float_close_separate" "floating terminal did not open for close/hide test"
+                    fi
                 else
-                    fail "terminal_float_close_separate" ":TerminalClose did not close the floating terminal"
+                    fail "terminal_float_close_separate" "scratch not active before close/hide test"
                 fi
             else
                 fail "terminal_float_reopen_preserves_state" "reopen lost shell output or panel state"
                 fail "terminal_float_same_process" "skipped: reopen failed"
                 fail "terminal_float_resize_geometry" "skipped: reopen failed"
-                fail "terminal_float_exit_restart" "skipped: reopen failed"
+                fail "terminal_float_exit_zero_closes" "skipped: reopen failed"
+                fail "terminal_float_reopen_after_exit" "skipped: reopen failed"
+                fail "terminal_float_exit_nonzero_closes" "skipped: reopen failed"
                 fail "terminal_float_close_separate" "skipped: reopen failed"
             fi
         else
@@ -1719,7 +2109,9 @@ if wait_screen_all 2000 "alpha one"; then
             fail "terminal_float_reopen_preserves_state" "skipped: hide failed"
             fail "terminal_float_same_process" "skipped: hide failed"
             fail "terminal_float_resize_geometry" "skipped: hide failed"
-            fail "terminal_float_exit_restart" "skipped: hide failed"
+            fail "terminal_float_exit_zero_closes" "skipped: hide failed"
+            fail "terminal_float_reopen_after_exit" "skipped: hide failed"
+            fail "terminal_float_exit_nonzero_closes" "skipped: hide failed"
             fail "terminal_float_close_separate" "skipped: hide failed"
         fi
     else
@@ -1729,7 +2121,9 @@ if wait_screen_all 2000 "alpha one"; then
         fail "terminal_float_reopen_preserves_state" "skipped: panel did not open"
         fail "terminal_float_same_process" "skipped: panel did not open"
         fail "terminal_float_resize_geometry" "skipped: panel did not open"
-        fail "terminal_float_exit_restart" "skipped: panel did not open"
+        fail "terminal_float_exit_zero_closes" "skipped: panel did not open"
+        fail "terminal_float_reopen_after_exit" "skipped: panel did not open"
+        fail "terminal_float_exit_nonzero_closes" "skipped: panel did not open"
         fail "terminal_float_close_separate" "skipped: panel did not open"
     fi
 
@@ -1853,9 +2247,9 @@ else
     sed -i '/Ok(())/i\    config.noremap(Mode::Normal, "<Leader>z", Action::Messages);' "$QA_CONFIG/lugide/config/src/main.rs"
     sed -i '/Ok(())/i\    config.statusline().separator(" | ").accent("magenta").disable("path").disable("encoding").add_custom("custom", "WORK", StatuslineSection::Right);' "$QA_CONFIG/lugide/config/src/main.rs"
     sed -i '/Ok(())/i\    config.ui().keyhints().border("single").key_color("magenta");' "$QA_CONFIG/lugide/config/src/main.rs"
-    sed -i '/Ok(())/i\    config.ui().cmdline().position("center").border("double").show_completion(false);' "$QA_CONFIG/lugide/config/src/main.rs"
+    sed -i '/Ok(())/i\    config.ui().cmdline().position("top").border("double").show_completion(false);' "$QA_CONFIG/lugide/config/src/main.rs"
     sed -i '/Ok(())/i\    config.ui().search().border("single").show_count(false);' "$QA_CONFIG/lugide/config/src/main.rs"
-    sed -i '/Ok(())/i\    config.ui().notifications().position("bottom_left").duration_ms(1500).error_duration_ms(1500).persist_errors(false);' "$QA_CONFIG/lugide/config/src/main.rs"
+    sed -i '/Ok(())/i\    config.ui().notifications().position("top_left").duration_ms(1500).error_duration_ms(1500).persist_errors(false);' "$QA_CONFIG/lugide/config/src/main.rs"
     sed -i '/Ok(())/i\    config.ui().terminal().width_percent(50).height_percent(50).border("double");' "$QA_CONFIG/lugide/config/src/main.rs"
     ex_cmd "LugideRebuild"
     if wait_screen_all 90000 "configuration applied" \
@@ -1880,8 +2274,8 @@ else
             fail "config_mapping_hint_dispatch" ".rs mapping did not appear in dynamic keyhint panel"
         fi
 
-        # UI overrides: single-border keyhints, double-border centered cmdline
-        # without completion, search popup without count, bottom-left fading
+        # UI overrides: single-border keyhints, double-border top-anchored
+        # cmdline without completion, search popup without count, top-left fading
         # notifications, and 50% double-border terminal.
         ui_ok=1
         ui_detail=""
@@ -1893,13 +2287,13 @@ else
         wait_screen_absent "prefix " 1500 || true
         send_lit ":mes"
         if ! wait_screen_all 2000 "╔═ Command" "Command"; then
-            ui_ok=0; ui_detail="centered double-border cmdline popup missing"
+            ui_ok=0; ui_detail="top-anchored double-border cmdline popup missing"
         elif screen | grep -q "messages"; then
             ui_ok=0; ui_detail="completion suggestions were still shown despite show_completion(false)"
         fi
         cmd_row="$(screen | grep -n '╔═ Command' | head -n1 | cut -d: -f1)"
-        if [ -z "$cmd_row" ] || [ "$cmd_row" -lt 10 ] || [ "$cmd_row" -gt 24 ]; then
-            ui_ok=0; ui_detail="cmdline popup was not centered vertically (row=$cmd_row)"
+        if [ -z "$cmd_row" ] || [ "$cmd_row" -lt 1 ] || [ "$cmd_row" -gt 5 ]; then
+            ui_ok=0; ui_detail="cmdline popup was not top anchored (row=$cmd_row)"
         fi
         send_key Escape
         wait_screen_absent "╔═ Command" 1500 || true
@@ -1917,8 +2311,8 @@ else
             err_row="$(screen | grep -n 'E492: Not an editor command' | head -n1 | cut -d: -f1)"
             err_line="$(screen | grep -m1 'E492: Not an editor command' || true)"
             err_col="$(printf '%s\n' "$err_line" | awk '{print index($0,"E492")}')"
-            if [ -z "$err_row" ] || [ "$err_row" -lt 25 ] || [ "${err_col:-99}" -gt 20 ]; then
-                ui_ok=0; ui_detail="notification was not positioned bottom-left (row=$err_row col=$err_col)"
+            if [ -z "$err_row" ] || [ "$err_row" -gt 5 ] || [ "${err_col:-99}" -gt 20 ]; then
+                ui_ok=0; ui_detail="notification was not positioned top-left (row=$err_row col=$err_col)"
             fi
             if wait_screen_absent "ERROR" 3000; then
                 :
@@ -1952,8 +2346,8 @@ else
             send_key Enter
             wait_file_exists "$QA_TMP/float_override_size" 3000 || true
             osize="$(cat "$QA_TMP/float_override_size" 2>/dev/null || true)"
-            if [ "$tx" = "35" ] && [ "$tw" = "70" ] && [ "$osize" = "16 68" ]; then
-                pass "config_terminal_geometry_override" ".rs terminal override produced 50% 70x19 double-border panel and 16x68 PTY"
+            if [ "$tx" = "35" ] && [ "$tw" = "70" ] && [ "$osize" = "15 68" ]; then
+                pass "config_terminal_geometry_override" ".rs terminal override produced 50% 70x19 double-border panel and 15x68 PTY body"
             else
                 fail "config_terminal_geometry_override" "unexpected configured terminal geometry (x=$tx w=$tw stty='$osize')"
             fi

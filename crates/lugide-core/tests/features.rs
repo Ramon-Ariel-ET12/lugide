@@ -130,7 +130,8 @@ fn macros_record_playback_count_repeat_recursion_and_undo_group() {
     send(&mut editor, &[ch('q'), ch('1')]);
     assert!(editor.macro_recording().is_none());
     assert!(editor
-        .status_message()
+        .message_history()
+        .latest()
         .is_some_and(|msg| msg.text.contains("E354")));
 
     // Recursive macro: record @b into b, then play @b -> E223, no hang.
@@ -142,7 +143,8 @@ fn macros_record_playback_count_repeat_recursion_and_undo_group() {
     );
     send(&mut recursive, &[ch('@'), ch('b')]);
     assert!(recursive
-        .status_message()
+        .message_history()
+        .latest()
         .is_some_and(|msg| msg.text.contains("E223")));
     recursive.handle_key(ch('i'));
     recursive.handle_key(ch('Z'));
@@ -613,12 +615,14 @@ fn directory_buffer_startup_discard_collisions_and_line_delete() {
     assert!(editor.current_buffer().is_directory());
     assert!(editor.current_buffer().is_modified());
     assert!(editor
-        .status_message()
+        .message_history()
+        .latest()
         .is_some_and(|msg| msg.text.contains("E37")));
     editor.handle_key(ch('h'));
     assert!(editor.current_buffer().is_directory());
     assert!(editor
-        .status_message()
+        .message_history()
+        .latest()
         .is_some_and(|m| m.text.contains("E37")));
     command(&mut editor, "e!");
     assert!(!dir.path().join("pending.txt").exists());
@@ -713,21 +717,29 @@ fn floating_terminal_toggle_lifecycle_ex_commands_and_statusline() {
         1
     );
 
-    // Process exit is handled separately: panel remains with exited state, mode
-    // returns to Normal, reopening restarts the same instance predictably.
-    editor.on_terminal_exit(terminal_id, Some(0));
+    // Process exit code 0 closes the floating panel, cleans up buffer/references,
+    // returns to Normal, and ensures reopening creates a fresh instance/process.
+    let cleanup = editor.on_terminal_exit(terminal_id, Some(0));
+    assert!(cleanup.iter().any(|action| matches!(
+        action,
+        EditorAction::CloseTerminal(id) if *id == terminal_id
+    )));
     assert_eq!(editor.mode(), Mode::Normal);
-    let view = editor
-        .floating_terminal()
-        .expect("exited panel stays visible");
-    assert!(view.exited);
-    editor.toggle_floating_terminal(); // hide exited panel
     assert!(editor.floating_terminal().is_none());
+    assert!(editor.buffer(buffer_id).is_none());
+    assert!(editor
+        .message_history()
+        .latest()
+        .is_some_and(|msg| msg.text.contains("status 0")));
     let actions = editor.toggle_floating_terminal();
     assert!(actions.iter().any(|action| matches!(
         action,
-        EditorAction::OpenFloatingTerminal { id, restart: true, .. } if *id == terminal_id
+        EditorAction::OpenFloatingTerminal { id, restart: false, .. } if *id != terminal_id
     )));
+    let reopened = editor.floating_terminal().expect("fresh floating terminal");
+    assert_ne!(reopened.terminal_id, terminal_id);
+    let reopened_id = reopened.terminal_id;
+    let reopened_buffer = reopened.buffer_id;
     let model = editor
         .floating_terminal_statusline_model()
         .expect("terminal statusline model");
@@ -735,14 +747,33 @@ fn floating_terminal_toggle_lifecycle_ex_commands_and_statusline() {
     assert_eq!(model.buffer_kind.as_str(), "terminal");
     assert!(model.context.as_deref().unwrap_or("").contains("Terminal"));
 
+    // Nonzero exit behaves the same and records a warning message.
+    let cleanup = editor.on_terminal_exit(reopened_id, Some(2));
+    assert!(cleanup.iter().any(|action| matches!(
+        action,
+        EditorAction::CloseTerminal(id) if *id == reopened_id
+    )));
+    assert!(editor.floating_terminal().is_none());
+    assert!(editor.buffer(reopened_buffer).is_none());
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert!(editor
+        .message_history()
+        .latest()
+        .is_some_and(|msg| msg.text.contains("status 2")));
+
     // Closing terminates separately from hiding and removes the buffer.
+    let actions = editor.toggle_floating_terminal();
+    let reopen_id = editor.floating_terminal().unwrap().terminal_id;
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        EditorAction::OpenFloatingTerminal { id, .. } if *id == reopen_id
+    )));
     let actions = editor.close_floating_terminal(false);
     assert!(actions.iter().any(|action| matches!(
         action,
-        EditorAction::CloseTerminal(id) if *id == terminal_id
+        EditorAction::CloseTerminal(id) if *id == reopen_id
     )));
     assert!(editor.floating_terminal().is_none());
-    assert!(editor.buffer(buffer_id).is_none());
     assert_eq!(editor.mode(), Mode::Normal);
 
     // Ex commands open with an optional command, toggle, and close.
@@ -1140,6 +1171,107 @@ fn notifications_and_long_messages_preserve_full_text_and_can_dismiss() {
         .message_history()
         .entries()
         .any(|entry| entry.text == "history only"));
+}
+
+#[test]
+fn open_path_at_and_focus_buffer_at_place_cursor_for_grep_results() {
+    let dir = TempDir::new("open-at");
+    let first = dir.write("first.txt", "zero\n  one two\nthree four\n");
+    let second = dir.write("second.txt", "alpha\nbeta gamma\ndelta\n");
+    let mut editor = Editor::new(Options::default(), dir.path().to_path_buf());
+    editor.set_view_sizes(&[(editor.active_window_id(), 80, 20)]);
+    editor.open_path_at(&first, 1, 4).expect("open at");
+    assert_eq!(editor.current_window().cursor().line, 1);
+    assert_eq!(editor.current_window().cursor().col, 4);
+    assert!(editor
+        .current_buffer()
+        .display_name()
+        .ends_with("first.txt"));
+
+    // Out-of-range locations clamp safely.
+    editor.open_path_at(&first, 999, 999).expect("clamped");
+    assert_eq!(editor.current_window().cursor().line, 2);
+    assert_eq!(editor.current_window().cursor().col, 9);
+
+    // Existing buffer focus with target location uses the same placement.
+    let first_id = editor.current_buffer().id();
+    editor.open_path(&second).expect("open second");
+    let second_id = editor.current_buffer().id();
+    assert_ne!(first_id, second_id);
+    editor
+        .focus_buffer_at(first_id, 0, 2)
+        .expect("focus buffer at");
+    assert_eq!(editor.current_buffer().id(), first_id);
+    assert_eq!(editor.current_window().cursor().line, 0);
+    assert_eq!(editor.current_window().cursor().col, 2);
+    assert!(editor.focus_buffer_at(999_999, 0, 0).is_err());
+}
+
+#[test]
+fn floating_terminal_exit_restores_previous_window_focus_and_cleans_up_hidden_exit() {
+    let dir = TempDir::new("terminal-focus");
+    let file = dir.write("focus.txt", "alpha\nbeta\ngamma\n");
+    let mut editor = Editor::new(Options::default(), dir.path().to_path_buf());
+    editor.open_files(std::slice::from_ref(&file));
+    editor.set_view_sizes(&[(editor.active_window_id(), 80, 20)]);
+    // Create two windows and focus the first. Opening/closing/exiting the
+    // overlay must restore this exact editor window.
+    editor.execute_ex_text("vsplit");
+    let first_window = editor.active_window_id();
+    editor.handle_key(KeyEvent::ctrl('w'));
+    editor.handle_key(KeyEvent::char('w'));
+    let focused_window = editor.active_window_id();
+    assert_ne!(focused_window, first_window);
+
+    editor.global_terminal_toggle();
+    assert_eq!(editor.mode(), Mode::Terminal);
+    let terminal_id = editor.floating_terminal().unwrap().terminal_id;
+    let buffer_id = editor.floating_terminal().unwrap().buffer_id;
+
+    // Hide preserves process/buffer and restores previous editor focus.
+    editor.global_terminal_toggle();
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert!(editor.floating_terminal().is_none());
+    assert!(editor.buffer(buffer_id).is_some());
+    assert_eq!(editor.active_window_id(), focused_window);
+
+    // Reopen then exit: panel and buffer disappear, focus and Normal mode return.
+    editor.global_terminal_toggle();
+    let cleanup = editor.on_terminal_exit(terminal_id, Some(0));
+    assert!(cleanup.iter().any(|action| matches!(
+        action,
+        EditorAction::CloseTerminal(id) if *id == terminal_id
+    )));
+    assert!(editor.floating_terminal().is_none());
+    assert!(editor.buffer(buffer_id).is_none());
+    assert_eq!(editor.mode(), Mode::Normal);
+    assert_eq!(editor.active_window_id(), focused_window);
+    assert!(!editor.has_native_prefix());
+
+    // Reopen creates a fresh instance; exiting while hidden cleans up without
+    // hijacking the current editor focus.
+    editor.global_terminal_toggle();
+    let hidden_exit_id = editor.floating_terminal().unwrap().terminal_id;
+    let hidden_exit_buffer = editor.floating_terminal().unwrap().buffer_id;
+    editor.global_terminal_toggle(); // hide
+    let cleanup = editor.on_terminal_exit(hidden_exit_id, Some(3));
+    assert!(cleanup.iter().any(|action| matches!(
+        action,
+        EditorAction::CloseTerminal(id) if *id == hidden_exit_id
+    )));
+    assert!(editor.buffer(hidden_exit_buffer).is_none());
+    assert_eq!(editor.active_window_id(), focused_window);
+    assert!(editor
+        .message_history()
+        .latest()
+        .is_some_and(|msg| msg.text.contains("status 3")));
+
+    // Quit/timeouts aside, reopen after cleanup starts a brand new process.
+    editor.global_terminal_toggle();
+    assert_ne!(
+        editor.floating_terminal().unwrap().terminal_id,
+        hidden_exit_id
+    );
 }
 
 trait KeyCodeExt {

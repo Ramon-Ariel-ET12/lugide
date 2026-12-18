@@ -542,7 +542,7 @@ impl Default for CmdlineUiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            position: "bottom".to_string(),
+            position: "top".to_string(),
             width_percent: 80,
             min_width: 24,
             max_width: 120,
@@ -597,7 +597,7 @@ impl Default for SearchUiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            position: "bottom".to_string(),
+            position: "top".to_string(),
             width_percent: 80,
             min_width: 24,
             max_width: 120,
@@ -640,7 +640,11 @@ pub struct NotificationsUiConfig {
     pub persist_errors: bool,
     pub dismiss_on_escape: bool,
     pub spacing: usize,
+    /// Absolute column cap; the effective width is also capped by
+    /// `max_width_percent` of the available editor viewport.
     pub width: u16,
+    /// Maximum notification width as a percentage of the available viewport.
+    pub max_width_percent: u8,
     pub border: String,
     pub border_color: String,
     pub info_color: String,
@@ -660,8 +664,9 @@ impl Default for NotificationsUiConfig {
             error_duration_ms: 8000,
             persist_errors: true,
             dismiss_on_escape: true,
-            spacing: 1,
-            width: 44,
+            spacing: 0,
+            width: 120,
+            max_width_percent: 45,
             border: "rounded".to_string(),
             border_color: "cyan".to_string(),
             info_color: "cyan".to_string(),
@@ -692,9 +697,66 @@ impl NotificationsUiConfig {
         if self.spacing > 4 {
             return Err("notifications spacing must be between 0 and 4".into());
         }
-        if !(16..=120).contains(&self.width) {
-            return Err("notifications width must be between 16 and 120".into());
+        if !(4..=240).contains(&self.width) {
+            return Err("notifications width must be between 4 and 240".into());
         }
+        validate_ui_percent(
+            "notifications max_width_percent",
+            self.max_width_percent,
+            10,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FinderUiConfig {
+    pub width_percent: u8,
+    pub height_percent: u8,
+    pub min_width: u16,
+    pub min_height: u16,
+    pub border: String,
+    pub border_color: String,
+    pub title_color: String,
+    pub background: Option<String>,
+    pub preview: bool,
+    pub preview_width_percent: u8,
+}
+
+impl Default for FinderUiConfig {
+    fn default() -> Self {
+        Self {
+            width_percent: 88,
+            height_percent: 85,
+            min_width: 40,
+            min_height: 10,
+            border: "rounded".to_string(),
+            border_color: "cyan".to_string(),
+            title_color: "yellow".to_string(),
+            background: None,
+            preview: true,
+            preview_width_percent: 60,
+        }
+    }
+}
+
+impl FinderUiConfig {
+    fn validate(&self) -> Result<(), String> {
+        validate_ui_percent("finder width_percent", self.width_percent, 50)?;
+        validate_ui_percent("finder height_percent", self.height_percent, 50)?;
+        validate_ui_border("finder", &self.border)?;
+        validate_ui_color("finder border_color", &self.border_color)?;
+        validate_ui_color("finder title_color", &self.title_color)?;
+        validate_ui_background("finder background", &self.background)?;
+        if self.min_width < 24 || self.min_height < 6 {
+            return Err("finder min_width/min_height are too small (min 24x6)".into());
+        }
+        validate_ui_percent(
+            "finder preview_width_percent",
+            self.preview_width_percent,
+            25,
+        )?;
         Ok(())
     }
 }
@@ -751,8 +813,8 @@ pub struct TerminalUiConfig {
 impl Default for TerminalUiConfig {
     fn default() -> Self {
         Self {
-            width_percent: 75,
-            height_percent: 75,
+            width_percent: 80,
+            height_percent: 80,
             min_width: 32,
             min_height: 8,
             border: "rounded".to_string(),
@@ -787,6 +849,7 @@ pub struct UiConfig {
     pub notifications: NotificationsUiConfig,
     pub popup: PopupUiConfig,
     pub terminal: TerminalUiConfig,
+    pub finder: FinderUiConfig,
 }
 
 impl UiConfig {
@@ -797,6 +860,7 @@ impl UiConfig {
         self.notifications.validate()?;
         self.popup.validate()?;
         self.terminal.validate()?;
+        self.finder.validate()?;
         Ok(())
     }
 }
@@ -1679,8 +1743,14 @@ mod tests {
             .iter()
             .any(|component| component.id == "mode"));
         assert!(config.ui.keyhints.transparent);
-        assert_eq!(config.ui.terminal.width_percent, 75);
-        assert_eq!(config.ui.terminal.height_percent, 75);
+        assert_eq!(config.ui.terminal.width_percent, 80);
+        assert_eq!(config.ui.terminal.height_percent, 80);
+        assert_eq!(config.ui.cmdline.position, "top");
+        assert_eq!(config.ui.search.position, "top");
+        assert_eq!(config.ui.notifications.max_width_percent, 45);
+        assert_eq!(config.ui.notifications.spacing, 0);
+        assert_eq!(config.ui.finder.width_percent, 88);
+        assert_eq!(config.ui.finder.height_percent, 85);
     }
 
     #[test]
@@ -1690,22 +1760,32 @@ mod tests {
         assert!(ui.keyhints.enabled && ui.keyhints.transparent);
         assert_eq!(ui.keyhints.border, "rounded");
         assert!(ui.cmdline.enabled && ui.cmdline.show_completion);
-        assert_eq!(ui.cmdline.position, "bottom");
+        assert_eq!(ui.cmdline.position, "top");
         assert!(ui.search.enabled && ui.search.show_count && ui.search.incremental);
+        assert_eq!(ui.search.position, "top");
         assert!(ui.notifications.enabled);
         assert_eq!(ui.notifications.position, "top_right");
         assert!(ui.notifications.persist_errors && ui.notifications.dismiss_on_escape);
-        assert_eq!(ui.terminal.width_percent, 75);
-        assert_eq!(ui.terminal.height_percent, 75);
+        assert_eq!(ui.notifications.spacing, 0);
+        assert_eq!(ui.notifications.width, 120);
+        assert_eq!(ui.notifications.max_width_percent, 45);
+        assert_eq!(ui.terminal.width_percent, 80);
+        assert_eq!(ui.terminal.height_percent, 80);
+        assert_eq!(ui.finder.width_percent, 88);
+        assert_eq!(ui.finder.height_percent, 85);
+        assert!(ui.finder.preview);
 
         let mut custom = ui.clone();
         custom.keyhints.transparent = false;
         custom.keyhints.background = Some("#202030".to_string());
         custom.cmdline.position = "center".to_string();
         custom.search.position = "top".to_string();
-        custom.notifications.position = "bottom_left".to_string();
+        custom.notifications.position = "top_left".to_string();
         custom.notifications.duration_ms = 0;
+        custom.notifications.max_width_percent = 60;
         custom.terminal.width_percent = 60;
+        custom.finder.width_percent = 80;
+        custom.finder.preview_width_percent = 50;
         assert!(custom.validate().is_ok());
 
         let mut bad = ui.clone();
@@ -1723,6 +1803,12 @@ mod tests {
         let mut bad = ui.clone();
         bad.cmdline.min_width = 10;
         bad.cmdline.max_width = 8;
+        assert!(bad.validate().is_err());
+        let mut bad = ui.clone();
+        bad.notifications.max_width_percent = 5;
+        assert!(bad.validate().is_err());
+        let mut bad = ui.clone();
+        bad.finder.preview_width_percent = 10;
         assert!(bad.validate().is_err());
     }
 

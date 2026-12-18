@@ -169,6 +169,9 @@ pub enum FinderKind {
     Buffers,
     Recent,
     Directories,
+    Grep,
+    GitFiles,
+    Commands,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

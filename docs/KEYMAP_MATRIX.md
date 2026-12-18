@@ -53,6 +53,10 @@ directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
 | Normal | panel visuals | Transparent background (foreground only, no opaque fill) | `keyhints_transparent_background` (no background SGR); TUI cell background `Reset` checks | PASS |
 | Normal | `Esc` / `Ctrl-C` cancel | Cancels pending prefix without forwarding | Input `escape_cancels_pending_prefix_without_forwarding`; app/tmux Esc checks | PASS |
 | Normal | exact mapping also a prefix | Exact mapping wins deterministically; no timeout guess | Input `pending_prefix_never_expires_and_exact_mapping_wins_deterministically`; 60s simulated pause test | PASS |
+| Normal | `Leader` + `f` then `Backspace` | Rewinds to Leader hints; repeated Backspace shows root mapping view; normal Backspace outside prefix preserved; no text edit | `keyhints_backspace_rewind_and_root`; input `backspace_rewinds_pending_prefixes_and_preserves_normal_backspace`; app backspace test | PASS |
+| Normal/Insert/Visual/Cmdline/Terminal | `Backspace` during mapping prefix | Rewinds one level without forwarding/inserting/deleting PTY/editor text | Input `backspace_rewinds_pending_mappings_in_every_mode_and_never_forwards_keys`; `keyhints_insert_backspace_no_edit`; app handle_key root fix | PASS |
+| Native prefixes | `d` `i` then `Backspace` ×2 | Rewinds `di` -> `d` -> root mapping view without editing | `keyhints_native_backspace_rewind`; app `native_prefix_backspace_rewinds_layers_and_never_edits_text` | PASS |
+| Dynamic sync | `:nnoremap <Space>k ...`, `:nunmap`; leader config change | Added mapping appears live, removed mapping disappears, pending prefix cleared on invalidation; leader change reparses builtins/config | `keyhints_dynamic_mapping_sync`; app mutation/leader tests | PASS |
 | Normal | extension/config mapping | Appears in live hints and executes | `extension_and_config_mappings_feed_nested_live_keyhints`, `config_mapping_hint_dispatch` | PASS |
 | Any | `:map` / `:unmap` / `:mapclear` | Hints reflect live registry immediately | `mapping_conflict_warning`; app registry tests | PASS |
 
@@ -99,17 +103,20 @@ directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
 
 | Mode | Key sequence | Expected behavior | Observed / verification method | Result |
 |---|---|---|---|---|
-| Finder | Text, Up/Down/Tab/Ctrl-P/N, Enter, Esc | Live filter, selection, open, cancel | All `finder_*`; TUI finder popup test; shared popup chrome | PASS |
+| Finder | Text, Left/Right/Home/End/Backspace/Delete/Ctrl-W/Ctrl-U, Up/Down/Tab/Ctrl-P/N, PageUp/PageDown, Enter, Esc | Live filter, cursor editing, selection, preview scroll, open, cancel | All `finder_*`; `finder_two_column_preview_and_scroll`; TUI two-column preview test | PASS |
+| Finder | `:FindGrep` `:FindGitFiles` `:FindCommands` | Live smartcase grep with context/occurrence preview and open-at-location; git files; commands prefill | `finder_live_grep_preview_and_open_at`, `finder_commands_source`; finder crate grep/preview tests; ex command tests | PASS |
 | Command | `:` opens popup, type `mes`, `Tab`, `Esc` | Popup title/prefix/cursor, completion suggestions, Tab completion, horizontal scroll, resize reflow | `command_popup_completion_and_resize`; TUI `command_and_search_prompts_use_shared_popup_layer_with_completion_and_feedback` | PASS |
-| Command | `.rs` disabled cmdline/search popup | Falls back to classic bottom row | TUI disabled-popup assertions | PASS |
+| Command | `.rs` disabled cmdline/search popup | Falls back to top-anchored inline prompt (never a bottom row) | TUI disabled-popup assertions; `command_and_search_prompts_use_shared_popup_layer_with_completion_and_feedback` | PASS |
 | Search | `/` / `?`, typing, count, Enter, Esc | Popup with live query/count, incremental preview/highlights, Enter commits from origin, Esc restores prior cursor/pattern/suppression | `search_popup_feedback_cancel`, core `cmdline_completion_and_incremental_search_preview`, TUI prompt test | PASS |
 | Search | `config.ui().search().incremental(false)` | No cursor movement until Enter | Core incremental test | PASS |
 | Notifications | `:notacommand` | ERROR notification stacked visibly; Esc dismisses; full text remains in `:messages` | `notifications_error_dismiss_and_history`; TUI notifications level/stack test; core notification test | PASS |
-| Notifications | Narrow/resizing, config override | Clamped to width, stack fits area; position/width/border/background/color/max_visible/durations honored | TUI notifications test; `config_ui_customization` | PASS |
-| Messages | `:messages`, `j/k/PgUp/PgDn/g/G`, `q`/Esc; `:messages clear` | Wrapped scrollable history; long/multiline messages accessible; clear empties history/notifications/status | `messages_history_and_clear`; TUI overlay wrap test; core long-message test | PASS |
+| Notifications | `:notacommandwithaverylongnameprefixTAILEND`, resize, prompt open | Long text wraps within 45% width cap, compact spacing, avoids top prompt collision, never uses legacy row, recalculates on resize | `notifications_width_wrap_collision_and_resize`, TUI notifications test | PASS |
+| Layout | Splits / overlay / prompts | Exactly one global statusline at absolute bottom; Cards have integrated title border, body, separated footer; focused/unfocused styling | `single_global_statusline_in_splits`, `card_header_body_footer_and_global_statusline`; TUI Card/frame/layout tests | PASS |
+| Notifications | config override | Position/border/background/color/max_visible/durations/max width honored (top region; legacy bottom maps top) | TUI notifications test; `config_ui_customization` | PASS |
+| Messages | `:messages`, `j/k/PgUp/PgDn/g/G`, `q`/Esc; `:messages clear` | Wrapped scrollable history; long/multiline messages accessible; clear empties history and visible notifications; no legacy status row | `messages_history_and_clear`; TUI overlay wrap test; core long-message test | PASS |
 | Confirm | `:w` on staged directory delete, `:s/.../c` | Shared centered confirm dialog; y/n/q keys work | `directory_delete_confirm_n_y`; TUI overlay/confirm shared-config test | PASS |
 | Command | `:Keymaps` / `:whichkey` | Shared popup list of active mappings; Esc closes | `keymaps_overlay`; TUI overlay test | PASS |
-| Config | `.rs` UI overrides after `:LugideRebuild` | Keyhint single border, centered double-border cmdline without completion, search without count, bottom-left notifications with 1.5s expiry, 50% double-border terminal | `config_ui_customization`, `config_terminal_geometry_override` | PASS |
+| Config | `.rs` UI overrides after `:LugideRebuild` | Keyhint single border, top double-border cmdline without completion, search without count, top-left notifications with 1.5s expiry, 50% double-border terminal | `config_ui_customization`, `config_terminal_geometry_override` | PASS |
 
 ## Windows, buffers, terminal
 
@@ -120,11 +127,12 @@ directory/terminal mappings. Scripted checks are in `scripts/tmux_qa.sh`
 | Command | `:bnext` / `:bprevious` | Cycle buffers | `buffers_bnext_bprevious` | PASS |
 | Normal/Insert/Visual/Operator/Cmdline | `Ctrl-\` | Open terminal in one toggle, hide back to Normal, no leftover modal state | `terminal_toggle_insert_mode`, `terminal_toggle_visual_mode`, `terminal_toggle_operator_pending_mode`, `terminal_toggle_cmdline_mode`; core mode test | PASS |
 | Terminal | `Ctrl-\` | Intercepted before PTY input; hides panel; process preserved; reopen same instance | `terminal_toggle_intercepts_shortcut` (no byte reached `cat`), `terminal_float_hide_from_terminal_mode`, `terminal_float_same_process` | PASS |
-| Terminal | Shell I/O and resize | Real PTY I/O; geometry follows resize 140x40 -> 90x25 -> 140x40 | `terminal_float_shell_io`, `terminal_float_resize_geometry` (`26 103` / `15 65` / `26 103`) | PASS |
-| Terminal | Default panel geometry | 75% width/height, centered, clamped on small terminals | `terminal_float_open_normal` (105x29 at x=17,y=5 on 140x40); TUI geometry test including 20x10 clamp and 8x4 floor | PASS |
-| Terminal | Process exit + reopen | Exited panel remains; hide/reopen restarts predictably | `terminal_float_exit_restart` | PASS |
-| Command | `:TerminalClose`, `:terminal [cmd]` | Close separate from hide; command terminal opens floating | `terminal_float_close_separate`, `terminal_ex_command_floating` | PASS |
-| Config | `config.ui().terminal()` override | Percent/dimensions/border applied; setup 50% gives 70x19 panel, 16x68 PTY | `config_terminal_geometry_override`; TUI config geometry test | PASS |
+| Terminal | Shell I/O and resize | Real PTY I/O; geometry follows resize 140x40 -> 90x25 -> 140x40 | `terminal_float_shell_io`, `terminal_float_resize_geometry` (`27 110` / `15 70` / `27 110`) | PASS |
+| Terminal | Default panel geometry | 80% width/height of usable viewport, centered, clamped; Card chrome/footer excluded from PTY; no internal statusline | `terminal_float_open_normal` (112x31 at x=14,y=4 on 140x40); TUI geometry test including card body size, 20x10 clamp and 8x4 floor | PASS |
+| Terminal | Process exit code 0 / nonzero + reopen | Both statuses close and clean up panel/buffer/PTY, restore Normal editor focus; reopen creates fresh PID | `terminal_float_exit_zero_closes`, `terminal_float_exit_nonzero_closes`, `terminal_float_reopen_after_exit`; core focus/exit tests | PASS |
+| Terminal | Hide vs close | Hide preserves running process/state; `:TerminalClose` terminates hidden/running instance separately | `terminal_float_hide_from_terminal_mode`, `terminal_float_reopen_preserves_state`, `terminal_float_same_process`, `terminal_float_close_separate` | PASS |
+| Command | `:TerminalClose`, `:terminal [cmd]` | Close separate from hide; command terminal opens floating Card | `terminal_float_close_separate`, `terminal_ex_command_floating` | PASS |
+| Config | `config.ui().terminal()` override | Percent/dimensions/border applied; setup 50% gives 70x19 double-border panel and 15x68 PTY body | `config_terminal_geometry_override`; TUI config geometry test | PASS |
 | Config | `config.ui().keyhints().transparent(false).background(...)` | Explicit background/border overrides apply; default remains transparent | TUI keyhint config/transparency assertions; `config_ui_customization` border override | PASS |
 
 ## Resize, startup, files, exit

@@ -28,22 +28,33 @@ Rust configuration can register and manage additional instances.
   intercepts it before forwarding to the shell). `:terminal [command]` opens the
   same floating instance (with `$SHELL` by default, or `$SHELL -c "<command>"`
   when a command is given).
-- Opening displays a centered panel with a rounded border, title, terminal
-  grid, its own terminal-context statusline, and help footer.
+- Opening displays a centered Card with an integrated titled top border, the
+  terminal grid as the Card body, and a help footer separated from the body.
+  The panel never embeds its own statusline; Lugide's single global statusline
+  at the absolute bottom follows the terminal context.
 - Pressing `Ctrl-\` again hides the panel while leaving the shell process, PTY
   state, scrollback, and screen contents alive. Pressing it again reopens the
-  same instance/process; repeated toggles do not spawn new shells.
-- If the process has exited, the panel remains visible showing the exited state
-  and returns to Normal mode; hiding and reopening restarts the same instance
-  predictably with a fresh process.
+  same instance/process; repeated toggles do not spawn new shells. Hiding does
+  not terminate the process, and editor focus returns to the previously active
+  window/buffer.
+- When the process exits (status code `0`, any nonzero code, or a signal), the
+  floating panel closes automatically, its PTY/session and buffer references are
+  cleaned up, the panel's layout reservation is released, and focus returns to
+  the previous editor window/buffer in Normal mode. Nonzero exits report a
+  warning. Reopening after termination creates a fresh valid shell process with
+  no ghost panel or duplicate instance.
 - Closing is separate from hiding: `:TerminalClose` terminates and removes the
-  floating terminal. Running `exit` in the shell exits the process; hiding does
-  not kill it.
-- The panel defaults to 75% of the available editor width and height, centered,
-  with sensible minimum dimensions (32x8) and safe clamping on small terminals;
-  configured percentages/minimums, border style, colors, and background are
-  available via `config.ui().terminal()` (see [Native UI](UI.md)). Resizing
-  the outer terminal recalculates the panel and PTY geometry immediately.
+  floating terminal (including a hidden running instance). Running `exit` in
+  the shell terminates the process and closes the panel via the exit lifecycle;
+  hiding does not kill it.
+- The panel defaults to **80% x 80%** of the available editor viewport
+  (excluding the global statusline and other reserved UI regions), centered,
+  with sensible minimum dimensions (32x8) and safe clamping on small terminals.
+  Borders, title, footer, and the global statusline are not counted as usable
+  terminal content space: the PTY rows/columns equal the Card body interior.
+  Configured percentages/minimums, border style, colors, and background are
+  available via `config.ui().terminal()` (see [Native UI](UI.md)). Resizing the
+  outer terminal recalculates the panel and PTY geometry immediately.
 - Each terminal instance owns its PTY session, VT state, scrollback (10,000
   lines), input/output queues, and image namespace.
 - Up to **16** simultaneous terminal sessions are allowed; further attempts are
@@ -77,11 +88,12 @@ pixel_height, cell_pixel_width, cell_pixel_height }`.
 - Host cell/window pixel dimensions are discovered from the OS `TIOCGWINSZ`
   interface and/or active terminal size queries (`CSI 14t`/`16t`); they are
   never invented.
-- For the floating panel, the PTY rows/columns equal the interior terminal grid
-  (`panel width - 2`, `panel height - 3` for borders and statusline), and pixel
-  size is derived from those cells multiplied by the real host cell pixel size
-  when known. If the host does not expose pixel sizes, pixel fields remain 0
-  rather than guessed values.
+- For the floating panel, the PTY rows/columns equal the Card body interior
+  (panel width minus borders, panel height minus top border, footer separator,
+  footer row and bottom border), shared through one geometry helper between
+  rendering and PTY sizing. Pixel size is derived from those cells multiplied by
+  the real host cell pixel size when known. If the host does not expose pixel
+  sizes, pixel fields remain 0 rather than guessed values.
 - Resizing the outer terminal updates the TUI geometry, floating panel geometry,
   all PTY sessions, and the values returned by `CSI 14t`/`16t`/`18t` and
   `TIOCGWINSZ`. Hiding the panel does not terminate the PTY; reopening resizes it

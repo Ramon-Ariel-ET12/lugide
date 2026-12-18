@@ -103,6 +103,58 @@ pub fn compute_key_hints(
     })
 }
 
+/// Root Which-Key view used after rewinding a pending sequence back to empty.
+/// Lists every top-level key with an active mapping in the current mode.
+pub fn compute_root_key_hints(mode: MapMode, mappings: &[Mapping]) -> Option<KeyHintState> {
+    let mut candidates: Vec<&Mapping> = mappings
+        .iter()
+        .filter(|mapping| mapping.mode == mode && !mapping.lhs.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|mapping| format_keys(&mapping.lhs));
+    let mut groups: BTreeMap<String, Vec<&Mapping>> = BTreeMap::new();
+    for mapping in candidates {
+        let next_key = format_key_event(&mapping.lhs[0]);
+        groups.entry(next_key).or_default().push(mapping);
+    }
+    let mut entries = Vec::new();
+    for (next_key, group) in groups {
+        let exact = group.iter().copied().find(|mapping| mapping.lhs.len() == 1);
+        let has_deeper = group.iter().any(|mapping| mapping.lhs.len() > 1);
+        if let Some(mapping) = exact {
+            entries.push(KeyHintEntry {
+                next_key,
+                remaining: format_keys(&mapping.lhs),
+                description: mapping_description(mapping),
+                group: has_deeper,
+            });
+        } else {
+            let first = group[0];
+            let owned: Vec<String> = group
+                .iter()
+                .map(|mapping| mapping_description_owned(mapping))
+                .collect();
+            let descriptions: Vec<&str> = owned.iter().map(String::as_str).collect();
+            entries.push(KeyHintEntry {
+                next_key,
+                remaining: format_keys(&first.lhs),
+                description: format!("+{}", group_label(&descriptions)),
+                group: true,
+            });
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    Some(KeyHintState {
+        mode,
+        prefix: "(root)".to_string(),
+        entries,
+    })
+}
+
 fn mapping_description_owned(mapping: &Mapping) -> String {
     mapping
         .description
